@@ -45,10 +45,16 @@ class WardrobeWindowTest(unittest.TestCase):
         parts.mkdir(parents=True)
         Image.new('RGBA', (20, 30), 'white').save(parts / 'sample.png')
 
-    def exercise(self, actions, trial=True, *, handoff=None, show_pipe=None, wait_ready=True):
+    def require_window_size(self, window, width, height):
+        actual = window.get_size()
+        if actual[0] < width or actual[1] < height:
+            self.skipTest(f'requires a {width}x{height} window; actual size is {actual}')
+
+    def exercise(self, actions, trial=True, *, handoff=None, show_pipe=None, wait_ready=True,
+                 timeout=10):
         Gtk, GLib = self.Gtk, self.GLib
         failures = []
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + timeout
 
         def drive():
             window = next(w for w in Gtk.Window.list_toplevels() if w.get_name() == 'nes-wardrobe')
@@ -68,6 +74,10 @@ class WardrobeWindowTest(unittest.TestCase):
                     if actions and actions[0](controls, commit, widgets):
                         actions.pop(0)
                 return True  # Keep the deadline live until the window actually closes.
+            except unittest.SkipTest as reason:
+                failures.append(reason)
+                window.destroy()
+                return False
             except Exception as error:
                 failures.append(error)
                 window.destroy()
@@ -90,6 +100,416 @@ class WardrobeWindowTest(unittest.TestCase):
             raise failures[0]
         self.assertFalse(actions)
         return changed
+
+    def test_accessory_swatches_override_category_and_undo(self):
+        path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(path.read_text())
+        catalog['groups'].append({'key': 'headwear', 'name': 'Hat', 'ids': ['hat']})
+        catalog['items'].append({'id': 'hat', 'category': 'headwear', 'sprites': ['hat']})
+        catalog['sprites'].append(dict(catalog['sprites'][0], id='hat', itemId='hat',
+                                       baseLum=200, order=2))
+        path.write_text(json.dumps(catalog))
+        self.initial['selected']['headwear'] = 'hat'
+        self.initial['colors']['headwear'] = '#3377cc'
+        self.initial['itemColors'] = {'hat': 0}
+        self.trial.write_text(json.dumps(self.initial))
+
+        def dye(controls, commit, widgets):
+            controls['wardrobe-category'].set_active_id('headwear')
+            original, blue, _ = controls['wardrobe-color'].get_children()
+            self.assertTrue(original.get_active())
+            blue.clicked()
+            return True
+
+        def undo(controls, commit, widgets):
+            self.assertTrue(controls['wardrobe-color'].get_children()[1].get_active())
+            controls['wardrobe-undo'].clicked()
+            return True
+
+        def close(controls, commit, widgets):
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([dye, undo, dye, close]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['itemColors'], {'hat': 1})
+        self.assertEqual(saved['colors'], self.initial['colors'])
+
+    def test_stacked_accessories_can_be_toggled_and_individually_dyed(self):
+        path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(path.read_text())
+        catalog['groups'].append({'key': 'headwear', 'name': 'Hat',
+                                  'ids': ['hat', 'bow']})
+        catalog['items'].extend([
+            {'id': 'hat', 'category': 'headwear', 'label': 'Hat', 'sprites': ['hat']},
+            {'id': 'bow', 'category': 'headwear', 'label': 'Bow', 'sprites': ['bow']},
+        ])
+        catalog['sprites'].extend([
+            dict(catalog['sprites'][0], id='hat', itemId='hat', order=2),
+            dict(catalog['sprites'][0], id='bow', itemId='bow', order=3),
+        ])
+        path.write_text(json.dumps(catalog))
+        self.initial['selected']['headwear'] = ['hat']
+        self.initial['itemColors'] = {'hat': 0}
+        self.trial.write_text(json.dumps(self.initial))
+
+        def stack_and_dye(controls, commit, widgets):
+            controls['wardrobe-category'].set_active_id('headwear')
+            bow = next(child.get_child() for child in controls['wardrobe-part'].get_children()
+                       if child.get_child().get_accessible().get_name() == 'Bow')
+            bow.clicked()
+            self.assertEqual(controls['wardrobe-accessory'].get_active_id(), 'bow')
+            controls['wardrobe-accessory'].set_active_id('hat')
+            controls['wardrobe-color'].get_children()[1].clicked()
+            return True
+
+        def undo(controls, commit, widgets):
+            controls['wardrobe-undo'].clicked()
+            return True
+
+        def redo(controls, commit, widgets):
+            controls['wardrobe-category'].set_active_id('headwear')
+            controls['wardrobe-color'].get_children()[1].clicked()
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([stack_and_dye, undo, redo]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['selected']['headwear'], ['hat', 'bow'])
+        self.assertEqual(saved['itemColors']['hat'], 1)
+
+    def test_clear_action_is_undoable_and_preserves_preset_slots(self):
+        catalog_path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(catalog_path.read_text())
+        added_groups = [
+            ('back', 'Back', ['back-default', 'back-alt']),
+            ('dress', 'Dress', ['dress-a']), ('topAcc', 'Accessory', ['pin-a']),
+            ('eyes', 'Eyes', ['l51', 'eyes-alt']), ('mouth', 'Mouth', ['l58', 'mouth-alt']),
+            ('headwear', 'Headwear', ['hat-a']),
+        ]
+        catalog['groups'].extend({'key': key, 'name': name, 'ids': ids}
+                                 for key, name, ids in added_groups)
+        catalog_path.write_text(json.dumps(catalog))
+        self.initial = {
+            'name': 'Test',
+            'selected': {'front': 'hair', 'back': 'back-alt', 'dress': 'dress-a',
+                         'topAcc': 'pin-a', 'eyes': 'eyes-alt', 'mouth': 'mouth-alt',
+                         'headwear': 'hat-a'},
+            'colors': {'front': '#3377cc', 'back': '#3377cc', 'dress': '#3377cc',
+                       'topAcc': '#3377cc', 'eyes': '#3377cc', 'mouth': '#3377cc',
+                       'headwear': '#3377cc'},
+        }
+        self.trial.write_text(json.dumps(self.initial))
+        self.saved.parent.mkdir(parents=True, exist_ok=True)
+        self.saved.write_text(json.dumps({'selected': self.initial['selected'],
+                                          'colors': self.initial['colors']}))
+        slots_path = self.saved.with_name('wardrobe-presets.json')
+        slots_path.parent.mkdir(parents=True, exist_ok=True)
+        slots_payload = json.dumps([{'name': 'Test', 'selected': {'front': 'hair'}, 'colors': {}}])
+        slots_path.write_text(slots_payload)
+        phase = 0
+
+        def clear_and_undo(controls, commit, widgets):
+            nonlocal phase
+            undo = controls['wardrobe-undo']
+            combo = next(widget for widget in widgets if isinstance(widget, self.Gtk.ComboBoxText)
+                         and widget.get_name() not in ('wardrobe-category', 'wardrobe-accessory'))
+            color_buttons = controls['wardrobe-color'].get_children()
+            if phase == 0:
+                controls['wardrobe-clear'].clicked()
+                phase = 1
+                return False
+            if phase == 1:
+                if not undo.get_sensitive():
+                    return False
+                self.assertTrue(color_buttons[0].get_active())
+                undo.clicked()
+                phase = 2
+                return False
+            if phase == 2:
+                if undo.get_sensitive():
+                    return False
+                self.assertTrue(color_buttons[1].get_active())
+                self.assertEqual(combo.get_active(), 0)
+                self.assertEqual(slots_path.read_text(), slots_payload)
+                commit.clicked()
+                return True
+
+        self.assertFalse(self.exercise([clear_and_undo]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['selected'], self.initial['selected'])
+        self.assertEqual(saved['colors'], self.initial['colors'])
+        self.assertEqual(slots_path.read_text(), slots_payload)
+
+    def test_user_preset_slots_save_rename_and_reset(self):
+        slots_path = self.saved.with_name('wardrobe-presets.json')
+        phase = 0
+
+        def manage_slot(controls, commit, widgets):
+            nonlocal phase
+            combo = next(widget for widget in widgets
+                         if isinstance(widget, self.Gtk.ComboBoxText)
+                         and widget.get_name() not in ('wardrobe-category', 'wardrobe-accessory'))
+            if phase == 0:
+                controls['wardrobe-preset-manage'].set_active(True)
+                combo.set_active(1)
+                phase = 1
+                return False
+            if phase == 1:
+                if not commit.get_sensitive():
+                    return False
+                controls['wardrobe-preset-save'].clicked()
+                saved = json.loads(slots_path.read_text())
+                self.assertEqual(saved[0]['name'], 'Test')
+                self.assertEqual(saved[0]['selected'], self.initial['selected'])
+                phase = 2
+                return False
+            if phase == 2:
+                def accept_rename():
+                    dialog = next((window for window in self.Gtk.Window.list_toplevels()
+                                   if isinstance(window, self.Gtk.Dialog)
+                                   and window.get_title() == '给搭配改名'), None)
+                    if dialog is None:
+                        return True
+                    entry = dialog.get_content_area().get_children()[0]
+                    entry.set_text('新搭配')
+                    dialog.response(self.Gtk.ResponseType.ACCEPT)
+                    return False
+
+                self.GLib.idle_add(accept_rename)
+                controls['wardrobe-preset-rename'].clicked()
+                phase = 3
+                return False
+            if phase == 3:
+                saved = json.loads(slots_path.read_text())
+                if saved[0]['name'] != '新搭配':
+                    return False
+                controls['wardrobe-preset-reset'].clicked()
+                phase = 4
+                return False
+            saved = json.loads(slots_path.read_text())
+            self.assertEqual(saved[0]['name'], 'Test')
+            self.assertEqual(saved[0]['selected'], self.initial['selected'])
+            commit.clicked()
+            return True
+
+        self.assertFalse(self.exercise([manage_slot]))
+
+    def test_export_button_writes_portable_outfit_json(self):
+        target = self.root / 'exported.json'
+
+        def export(controls, commit, widgets):
+            def accept_dialog():
+                windows = self.Gtk.Window.list_toplevels()
+                dialog = next((window for window in windows
+                               if isinstance(window, self.Gtk.FileChooserDialog)), None)
+                if dialog is None:
+                    return True
+                dialog.set_current_folder(str(target.parent))
+                dialog.set_current_name(target.name)
+                dialog.response(self.Gtk.ResponseType.ACCEPT)
+                return False
+
+            self.GLib.idle_add(accept_dialog)
+            button = next(widget for widget in widgets
+                          if isinstance(widget, self.Gtk.Button)
+                          and widget.get_label() == '导出搭配…')
+            button.clicked()
+            self.assertTrue(target.is_file())
+            exported = json.loads(target.read_text())
+            self.assertEqual(exported, {key: self.initial[key] for key in ('selected', 'colors')})
+            commit.clicked()
+            return True
+
+        self.assertFalse(self.exercise([export]))
+
+    def test_undo_reverses_part_and_color_edits_in_order(self):
+        catalog_path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(catalog_path.read_text())
+        catalog['groups'][0]['ids'].append('hair2')
+        catalog['items'].append({'id': 'hair2', 'category': 'front', 'sprites': ['sample']})
+        catalog_path.write_text(json.dumps(catalog))
+        phase = 0
+
+        def undo_edits(controls, commit, widgets):
+            nonlocal phase
+            undo = controls['wardrobe-undo']
+            tiles = controls['wardrobe-part'].get_children()
+            if phase == 0:
+                self.assertFalse(undo.get_sensitive())
+                tiles[2].get_child().clicked()
+                phase = 1
+                return False
+            if phase == 1:
+                if not undo.get_sensitive():
+                    return False
+                controls['wardrobe-color'].get_children()[1].clicked()
+                phase = 2
+                return False
+            if phase == 2:
+                if not undo.get_sensitive():
+                    return False
+                undo.clicked()
+                phase = 3
+                return False
+            if phase == 3:
+                if not undo.get_sensitive():
+                    return False
+                self.assertTrue(tiles[2].get_child().get_active())
+                self.assertTrue(controls['wardrobe-color'].get_children()[-1].get_active())
+                undo.clicked()
+                phase = 4
+                return False
+            status = next((widget for widget in widgets
+                           if isinstance(widget, self.Gtk.Label)
+                           and widget.get_text() == 'trial.json'), None)
+            if undo.get_sensitive() or status is None:
+                return False
+            self.assertTrue(tiles[1].get_child().get_active())
+            self.assertTrue(controls['wardrobe-color'].get_children()[-1].get_active())
+            save = next(widget for widget in widgets if isinstance(widget, self.Gtk.Button)
+                        and widget.get_label() == '保存为启动装扮')
+            save.clicked()
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([undo_edits]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['selected']['front'], 'hair')
+        self.assertEqual(saved['colors']['front'], '#123456')
+
+    def test_undo_restores_previous_preset(self):
+        catalog_path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(catalog_path.read_text())
+        catalog['presets'].append(dict(self.initial, name='Blue', colors={'front': '#3377cc'}))
+        catalog_path.write_text(json.dumps(catalog))
+        phase = 0
+
+        def undo_preset(controls, commit, widgets):
+            nonlocal phase
+            undo = controls['wardrobe-undo']
+            combo = next(widget for widget in widgets if isinstance(widget, self.Gtk.ComboBoxText)
+                         and widget.get_name() not in ('wardrobe-category', 'wardrobe-accessory'))
+            if phase == 0:
+                self.assertFalse(undo.get_sensitive())
+                combo.set_active(2)
+                phase = 1
+                return False
+            if phase == 1:
+                if not undo.get_sensitive():
+                    return False
+                undo.clicked()
+                phase = 2
+                return False
+            status = next((widget for widget in widgets
+                           if isinstance(widget, self.Gtk.Label)
+                           and widget.get_text() == 'trial.json'), None)
+            if undo.get_sensitive() or status is None or combo.get_active() != 0:
+                return False
+            self.assertTrue(controls['wardrobe-color'].get_children()[-1].get_active())
+            save = next(widget for widget in widgets if isinstance(widget, self.Gtk.Button)
+                        and widget.get_label() == '保存为启动装扮')
+            save.clicked()
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([undo_preset]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['colors']['front'], '#123456')
+
+    def test_undo_restores_previous_color_and_saves_restored_outfit(self):
+        phase = 0
+
+        def undo_color(controls, commit, widgets):
+            nonlocal phase
+            undo = controls['wardrobe-undo']
+            if phase == 0:
+                controls['wardrobe-color'].get_children()[1].clicked()
+                phase = 1
+                return False
+            if phase == 1:
+                if not undo.get_sensitive():
+                    return False
+                undo.clicked()
+                phase = 2
+                return False
+            status = next((widget for widget in widgets
+                           if isinstance(widget, self.Gtk.Label)
+                           and widget.get_text() == 'trial.json'), None)
+            if undo.get_sensitive() or status is None:
+                return False
+            self.assertTrue(controls['wardrobe-color'].get_children()[-1].get_active())
+            save = next(widget for widget in widgets if isinstance(widget, self.Gtk.Button)
+                        and widget.get_label() == '保存为启动装扮')
+            save.clicked()
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([undo_color]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['colors']['front'], '#123456')
+
+    def test_export_button_writes_android_size_transparent_png(self):
+        target = self.root / '棉糖搭配.png'
+        requested = False
+
+        def export(controls, commit, widgets):
+            nonlocal requested
+            if not requested:
+                requested = True
+
+                def accept_dialog():
+                    dialog = next((window for window in self.Gtk.Window.list_toplevels()
+                                   if isinstance(window, self.Gtk.FileChooserDialog)), None)
+                    if dialog is None:
+                        return True
+                    dialog.set_current_folder(str(target.parent))
+                    dialog.set_current_name(target.name)
+                    dialog.response(self.Gtk.ResponseType.ACCEPT)
+                    return False
+
+                self.GLib.idle_add(accept_dialog)
+                button = next(widget for widget in widgets
+                              if isinstance(widget, self.Gtk.Button)
+                              and widget.get_label() == '导出透明 PNG…')
+                button.clicked()
+                return False
+            status = next(widget for widget in widgets if isinstance(widget, self.Gtk.Label)
+                           and widget.get_property('wrap'))
+            message = status.get_text()
+            if message.startswith('无法导出透明 PNG'):
+                self.fail(f'PNG export failed: {message}')
+            if '透明 PNG 已导出' not in message:
+                return False
+            with Image.open(target) as image:
+                self.assertEqual(image.size, wardrobe.PNG_EXPORT_SIZE)
+                self.assertEqual(image.mode, 'RGBA')
+                self.assertEqual(image.getpixel((0, 0))[3], 0)
+                self.assertGreater(image.getchannel('A').getbbox()[2], 0)
+            commit.clicked()
+            return True
+
+        self.assertFalse(self.exercise([export], timeout=30))
+
+    def test_sleeve_link_preference_persists_without_changing_outfit_schema(self):
+        def disable(controls, commit, widgets):
+            link = controls['wardrobe-link-sleeves']
+            self.assertTrue(link.get_active())
+            link.set_active(False)
+            commit.clicked()
+            return True
+
+        self.assertFalse(self.exercise([disable]))
+        settings = json.loads(wardrobe.sleeve_link_path(self.saved).read_text())
+        self.assertEqual(settings, {'linkSleeves': False})
+        self.assertFalse(self.saved.exists())
+
+        def verify(controls, commit, widgets):
+            self.assertFalse(controls['wardrobe-link-sleeves'].get_active())
+            commit.clicked()
+            return True
+
+        self.assertFalse(self.exercise([verify]))
 
     def test_theme_follows_pet_session_not_outfit_or_process(self):
         def check(label, toggle=False):
@@ -233,7 +653,7 @@ class WardrobeWindowTest(unittest.TestCase):
             self.assertFalse(self.saved.exists())
             self.assertTrue(controls['wardrobe-color'].get_children()[-1].get_active())
             combo = next(w for w in widgets if isinstance(w, self.Gtk.ComboBoxText)
-                         and w.get_name() != 'wardrobe-category')
+                         and w.get_name() not in ('wardrobe-category', 'wardrobe-accessory'))
             combo.set_active(2)
             commit.clicked()
             return True
@@ -281,7 +701,7 @@ class WardrobeWindowTest(unittest.TestCase):
         def choose(controls, commit, widgets):
             if action == 'match':
                 combo = next(w for w in widgets if isinstance(w, self.Gtk.ComboBoxText)
-                             and w.get_name() != 'wardrobe-category')
+                             and w.get_name() not in ('wardrobe-category', 'wardrobe-accessory'))
                 combo.set_active(2)
             elif action == 'switch':
                 controls['wardrobe-color'].get_children()[1].clicked()
@@ -335,7 +755,7 @@ class WardrobeWindowTest(unittest.TestCase):
                 src = self.root / 'assets/parts/sample.png'
                 Image.new('RGBA', (48, 32), 'blue').save(src)
             combo = next(w for w in widgets if isinstance(w, self.Gtk.ComboBoxText)
-                         and w.get_name() != 'wardrobe-category')
+                         and w.get_name() not in ('wardrobe-category', 'wardrobe-accessory'))
             combo.set_active(2)
             return True
 
@@ -373,6 +793,11 @@ class WardrobeWindowTest(unittest.TestCase):
 
         def check(controls, commit, widgets):
             preview = controls['wardrobe-preview']
+            if not sizes and preview.get_toplevel().get_size()[0] > 570:
+                self.skipTest(f'window manager will not shrink to 570px: '
+                              f'{preview.get_toplevel().get_size()}')
+            if len(sizes) == 1:
+                self.require_window_size(preview.get_toplevel(), 950, 710)
             width, height = preview.get_allocated_width(), preview.get_allocated_height()
             if width != preview.preferred_width:
                 return False  # Wait for the deferred allocation, not the previous frame.
@@ -426,6 +851,9 @@ class WardrobeWindowTest(unittest.TestCase):
 
         def widen(controls, commit, widgets):
             grid = controls['wardrobe-part']
+            window = grid.get_toplevel()
+            if window.get_size()[0] > 570:
+                self.skipTest(f'window manager will not shrink to 570px: {window.get_size()}')
             if grid.get_allocated_width() >= 300:
                 return False
             tiles = grid.get_children()
@@ -439,6 +867,7 @@ class WardrobeWindowTest(unittest.TestCase):
 
         def verify(controls, commit, widgets):
             grid = controls['wardrobe-part']
+            self.require_window_size(grid.get_toplevel(), 950, 640)
             if grid.get_allocated_width() < 450:
                 return False
             tiles = grid.get_children()

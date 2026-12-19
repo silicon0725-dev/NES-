@@ -2562,6 +2562,13 @@ impl SceneTree {
     ///
     /// 用显式栈而非递归：深场景不应撞上调用栈上限。
     pub fn refresh_transforms(&mut self) -> usize {
+        let root_dirty = self.nodes.get(self.root).is_some_and(|node| {
+            node.flags & (NodeFlags::DIRTY_XFORM | NodeFlags::DIRTY_SUBTREE) != 0
+        });
+        if !root_dirty {
+            return 0;
+        }
+
         let mut flushed = 0usize;
         let mut stack: Vec<(NodeId, bool)> = vec![(self.root, false)];
         while let Some((id, parent_updated)) = stack.pop() {
@@ -2606,14 +2613,11 @@ impl SceneTree {
             if let Some(nd) = self.nodes.get_mut(id) {
                 nd.flags &= !NodeFlags::DIRTY_SUBTREE;
             }
-            let kids: Vec<NodeId> = self
-                .nodes
-                .get(id)
-                .map(|n| n.children.clone())
-                .unwrap_or_default();
-            // 逆序压栈 → 出栈即自左向右（只影响可读性，不影响结果）
-            for k in kids.into_iter().rev() {
-                stack.push((k, needs));
+            // 借用原有子节点切片逆序压栈；无需为每个访问节点克隆 Vec。
+            if let Some(node) = self.nodes.get(id) {
+                for &child in node.children.iter().rev() {
+                    stack.push((child, needs));
+                }
             }
         }
         flushed

@@ -18,11 +18,172 @@ from PIL import Image
 import launch as app_launcher  # Adds the shared preview module to the import path.
 import wardrobe
 from wardrobe import (appearance_key, breath_pose, prepare_preview_rig, randomize_appearance,
-                      render_preview_rig_frame, render_thumbnail, save_on_close,
-                      wardrobe_groups)
+                      clear_appearance, export_appearance, export_transparent_png,
+                      PNG_EXPORT_SIZE, load_wardrobe_presets, save_wardrobe_presets,
+                      render_preview_rig_frame, render_thumbnail, save_on_close, wardrobe_groups)
 
 
 class WardrobeTest(unittest.TestCase):
+    def test_linked_sleeve_color_and_separate_preference(self):
+        colors = {'top': '#112233', 'sleeves': '#445566'}
+        wardrobe.sync_sleeve_color(colors, True)
+        self.assertEqual(colors['sleeves'], '#112233')
+        wardrobe.linked_colors(colors, 'sleeves', '#abcdef', True)
+        self.assertEqual((colors['top'], colors['sleeves']), ('#abcdef', '#abcdef'))
+        wardrobe.linked_colors(colors, 'top', '#123456', False)
+        self.assertEqual((colors['top'], colors['sleeves']), ('#123456', '#abcdef'))
+        with TemporaryDirectory() as directory:
+            appearance = Path(directory) / 'appearance.json'
+            self.assertTrue(wardrobe.load_sleeve_link(appearance))
+            wardrobe.save_sleeve_link(appearance, False)
+            self.assertFalse(wardrobe.load_sleeve_link(appearance))
+
+    def test_clear_appearance_resets_supported_fields_and_round_trips(self):
+        catalog = {'groups': [
+            {'key': 'front', 'ids': ['front-default', 'front-alt']},
+            {'key': 'back', 'ids': ['back-default']},
+            {'key': 'eyes', 'ids': ['l51']}, {'key': 'mouth', 'ids': ['l58']},
+            {'key': 'top', 'ids': ['top-a']}, {'key': 'headwear', 'ids': ['hat-a']},
+        ]}
+        appearance = {
+            'name': 'Loaded',
+            'selected': {'front': 'front-alt', 'back': 'back-alt', 'eyes': 'eyes-alt',
+                         'mouth': 'mouth-alt', 'top': 'top-a', 'headwear': 'hat-a'},
+            'colors': {'front': '#123456', 'back': 3, 'eyes': 5, 'mouth': 6,
+                       'top': 7, 'headwear': 8},
+            'itemColors': {'hat-a': '#abcdef'},
+            'headwearOffsets': {'hat-a': {'x': 4}}, 'skinLinks': {'hat-a': 'skin'},
+            'fangEnabled': True, 'sideHairFollowsFront': True,
+            'hairGradient': {'enabled': True, 'from': 2, 'to': 8},
+            'heterochromia': {'enabled': True}, 'pupilHeterochromia': {'enabled': True},
+        }
+        cleared = clear_appearance(catalog, appearance)
+        self.assertTrue(cleared['allowEmptyWear'])
+        self.assertEqual(cleared['selected'], {'front': 'front-default', 'back': 'back-default',
+                                               'eyes': 'l51', 'mouth': 'l58', 'top': '',
+                                               'headwear': ''})
+        self.assertEqual(cleared['colors'], {key: 0 for key in appearance['colors']})
+        self.assertEqual(cleared['itemColors'], {})
+        self.assertEqual(cleared['headwearOffsets'], {})
+        self.assertEqual(cleared['skinLinks'], {})
+        self.assertFalse(cleared['fangEnabled'])
+        self.assertFalse(cleared['sideHairFollowsFront'])
+        self.assertEqual(cleared['hairGradient'], {'enabled': False})
+        self.assertEqual(cleared['heterochromia'], {'enabled': False})
+        self.assertEqual(cleared['pupilHeterochromia'], {'enabled': True})
+        self.assertEqual(appearance['selected']['headwear'], 'hat-a')
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'appearance.json'
+            export_appearance(path, cleared)
+            restored = wardrobe.load_appearance(path)
+            self.assertEqual(restored['selected'], cleared['selected'])
+            self.assertEqual(restored['colors'], cleared['colors'])
+
+    def test_user_preset_slots_round_trip_without_changing_defaults(self):
+        defaults = [{'name': 'Preset', 'selected': {'front': 'hair'},
+                     'colors': {'front': '#123456'}} for _ in range(4)]
+        original_defaults = deepcopy(defaults)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'config' / 'wardrobe-presets.json'
+            self.assertEqual(load_wardrobe_presets(path, defaults), defaults)
+            slots = deepcopy(defaults)
+            slots[2]['name'] = '新搭配'
+            slots[2]['selected']['front'] = 'hair2'
+            slots[2]['selected']['headwear'] = ['hat', 'bow']
+            slots[2]['itemColors'] = {'hat': 2, 'bow': 4}
+            save_wardrobe_presets(path, slots)
+            self.assertEqual(load_wardrobe_presets(path, defaults), slots)
+            self.assertEqual(defaults, original_defaults)
+            path.write_text('{broken')
+            self.assertEqual(load_wardrobe_presets(path, defaults), defaults)
+
+    def test_outfit_json_export_is_android_import_compatible(self):
+        with TemporaryDirectory() as directory:
+            source = {'selected': {'dress': 'd1', 'top': ''},
+                      'colors': {'dress': '#abcdef', 'skin': '#123456'}}
+            target = Path(directory) / 'shared-outfit.json'
+            wardrobe.export_appearance(target, source)
+            self.assertEqual(json.loads(target.read_text()), source)
+            imported = wardrobe.load_appearance(target)
+            self.assertEqual(imported['selected'], source['selected'])
+            self.assertEqual(imported['colors'], source['colors'])
+
+    def test_android_png_export_uses_full_transparent_canvas(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            parts = root / 'assets/parts'
+            parts.mkdir(parents=True)
+            sprite_image = Image.new('RGBA', (24, 30))
+            sprite_image.putpixel((4, 5), (210, 80, 120, 128))
+            sprite_image.save(parts / 'sample.png')
+            catalog = {
+                'skinIds': [], 'palettes': [],
+                'items': [{'id': 'hair', 'category': 'front', 'sprites': ['sprite']}],
+                'sprites': [{'id': 'sprite', 'itemId': 'hair', 'src': 'sample.png',
+                             'x': 762, 'y': 680, 'w': 24, 'h': 30, 'order': 1}],
+            }
+            target = root / 'new-folder' / '棉糖搭配.png'
+            export_transparent_png(target, root, catalog,
+                                   {'selected': {'front': 'hair'}, 'colors': {}}, 0.0)
+            with Image.open(target) as exported:
+                self.assertEqual(exported.size, PNG_EXPORT_SIZE)
+                self.assertEqual(exported.mode, 'RGBA')
+                self.assertEqual(exported.getpixel((0, 0))[3], 0)
+                self.assertEqual(exported.getpixel((2142, 2876))[3], 0)
+                alpha = exported.getchannel('A')
+                self.assertGreater(alpha.getbbox()[2], 0)
+                self.assertGreater(alpha.getbbox()[3], 0)
+
+    def test_undo_history_keeps_24_distinct_deep_copied_states(self):
+        history = []
+        palettes = [{'name': 'Original', 'color': ''}]
+        same = {'name': 'Renamed', 'selected': {'top': 'a'}, 'colors': {}}
+        first = {'name': 'First', 'selected': {'top': 'a'}, 'colors': {}}
+        self.assertFalse(wardrobe.push_undo_snapshot(history, first, same, palettes))
+        for index in range(wardrobe.UNDO_HISTORY_LIMIT + 2):
+            previous = {'name': str(index), 'selected': {'top': str(index)}, 'colors': {}}
+            current = {'name': str(index + 1), 'selected': {'top': str(index + 1)}, 'colors': {}}
+            self.assertTrue(wardrobe.push_undo_snapshot(history, previous, current, palettes))
+        self.assertEqual(len(history), 24)
+        self.assertEqual(history[0]['selected']['top'], '2')
+        original_snapshot = {'name': 'Snapshot', 'selected': {'top': 'original'},
+                             'colors': {}}
+        next_state = {'name': 'Next', 'selected': {'top': 'next'}, 'colors': {}}
+        copied_history = []
+        wardrobe.push_undo_snapshot(copied_history, original_snapshot, next_state, palettes)
+        original_snapshot['selected']['top'] = 'mutated'
+        self.assertEqual(copied_history[0]['selected']['top'], 'original')
+
+    def test_android_stack_selection_preserves_order_and_limits(self):
+        selected = {'headwear': ''}
+        wardrobe.select_part(selected, 'headwear', 'hat')
+        wardrobe.select_part(selected, 'headwear', 'bow')
+        self.assertEqual(selected['headwear'], ['hat', 'bow'])
+        wardrobe.select_part(selected, 'headwear', 'hat')
+        self.assertEqual(selected['headwear'], ['bow'])
+        wardrobe.select_part(selected, 'headwear', 'hat')
+        wardrobe.select_part(selected, 'headwear', 'flower')
+        wardrobe.select_part(selected, 'headwear', 'pin')
+        wardrobe.select_part(selected, 'headwear', 'star')
+        self.assertEqual(selected['headwear'], ['bow', 'hat', 'flower', 'pin', 'star'])
+        wardrobe.select_part(selected, 'headwear', 'moon')
+        self.assertEqual(selected['headwear'], ['bow', 'hat', 'flower', 'pin', 'star'])
+
+    def test_dress_and_separates_follow_android_selection(self):
+        parts = dict(top='l41', bottom='pants', topAcc='pin', sleeves='cuffs')
+        wardrobe.select_part(parts, 'dress', 'dress-a')
+        self.assertEqual(parts, dict(top='', bottom='', topAcc='', sleeves='cuffs', dress='dress-a'))
+        wardrobe.select_part(parts, 'top', '')
+        self.assertEqual(parts['dress'], 'dress-a')
+        wardrobe.select_part(parts, 'bottom', 'pants')
+        self.assertEqual((parts['dress'], parts['top']), ('', 'l43'))
+        wardrobe.select_part(parts, 'top', 'l42')
+        wardrobe.select_part(parts, 'bottom', 'skirt')
+        self.assertEqual(parts['top'], 'l42')
+        wardrobe.select_part(parts, 'dress', 'dress-b')
+        wardrobe.select_part(parts, 'top', 'l41')
+        self.assertEqual((parts['dress'], parts['top']), ('', 'l41'))
+
     def test_concurrent_decode_shares_failure_and_allows_retry(self):
         waiting = Event()
 
@@ -112,6 +273,11 @@ class WardrobeTest(unittest.TestCase):
         restored['colors']['skin'] = ''
         restored['selected']['back'] = 'ponytail'
         self.assertNotEqual(key, appearance_key(restored, palette))
+        restored['selected']['back'] = ''
+        restored['itemColors'] = {'hat-a': 1}
+        self.assertNotEqual(key, appearance_key(restored, palette))
+        self.assertEqual(appearance_key(restored, palette), appearance_key(
+            {**restored, 'itemColors': {'hat-a': 1, 'invalid': 9}}, palette))
 
     def test_quit_with_pending_outfit_marker_does_not_restart(self):
         with TemporaryDirectory() as directory:
@@ -246,6 +412,60 @@ class WardrobeTest(unittest.TestCase):
                     patch('wardrobe.open_wardrobe', return_value=True):
                 app_launcher.main()
             self.assertFalse(marker.exists())
+
+    def test_preview_rig_bakes_android_heterochromia_before_scaling(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            parts = root / 'assets/parts'
+            parts.mkdir(parents=True)
+            eye = Image.new('RGBA', (5, 1))
+            eye.putdata([(100, 100, 100, 255), (100, 100, 100, 127),
+                         (100, 100, 100, 255), (225, 225, 225, 255),
+                         (0, 0, 0, 0)])
+            eye.save(parts / 'eye.png')
+            catalog = {
+                'skinIds': [], 'canvas': [1525, 2048],
+                'palettes': [{'color': ''}] + [
+                    {'color': '#%02x%02x%02x' % (i * 9, i * 7, i * 5)}
+                    for i in range(1, 10)],
+                'items': [{'id': 'l51', 'category': 'eyes', 'normalEyes': True,
+                           'sprites': ['eye']}],
+                'sprites': [{'id': 'eye', 'itemId': 'l51', 'src': 'eye.png',
+                             'x': 760, 'y': 500, 'w': 5, 'h': 1, 'order': 1,
+                             'baseLum': 100, 'bone': 'head'}],
+            }
+            appearance = {'selected': {'eyes': 'l51'}, 'colors': {'eyes': 8},
+                          'heterochromia': {'enabled': True, 'left': 7, 'right': 5}}
+            rig = prepare_preview_rig(root, catalog, appearance, size=(1525, 2048),
+                                      native_canvas=True)
+            image = rig['layers'][0][0]
+            self.assertNotEqual(image.getpixel((0, 0))[:3], image.getpixel((4, 0))[:3])
+            self.assertEqual(image.getpixel((1, 0))[3], 127)
+            self.assertNotEqual(image.getpixel((3, 0))[:3], (225, 225, 225))
+            self.assertEqual(image.getpixel((4, 0)), (0, 0, 0, 0))
+
+    def test_preview_rig_bakes_android_item_colors(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            parts = root / 'assets/parts'
+            parts.mkdir(parents=True)
+            source = (80, 90, 100, 127)
+            Image.new('RGBA', (2, 2), source).save(parts / 'hat.png')
+            catalog = {
+                'skinIds': [], 'canvas': [1525, 2048],
+                'palettes': [{'color': ''}, {'color': '#ff0000'}],
+                'items': [{'id': 'hat', 'category': 'headwear', 'sprites': ['hat-sprite']}],
+                'sprites': [{'id': 'hat-sprite', 'itemId': 'hat', 'src': 'hat.png',
+                             'x': 0, 'y': 0, 'w': 2, 'h': 2, 'order': 1,
+                             'baseLum': 100, 'bone': 'root'}],
+            }
+            appearance = {'selected': {'headwear': 'hat'}, 'colors': {},
+                          'itemColors': {'hat': 1}}
+            rig = prepare_preview_rig(root, catalog, appearance, size=(1525, 2048),
+                                      native_canvas=True)
+            pixel = rig['layers'][0][0].getpixel((0, 0))
+            self.assertNotEqual(pixel[:3], source[:3])
+            self.assertEqual(pixel[3], source[3])
 
     def test_preview_rig_animates_head_hair_and_root_without_mutating_layers(self):
         with TemporaryDirectory() as directory:

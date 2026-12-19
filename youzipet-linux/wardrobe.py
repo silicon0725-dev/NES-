@@ -16,16 +16,23 @@ import time
 
 from PIL import Image
 from preview_youzipet import (appearance_rgb, load_appearance, outfit_layers, resize_rgba,
-                              save_appearance, tint_rgba, write_outfit_bundle)
+                              save_appearance, tint_rgba, write_outfit_bundle,
+                              _hair_gradient_rgba, _hair_gradient_setting,
+                              _heterochromia_rgba, _heterochromia_setting,
+                              _can_dye_item, _item_color_index, _item_color_rgba,
+                              STACK_CATEGORIES, selected_ids, stack_limit)
 
 PREVIEW_PHASE_FRAMES = 32
 PREVIEW_CONTENT = (1430, 1730)
+PNG_LOGICAL_SIZE = (1525, 2048)
+PNG_EXPORT_SIZE = (2143, 2877)
 PREVIEW_SIZE = (429, 519)  # 30% of the original studio content box.
 PREVIEW_FLOOR = 0.94
 PREVIEW_CACHE_LIMIT = 8 * 1024 * 1024
 PREVIEW_CACHE_ENTRIES = 6
 PREVIEW_PIXBUF_LIMIT = 20 * 1024 * 1024
 HANDOFF_GRACE_SECONDS = 0.5
+UNDO_HISTORY_LIMIT = 24
 SOURCE_CACHE_LIMIT = 24 * 1024 * 1024
 SOURCE_CACHE_ENTRY_LIMIT = 3 * 1024 * 1024
 _source_images = OrderedDict()
@@ -130,6 +137,119 @@ def wearable_ids(group, items):
     return [key for key in group['ids'] if key in items and not items[key].get('skin')]
 
 
+def linked_colors(colors, key, value, enabled):
+    colors[key] = value
+    if enabled and key in ('top', 'sleeves'):
+        colors['top'] = value
+        colors['sleeves'] = value
+
+
+def sync_sleeve_color(colors, enabled):
+    if enabled and 'top' in colors:
+        colors['sleeves'] = colors['top']
+
+
+def sleeve_link_path(appearance_path):
+    return Path(appearance_path).resolve().with_name('wardrobe-settings.json')
+
+
+def load_sleeve_link(appearance_path):
+    try:
+        value = json.loads(sleeve_link_path(appearance_path).read_text(encoding='utf-8'))
+        return value.get('linkSleeves') is not False if isinstance(value, dict) else True
+    except (OSError, ValueError):
+        return True
+
+
+def save_sleeve_link(appearance_path, enabled):
+    path = sleeve_link_path(appearance_path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix='.wardrobe-settings-', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump({'linkSleeves': bool(enabled)}, stream)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def wardrobe_presets_path(appearance_path):
+    return Path(appearance_path).resolve().with_name('wardrobe-presets.json')
+
+
+def load_wardrobe_presets(path, defaults):
+    presets = deepcopy(defaults)
+    try:
+        saved = json.loads(Path(path).read_text(encoding='utf-8'))
+        if not isinstance(saved, list) or len(saved) != len(defaults):
+            return presets
+        loaded = []
+        for index, slot in enumerate(saved):
+            if (not isinstance(slot, dict) or not isinstance(slot.get('selected'), dict)
+                    or not isinstance(slot.get('colors'), dict)):
+                return deepcopy(defaults)
+            value = deepcopy(slot)
+            for key, entry in slot['selected'].items():
+                if not isinstance(entry, str):
+                    value['selected'][key] = selected_ids(key, entry)
+            name = str(value.get('name') or defaults[index].get('name', '')).strip()[:16]
+            value['name'] = name or defaults[index].get('name', f'预设{index + 1}')
+            loaded.append(value)
+        return loaded
+    except (OSError, ValueError, TypeError):
+        return presets
+
+
+def save_wardrobe_presets(path, presets):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    encoded = json.dumps(presets, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix='.wardrobe-presets-', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def select_part(selected, key, item_id):
+    """Apply Android's manual wardrobe rules without touching stored dyes."""
+    if key in STACK_CATEGORIES:
+        previous = selected.get(key, '')
+        ids = selected_ids(key, previous)
+        if not item_id:
+            ids.clear()
+        elif item_id in ids:
+            ids.remove(item_id)
+        elif len(ids) < stack_limit(key):
+            ids.append(item_id)
+        else:
+            return
+        selected[key] = ids if isinstance(previous, list) or len(ids) > 1 else next(iter(ids), '')
+        return
+    selected[key] = item_id
+    if not item_id:
+        return
+    if key == 'dress':
+        selected.update(top='', bottom='', topAcc='')
+    elif key in ('top', 'bottom'):
+        selected['dress'] = ''
+        if not selected.get('top'):
+            selected['top'] = 'l43'
+
+
 def randomize_appearance(catalog, appearance, rng):
     candidate = deepcopy(appearance)
     candidate['name'] = '随机换了一身！（未保存）'
@@ -142,6 +262,63 @@ def randomize_appearance(catalog, appearance, rng):
         candidate['colors'][key] = (rng.choice(catalog['palettes'])['color']
                                     if rng.randrange(10) == 0 else '')
     return candidate
+
+
+def clear_appearance(catalog, appearance):
+    """Clear wearable state while retaining the Android baseline face and hair."""
+    candidate = deepcopy(appearance)
+    selected = {}
+    colors = {}
+    for group in catalog['groups']:
+        key = group['key']
+        # NES appearance JSON accepts one string ID per category; keep that public shape.
+        selected[key] = ''
+        colors[key] = 0
+    selected['eyes'] = 'l51'
+    selected['mouth'] = 'l58'
+    for key in ('front', 'back'):
+        group = next((group for group in catalog['groups'] if group['key'] == key), None)
+        if group and group.get('ids'):
+            selected[key] = group['ids'][0]
+    candidate.update({
+        'allowEmptyWear': True,
+        'selected': selected,
+        'colors': colors,
+        'itemColors': {},
+        'headwearOffsets': {},
+        'skinLinks': {},
+        'fangEnabled': False,
+        'sideHairFollowsFront': False,
+        'hairGradient': {'enabled': False},
+        'heterochromia': {'enabled': False},
+    })
+    return candidate
+
+
+def export_appearance(path, appearance):
+    return save_appearance(Path(path), appearance)
+
+
+def export_transparent_png(path, root, catalog, appearance, elapsed_seconds=0.0):
+    """Export the current outfit on Android's full transparent source canvas."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rig = prepare_preview_rig(root, catalog, appearance, size=PNG_EXPORT_SIZE,
+                              native_canvas=True)
+    frame = render_preview_rig_frame(rig, elapsed_seconds)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w+b', dir=target.parent,
+                                         prefix='.youzipet-png-', delete=False) as stream:
+            temporary = Path(stream.name)
+            frame.save(stream, format='PNG')
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(target)
+        return target
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def save_on_close(path, appearance):
@@ -189,26 +366,58 @@ def preview_display_size(width, height):
     return tuple(max(1, round(side * scale)) for side in PREVIEW_CONTENT)
 
 
-def prepare_preview_rig(root, catalog, appearance, size=PREVIEW_SIZE, cancel=None):
+def prepare_preview_rig(root, catalog, appearance, size=PREVIEW_SIZE, cancel=None, *,
+                        native_canvas=False):
     layers = outfit_layers(catalog, appearance)
     if not layers:
         raise ValueError('没有可预览的部件')
     if not any(sprite['w'] > 0 and sprite['h'] > 0 for sprite, *_ in layers):
         raise ValueError('部件尺寸无效')
-    scale = preview_fit(size)
-    x0 = size[0] * 0.5 - 762.0 * scale
-    y0 = size[1] * PREVIEW_FLOOR - 1684.0 * scale
+    if native_canvas:
+        scale_x = size[0] / PNG_LOGICAL_SIZE[0]
+        scale_y = size[1] / PNG_LOGICAL_SIZE[1]
+        x0 = y0 = 0.0
+    else:
+        scale_x = scale_y = preview_fit(size)
+        x0 = size[0] * 0.5 - 762.0 * scale_x
+        y0 = size[1] * PREVIEW_FLOOR - 1684.0 * scale_y
     prepared = []
     revisions = {}
+    items = {item['id']: item for item in catalog['items']}
     for sprite, tint, _, order in sorted(layers, key=lambda layer: layer[3]):
         if cancel is not None and cancel.is_set():
             return None
         source = root / 'assets/parts' / Path(sprite['src']).name
-        target = max(1, round(sprite['w'] * scale)), max(1, round(sprite['h'] * scale))
+        target = max(1, round(sprite['w'] * scale_x)), max(1, round(sprite['h'] * scale_y))
         revisions[source] = _source_key(source)
-        image = tint_rgba(_scaled_for_key(revisions[source], target), tint)
-        x = x0 + sprite['x'] * scale
-        y = y0 + sprite['y'] * scale
+        item = items.get(sprite.get('itemId'), {})
+        raw_eye = item.get('id', sprite.get('itemId')) == 'l53' or item.get('fixedColor') is True
+        item_color = _item_color_index(item, appearance, catalog['palettes'])
+        if (raw_eye or item_color is not None
+                or _hair_gradient_setting(item, appearance) is not None
+                or _heterochromia_setting(item, appearance) is not None):
+            native = _load_source_rgba(revisions[source])
+            if raw_eye:
+                image = resize_rgba(native, target)
+            elif item_color is not None:
+                colored = native if item_color == 0 else _item_color_rgba(
+                    native, sprite, item, item_color, catalog['palettes'])
+                image = resize_rgba(colored, target)
+            elif _hair_gradient_setting(item, appearance) is not None:
+                gradient = _hair_gradient_rgba(native, sprite, item, appearance,
+                                               catalog['palettes'], catalog)
+                image = (resize_rgba(gradient, target) if gradient is not None
+                         else tint_rgba(_scaled_for_key(revisions[source], target), tint))
+            else:
+                heterochromia = _heterochromia_rgba(
+                    native, sprite, item, appearance, catalog['palettes'],
+                    catalog.get('canvas', (1525, 2048))[0])
+                image = (resize_rgba(heterochromia, target) if heterochromia is not None
+                         else tint_rgba(_scaled_for_key(revisions[source], target), tint))
+        else:
+            image = tint_rgba(_scaled_for_key(revisions[source], target), tint)
+        x = x0 + sprite['x'] * scale_x
+        y = y0 + sprite['y'] * scale_y
         bone = sprite.get('bone', 'root')
         if prepared and prepared[-1][0] == bone:
             prepared[-1][1].append((image, x, y))
@@ -226,7 +435,7 @@ def prepare_preview_rig(root, catalog, appearance, size=PREVIEW_SIZE, cancel=Non
             group.alpha_composite(image, (round(x - bounds[0]), round(y - bounds[1])))
         groups.append((group, bounds[0], bounds[1], bone))
     pivots = {
-        name: (x0 + px * scale, y0 + py * scale)
+        name: (x0 + px * scale_x, y0 + py * scale_y)
         for name, (px, py) in {
             'root': (762.0, 1684.0),
             'head': (762.0, 985.0),
@@ -397,13 +606,60 @@ def theme_css(dark):
 
 
 def appearance_key(appearance, palettes):
-    """Compare worn parts and rendered tints without rewriting imported saves."""
-    parts = frozenset((key, item) for key, item in appearance['selected'].items() if item)
+    """Compare all currently rendered outfit state without rewriting imported saves."""
+    parts = frozenset((key, tuple(selected_ids(key, item)))
+                      for key, item in appearance['selected'].items() if item)
     colors = frozenset(
         (key, rgb) for key, value in appearance['colors'].items()
         if (rgb := appearance_rgb(value, palettes)) is not None
     )
-    return parts, colors
+    dual = []
+    for key in ('heterochromia', 'pupilHeterochromia'):
+        value = appearance.get(key)
+        if not isinstance(value, dict) or value.get('enabled') is not True:
+            dual.append((False,))
+            continue
+        indexes = []
+        for side, fallback in (('left', 7), ('right', 5)):
+            try:
+                index = int(value.get(side, fallback))
+                if float(value.get(side, fallback)) != index or index <= 0 or index >= len(palettes):
+                    index = fallback
+            except (TypeError, ValueError, OverflowError):
+                index = fallback
+            indexes.append(appearance_rgb(str(index), palettes))
+        dual.append((True, *indexes))
+    gradient = appearance.get('hairGradient')
+    if not isinstance(gradient, dict) or gradient.get('enabled') is not True:
+        gradient_key = (False,)
+    else:
+        def gradient_index(side, fallback):
+            try:
+                index = int(gradient.get(side, fallback))
+                if float(gradient.get(side, fallback)) != index or not 0 <= index < len(palettes):
+                    index = fallback
+            except (TypeError, ValueError, OverflowError):
+                index = fallback
+            return appearance_rgb(str(index), palettes) if index else None
+        direction = gradient.get('direction', 'vertical')
+        if direction not in {'vertical', 'horizontal', 'tips'}:
+            direction = 'vertical'
+        gradient_key = (True, gradient_index('from', 0), gradient_index('to', 28), direction)
+    item_colors = appearance.get('itemColors')
+    rendered_item_colors = tuple(sorted(
+        (item_id, index) for item_id, index in item_colors.items()
+        if type(index) is int and 0 <= index < len(palettes)
+    )) if isinstance(item_colors, dict) else ()
+    return parts, colors, tuple(dual), gradient_key, rendered_item_colors
+
+
+def push_undo_snapshot(history, previous, current, palettes):
+    """Remember a distinct rendered outfit, retaining the newest 24 states."""
+    if appearance_key(previous, palettes) == appearance_key(current, palettes):
+        return False
+    history.append(deepcopy(previous))
+    del history[:-UNDO_HISTORY_LIMIT]
+    return True
 
 
 def open_wardrobe(root, saved, *, show_pipe=None):
@@ -425,7 +681,10 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     if not Gtk.init_check()[0]:
         raise RuntimeError('无法打开 GTK 显示')
     catalog = json.loads((root / 'data/character_catalog.json').read_text(encoding='utf-8'))
-    presets = catalog['presets']
+    default_presets = deepcopy(catalog['presets'])
+    preset_file = wardrobe_presets_path(saved)
+    presets = load_wardrobe_presets(preset_file, default_presets)
+    catalog['presets'] = presets
     window = Gtk.Window(title='YouZiPet Linux — 换装')
     window.set_name('nes-wardrobe')
     provider = Gtk.CssProvider()
@@ -473,12 +732,26 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     combo.set_active(0)
     toolbar = Gtk.Box(spacing=8)
     toolbar.pack_start(combo, True, True, 0)
+    manage_presets = Gtk.ToggleButton(label='管理预设')
+    manage_presets.set_name('wardrobe-preset-manage')
+    toolbar.pack_start(manage_presets, False, False, 0)
     commit = Gtk.Button(label='保存并关闭')
     commit.get_style_context().add_class('commit')
     commit.set_sensitive(False)
     toolbar.pack_end(commit, False, False, 0)
     toolbar.pack_end(theme, False, False, 0)
     box.pack_start(toolbar, False, False, 0)
+    preset_actions = Gtk.Box(spacing=8)
+    preset_actions.set_no_show_all(True)
+    save_slot_button = Gtk.Button(label='保存当前到槽位')
+    save_slot_button.set_name('wardrobe-preset-save')
+    rename_slot_button = Gtk.Button(label='改名')
+    rename_slot_button.set_name('wardrobe-preset-rename')
+    reset_slot_button = Gtk.Button(label='恢复默认')
+    reset_slot_button.set_name('wardrobe-preset-reset')
+    for slot_button in (save_slot_button, rename_slot_button, reset_slot_button):
+        preset_actions.pack_start(slot_button, True, True, 0)
+    box.pack_start(preset_actions, False, False, 0)
     groups = wardrobe_groups(catalog)
     items = {item['id']: item for item in catalog['items']}
     category = Gtk.ComboBoxText()
@@ -545,6 +818,12 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, True, 8,
             width, height, width * 4)
 
+    accessory = Gtk.ComboBoxText()
+    accessory.set_name('wardrobe-accessory')
+    accessory.set_no_show_all(True)
+    accessory.get_accessible().set_name('选择要调色的配饰')
+    box.pack_start(accessory, False, False, 0)
+    focused_item = None
     color = Gtk.Box(spacing=4)
     color.set_name('wardrobe-color')
     skin = Gtk.Box(spacing=4)
@@ -556,18 +835,39 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         row.pack_start(caption, False, False, 0)
         row.pack_start(control, True, True, 0)
         box.pack_start(row, False, False, 0)
+    link_sleeves = load_sleeve_link(saved)
+    sleeve_link = Gtk.CheckButton(label='衣袖跟随上衣配色')
+    sleeve_link.set_name('wardrobe-link-sleeves')
+    sleeve_link.set_active(link_sleeves)
+    box.pack_start(sleeve_link, False, False, 0)
     status = Gtk.Label(wrap=True, max_width_chars=46)
     box.pack_start(status, False, False, 0)
     buttons = Gtk.Box(spacing=8)
     box.pack_start(buttons, False, False, 0)
     import_button = Gtk.Button(label='导入原版存档…')
+    export_button = Gtk.Button(label='导出搭配…')
+    png_button = Gtk.Button(label='导出透明 PNG…')
     random_button = Gtk.Button(label='随机搭配')
+    clear_button = Gtk.Button(label='清空穿搭')
+    clear_button.set_name('wardrobe-clear')
+    clear_button.set_tooltip_text('卸下服饰与配件，保留默认前后发')
+    clear_button.set_sensitive(False)
+    undo_button = Gtk.Button(label='↶ 撤销')
+    undo_button.set_name('wardrobe-undo')
+    undo_button.set_sensitive(False)
     save_button = Gtk.Button(label='保存为启动装扮')
     save_button.set_sensitive(False)
     buttons.pack_start(import_button, True, True, 0)
+    buttons.pack_start(export_button, True, True, 0)
+    buttons.pack_start(png_button, True, True, 0)
     buttons.pack_start(random_button, True, True, 0)
+    buttons.pack_start(clear_button, True, True, 0)
+    buttons.pack_start(undo_button, True, True, 0)
     buttons.pack_start(save_button, True, True, 0)
     current = None
+    undo_history = []
+    pending_undo_transitions = []
+    pending_undo_restore = None
     preview_valid = False
     preview_pending = False
     close_after_preview = False
@@ -590,9 +890,12 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     thumbnails_allowed = threading.Event()
     part_tiles = {}
     preview_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wardrobe-preview')
+    png_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wardrobe-png',
+                                      initializer=_lower_worker_priority)
     thumbnail_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wardrobe-thumbs',
                                            initializer=_lower_worker_priority)
     preview_future = None
+    png_future = None
     preview_source = None
     thumbnail_future = None
     handoff_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix='wardrobe-outfit',
@@ -620,7 +923,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     def make_palette(row, palette):
         buttons = {}
         first = None
-        for entry in palette:
+        for index, entry in enumerate(palette):
             rgb = appearance_rgb(entry['color'], palette)
             button = Gtk.RadioButton.new_from_widget(first)
             if first is None:
@@ -628,7 +931,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             button.set_mode(False)
             button.get_style_context().add_class('swatch')
             paint_swatch(button, rgb, entry['name'])
-            button.connect('toggled', change_color, row, entry['color'])
+            button.connect('toggled', change_color, row, entry['color'], index)
             row.pack_start(button, False, False, 0)
             buttons.setdefault(rgb, button)
         custom = Gtk.RadioButton.new_from_widget(first)
@@ -638,10 +941,21 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         row.pack_start(custom, False, False, 0)
         return buttons, custom
 
+    def dye_target(key):
+        if key not in STACK_CATEGORIES:
+            return None
+        item = items.get(focused_item, {})
+        if item.get('category') == key and _can_dye_item(item, current):
+            return item
+        return None
+
     def sync_palette(controls, key):
         buttons, custom = controls
         # Numeric IDs in imported appearances use the same palette as the renderer.
-        rgb = appearance_rgb(current['colors'].get(key, ''), catalog['palettes'])
+        target = dye_target(key)
+        index = _item_color_index(target, current, catalog['palettes']) if target else None
+        value = current['colors'].get(key, '') if index is None else index
+        rgb = appearance_rgb(value, catalog['palettes'])
         selected = buttons.get(rgb)
         if selected is None:
             paint_swatch(custom, rgb, '存档配色（自定义）')
@@ -652,9 +966,12 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         selected.set_active(True)
 
     def add_tile(item_id, label):
-        first = part_tiles[''][0] if part_tiles else None
-        button = Gtk.RadioButton.new_from_widget(first)
-        button.set_mode(False)
+        if category.get_active_id() in STACK_CATEGORIES:
+            button = Gtk.ToggleButton()
+        else:
+            first = part_tiles[''][0] if part_tiles else None
+            button = Gtk.RadioButton.new_from_widget(first)
+            button.set_mode(False)
         button.set_size_request(148, 48)
         button.set_tooltip_text(label)
         button.get_accessible().set_name(label)
@@ -678,18 +995,19 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
 
     def refresh_editor():
         nonlocal syncing, thumbnail_generation, thumbnail_cancel, thumbnail_future, editor_parts
-        nonlocal deferred_thumbnails
+        nonlocal deferred_thumbnails, focused_item
         if current is None:
             return
         key = category.get_active_id()
         group = next((g for g in groups if g['key'] == key), None)
         chosen = current['selected'].get(key, '') if group else ''
         ids = wearable_ids(group, items) if group else []
-        orphan = chosen if chosen and chosen not in ids else ''
+        equipped = selected_ids(key, chosen)
+        orphans = tuple(entry for entry in equipped if entry not in ids)
         syncing = True
         try:
-            if editor_parts != (key, orphan):
-                editor_parts = key, orphan
+            if editor_parts != (key, orphans):
+                editor_parts = key, orphans
                 thumbnail_cancel.set()
                 if thumbnail_future is not None:
                     thumbnail_future.cancel()
@@ -701,16 +1019,29 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                     child.destroy()
                 part.set_sensitive(group is not None)
                 add_tile('', '无')
-                for item_id in ids + ([orphan] if orphan else []):
+                for item_id in ids + list(orphans):
                     label = items.get(item_id, {}).get('label', item_id)
-                    if item_id == orphan:
+                    if item_id in orphans:
                         label += '（存档）'
                     add_tile(item_id, label)
                     if item_id in items and item_id not in thumbnails:
                         deferred_thumbnails.append(item_id)
                 part.show_all()
                 scroll.get_vadjustment().set_value(0)
-            part_tiles[chosen][0].set_active(True)
+            accessory.remove_all()
+            if key in STACK_CATEGORIES:
+                for entry, (button, _) in part_tiles.items():
+                    button.set_active(entry in equipped if entry else not equipped)
+                if focused_item not in equipped:
+                    focused_item = next(iter(equipped), None)
+                for entry in equipped:
+                    label = items.get(entry, {}).get('label', entry)
+                    accessory.append(entry, f'单独调色：{label}（{len(equipped)}/{stack_limit(key)}）')
+                if focused_item:
+                    accessory.set_active_id(focused_item)
+            else:
+                part_tiles[chosen][0].set_active(True)
+            accessory.set_visible(key in STACK_CATEGORIES and len(equipped) > 1)
             sync_palette(tints, key)
             sync_palette(tones, 'skin')
         finally:
@@ -746,10 +1077,14 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             status.set_text(f'缩略图不可用：{error}')
         return False
 
-    def show(appearance):
+    def show(appearance, *, record_undo=False):
         nonlocal current, preview_rig, preview_generation, preview_cancel
         nonlocal preview_source, preview_valid, preview_pending, close_after_preview
-        nonlocal handoff_future
+        nonlocal handoff_future, pending_undo_restore
+        if not record_undo:
+            pending_undo_transitions.clear()
+        elif pending_undo_restore is not None:
+            pending_undo_restore = None
         if handoff_future is not None:
             handoff_future.cancel()
             handoff_future = None
@@ -768,7 +1103,12 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         preview_pixbufs.clear()
         commit.set_label('保存并关闭')
         commit.set_sensitive(current is not None)
-        current = appearance
+        undo_button.set_sensitive(False)
+        next_appearance = deepcopy(appearance)
+        sync_sleeve_color(next_appearance['colors'], link_sleeves)
+        if record_undo and current is not None:
+            pending_undo_transitions.append((deepcopy(current), deepcopy(next_appearance)))
+        current = next_appearance
         save_button.set_sensitive(False)
         status.set_text(f"{appearance['name']}（预览载入中）")
         refresh_editor()
@@ -928,7 +1268,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
 
     def apply_preview(generation, appearance_key, rig, frame, error):
         nonlocal preview_rig, preview_started, preview_valid, preview_pending
-        nonlocal close_after_preview
+        nonlocal close_after_preview, pending_undo_transitions, pending_undo_restore
         if generation != preview_generation or preview_cancel.is_set():
             return False
         preview_pending = False
@@ -938,10 +1278,24 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if error is not None:
             preview_cancel.set()
             thumbnails_allowed.set()
+            if pending_undo_restore is not None:
+                undo_history.append(pending_undo_restore)
+                pending_undo_restore = None
+            pending_undo_transitions.clear()
+            undo_button.set_sensitive(bool(undo_history))
             status.set_text(f'无法预览，未保存：{error}')
             commit.set_label('重试预览')
             return False
         preview_valid = True
+        clear_button.set_sensitive(True)
+        if pending_undo_restore is not None:
+            pending_undo_restore = None
+        else:
+            for previous, next_appearance in pending_undo_transitions:
+                push_undo_snapshot(undo_history, previous, next_appearance,
+                                   catalog['palettes'])
+        pending_undo_transitions.clear()
+        undo_button.set_sensitive(bool(undo_history))
         # Validation is complete. A closing window won't paint another frame.
         if should_close and persist():
             window.destroy()
@@ -960,40 +1314,270 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             prefetch_next()
         return False
 
-    def change_color(button, row, value):
+    def change_color(button, row, value, index):
         if syncing or current is None or not button.get_active():
             return
         key = 'skin' if row is skin else category.get_active_id()
-        edit('colors', key, value)
+        target = dye_target(key)
+        if target:
+            edit('itemColors', target['id'], index)
+        else:
+            edit('colors', key, value)
 
     tints = make_palette(color, catalog['palettes'])
     tones = make_palette(skin, catalog['skinPalettes'])
 
+    def focus_accessory(control):
+        nonlocal focused_item
+        if not syncing and control.get_active_id():
+            focused_item = control.get_active_id()
+            refresh_editor()
+
+    accessory.connect('changed', focus_accessory)
+
     def change_part(button, item_id):
-        if not syncing and not closed and current is not None and button.get_active():
-            edit('selected', category.get_active_id(), item_id)
+        nonlocal focused_item
+        if syncing or closed or current is None:
+            return
+        key = category.get_active_id()
+        if key in STACK_CATEGORIES:
+            equipped = selected_ids(key, current['selected'].get(key, ''))
+            if not item_id and not equipped:
+                refresh_editor()
+                return
+            if item_id and item_id not in equipped:
+                if len(equipped) >= stack_limit(key):
+                    refresh_editor()
+                    status.set_text(f'这一类最多 {stack_limit(key)} 件，请先取消一件')
+                    return
+                focused_item = item_id
+        elif not button.get_active():
+            return
+        edit('selected', key, item_id)
 
     def edit(field, key, value):
-        if current[field].get(key, '') == value:
+        previous = current.get(field)
+        if (not (field == 'selected' and key in STACK_CATEGORIES)
+                and isinstance(previous, dict) and previous.get(key, '') == value
+                and (field != 'itemColors' or type(previous[key]) is int)):
             return
         candidate = deepcopy(current)
-        candidate[field][key] = value
+        if field == 'selected':
+            select_part(candidate[field], key, value)
+        elif field == 'colors':
+            linked_colors(candidate[field], key, value, link_sleeves)
+        else:
+            if not isinstance(previous, dict):
+                candidate[field] = {}
+            candidate[field][key] = value
         candidate['name'] = '自定义装扮（未保存）'
         try:
-            show(candidate)
+            show(candidate, record_undo=True)
             combo.set_active(0)
         except (OSError, ValueError, KeyError) as exc:
             refresh_editor()
             status.set_text(f'无法预览：{exc}')
 
+    def toggle_sleeve_link(button):
+        nonlocal link_sleeves, syncing
+        if syncing:
+            return
+        enabled = button.get_active()
+        try:
+            save_sleeve_link(saved, enabled)
+        except OSError as exc:
+            syncing = True
+            button.set_active(link_sleeves)
+            syncing = False
+            status.set_text(f'无法保存衣袖配色偏好：{exc}')
+            return
+        link_sleeves = enabled
+        if enabled and current is not None:
+            candidate = deepcopy(current)
+            sync_sleeve_color(candidate['colors'], True)
+            try:
+                show(candidate, record_undo=True)
+                combo.set_active(0)
+            except (OSError, ValueError, KeyError) as exc:
+                status.set_text(f'无法预览：{exc}')
+
+    sleeve_link.connect('toggled', toggle_sleeve_link)
+
+    def selected_slot():
+        index = combo.get_active() - 1
+        return index if 0 <= index < len(presets) else None
+
+    def refresh_preset_combo(active_index=None):
+        nonlocal syncing
+        syncing = True
+        combo.remove_all()
+        combo.append_text('选择预设…')
+        for preset in presets:
+            combo.append_text(preset['name'])
+        combo.set_active(active_index + 1 if active_index is not None else 0)
+        syncing = False
+
+    def persist_slot(index, value):
+        updated = deepcopy(presets)
+        updated[index] = deepcopy(value)
+        save_wardrobe_presets(preset_file, updated)
+        presets[:] = updated
+        catalog['presets'] = presets
+        refresh_preset_combo(index)
+
+    def toggle_preset_management(button):
+        active = button.get_active()
+        button.set_label('完成' if active else '管理预设')
+        if active:
+            preset_actions.show_all()
+        else:
+            preset_actions.hide()
+        enabled = selected_slot() is not None
+        for action in (save_slot_button, rename_slot_button, reset_slot_button):
+            action.set_sensitive(enabled)
+        status.set_text('选择槽位保存或改名；恢复默认会重置该槽位。' if active
+                        else current['name'] if current is not None else '')
+
+    def slot_changed(widget):
+        enabled = selected_slot() is not None
+        for action in (save_slot_button, rename_slot_button, reset_slot_button):
+            action.set_sensitive(enabled)
+
+    def save_current_to_slot(_button):
+        index = selected_slot()
+        if index is None or current is None or preview_pending or not preview_valid:
+            status.set_text('先选择一个预设槽位，并等待当前预览完成。')
+            return
+        value = deepcopy(current)
+        value['name'] = presets[index]['name']
+        try:
+            persist_slot(index, value)
+            status.set_text(f'已保存到「{value["name"]}」。')
+        except (OSError, ValueError, TypeError) as exc:
+            status.set_text(f'无法保存预设：{exc}')
+
+    def rename_slot(_button):
+        index = selected_slot()
+        if index is None:
+            return
+        dialog = Gtk.Dialog(title='给搭配改名', transient_for=window, modal=True)
+        dialog.add_button('取消', Gtk.ResponseType.CANCEL)
+        dialog.add_button('保存名字', Gtk.ResponseType.ACCEPT)
+        entry = Gtk.Entry()
+        entry.set_max_length(16)
+        entry.set_text(presets[index]['name'])
+        dialog.get_content_area().pack_start(entry, True, True, 12)
+        dialog.show_all()
+        entry.grab_focus()
+        response = dialog.run()
+        name = entry.get_text().strip()[:16]
+        dialog.destroy()
+        if response != Gtk.ResponseType.ACCEPT or not name:
+            return
+        value = deepcopy(presets[index])
+        value['name'] = name
+        try:
+            persist_slot(index, value)
+            status.set_text('预设名称已保存。')
+        except (OSError, ValueError, TypeError) as exc:
+            status.set_text(f'无法保存预设名称：{exc}')
+
+    def reset_slot(_button):
+        index = selected_slot()
+        if index is None:
+            return
+        try:
+            persist_slot(index, default_presets[index])
+            status.set_text(f'已恢复「{default_presets[index]["name"]}」默认搭配。')
+        except (OSError, ValueError, TypeError) as exc:
+            status.set_text(f'无法恢复预设：{exc}')
+
     def choose_preset(widget):
+        if syncing:
+            return
         index = widget.get_active() - 1
+        slot_changed(widget)
         if index >= 0:
             try:
-                show(presets[index])
+                show(presets[index], record_undo=True)
             except (OSError, ValueError, KeyError) as exc:
                 widget.set_active(0)
                 status.set_text(f'无法预览：{exc}')
+
+    manage_presets.connect('toggled', toggle_preset_management)
+    combo.connect('changed', slot_changed)
+    save_slot_button.connect('clicked', save_current_to_slot)
+    rename_slot_button.connect('clicked', rename_slot)
+    reset_slot_button.connect('clicked', reset_slot)
+
+    def undo_last_change(_button):
+        nonlocal pending_undo_restore
+        if preview_pending or not undo_history:
+            return
+        pending_undo_restore = deepcopy(undo_history.pop())
+        undo_button.set_sensitive(False)
+        show(pending_undo_restore)
+        combo.set_active(0)
+
+    def export_file(_):
+        dialog = Gtk.FileChooserDialog(title='导出装扮 JSON', transient_for=window,
+                                       action=Gtk.FileChooserAction.SAVE)
+        dialog.set_do_overwrite_confirmation(True)
+        dialog.set_current_name('youzipet-outfit.json')
+        dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '保存', Gtk.ResponseType.ACCEPT)
+        try:
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                export_appearance(Path(dialog.get_filename()), current)
+                status.set_text('搭配 JSON 已导出。')
+        except (OSError, ValueError) as exc:
+            status.set_text(f'无法导出：{exc}')
+        finally:
+            dialog.destroy()
+
+    def export_png(_):
+        nonlocal png_future
+        if current is None or not preview_valid:
+            status.set_text('请等待当前搭配预览完成后再导出。')
+            return
+        dialog = Gtk.FileChooserDialog(title='导出透明 PNG', transient_for=window,
+                                       action=Gtk.FileChooserAction.SAVE)
+        dialog.set_do_overwrite_confirmation(True)
+        dialog.set_current_name('棉糖搭配.png')
+        png_filter = Gtk.FileFilter()
+        png_filter.set_name('PNG 图片')
+        png_filter.add_mime_type('image/png')
+        png_filter.add_pattern('*.png')
+        dialog.add_filter(png_filter)
+        dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '保存', Gtk.ResponseType.ACCEPT)
+        try:
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                target = Path(dialog.get_filename())
+                if target.suffix.lower() != '.png':
+                    target = target.with_suffix('.png')
+                snapshot = deepcopy(current)
+                elapsed = time.monotonic() - preview_started
+                png_button.set_sensitive(False)
+                status.set_text('正在生成透明 PNG…')
+                png_future = png_executor.submit(
+                    export_transparent_png, target, root, catalog, snapshot, elapsed)
+
+                def finish_export():
+                    if not png_future.done():
+                        return not closed
+                    try:
+                        png_future.result()
+                        status.set_text('透明 PNG 已导出。')
+                    except Exception as exc:
+                        status.set_text(f'无法导出透明 PNG：{exc}')
+                    finally:
+                        png_button.set_sensitive(preview_valid and not closed)
+                    return False
+
+                GLib.timeout_add(40, finish_export)
+        except (OSError, ValueError, KeyError) as exc:
+            status.set_text(f'无法导出透明 PNG：{exc}')
+        finally:
+            dialog.destroy()
 
     def choose_file(_):
         dialog = Gtk.FileChooserDialog(title='导入原版装扮', transient_for=window,
@@ -1001,7 +1585,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '打开', Gtk.ResponseType.ACCEPT)
         try:
             if dialog.run() == Gtk.ResponseType.ACCEPT:
-                show(load_appearance(Path(dialog.get_filename())))
+                show(load_appearance(Path(dialog.get_filename())), record_undo=True)
                 combo.set_active(0)
         except (OSError, ValueError, KeyError) as exc:
             status.set_text(f'无法导入：{exc}')
@@ -1079,7 +1663,16 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if current is None:
             return
         try:
-            show(randomize_appearance(catalog, current, random))
+            show(randomize_appearance(catalog, current, random), record_undo=True)
+            combo.set_active(0)
+        except (OSError, ValueError, KeyError) as exc:
+            status.set_text(f'无法预览：{exc}')
+
+    def clear_current(_button):
+        if current is None:
+            return
+        try:
+            show(clear_appearance(catalog, current), record_undo=True)
             combo.set_active(0)
         except (OSError, ValueError, KeyError) as exc:
             status.set_text(f'无法预览：{exc}')
@@ -1087,7 +1680,11 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     category.connect('changed', lambda _: refresh_editor())
     combo.connect('changed', choose_preset)
     import_button.connect('clicked', choose_file)
+    export_button.connect('clicked', export_file)
+    png_button.connect('clicked', export_png)
     random_button.connect('clicked', randomize)
+    clear_button.connect('clicked', clear_current)
+    undo_button.connect('clicked', undo_last_change)
     save_button.connect('clicked', lambda _: persist(explicit=True))
     commit.connect('clicked', commit_or_retry)
     window.connect('delete-event', save_before_close)
@@ -1131,6 +1728,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if preview_rig is not None:
             preview_rig['cancel'].set()
         preview_executor.shutdown(wait=False, cancel_futures=True)
+        png_executor.shutdown(wait=False, cancel_futures=True)
         thumbnail_executor.shutdown(wait=False, cancel_futures=True)
         Gtk.main_quit()
 

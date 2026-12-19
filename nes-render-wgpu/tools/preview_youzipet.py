@@ -4,6 +4,7 @@ import argparse
 import contextlib
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -41,6 +42,72 @@ def layer_tint(item, preset, palettes):
     return tuple(1 + (channel / 255 - 1) * strength for channel in rgb)
 
 
+STACK_CATEGORIES = {'headwear', 'hairAcc', 'ears', 'tail', 'glasses', 'faceAcc',
+                  'topAcc', 'streak', 'hairHighlight', 'eyeHighlight', 'sideHair', 'pupil'}
+
+
+def stack_limit(key):
+    return 2 if key in ('sideHair', 'pupil') else 5
+
+
+def selected_ids(key, value):
+    """Keep legacy scalar slots; normalize Android stacks in selection order."""
+    if isinstance(value, str):
+        return [value] if value else []
+    if (key not in STACK_CATEGORIES or not isinstance(value, list)
+            or not all(isinstance(entry, str) for entry in value)):
+        raise ValueError(f'invalid equipped item ID: {key}')
+    return list(dict.fromkeys(entry for entry in value if entry))[:stack_limit(key)]
+
+
+def _can_dye_item(item, appearance):
+    if item.get('skin') or item.get('fixedColor') is True:
+        return False
+    if item.get('category') == 'pupil':
+        dual = appearance.get('pupilHeterochromia')
+        if isinstance(dual, dict) and dual.get('enabled'):
+            return False
+    return item.get('category') in STACK_CATEGORIES
+
+
+def _item_color_index(item, appearance, palettes):
+    if not _can_dye_item(item, appearance):
+        return None
+    item_id = item.get('id')
+    colors = appearance.get('itemColors')
+    if not isinstance(colors, dict):
+        return None
+    index = colors.get(item_id)
+    if type(index) is not int or not 0 <= index < len(palettes):
+        return None
+    return index
+
+
+def _item_color_rgba(image, sprite, item, index, palettes):
+    color = appearance_rgb(str(index), palettes)
+    if color is None:
+        return image
+    if item.get('category') in {'eyes', 'brows', 'mouth', 'glasses'}:
+        color = tuple(channel * 0.72 for channel in color)
+    base_lum = 162 if item.get('category') in {
+        'front', 'back', 'ponytail', 'tuft', 'sideHair', 'streak'} else sprite.get('baseLum', 0)
+    try:
+        base_lum = float(base_lum)
+    except (TypeError, ValueError):
+        base_lum = 0.0
+    pixels = bytearray(image.tobytes())
+    for offset in range(0, len(pixels), 4):
+        if pixels[offset + 3] == 0:
+            continue
+        red, green, blue = pixels[offset:offset + 3]
+        lum = red * 0.2126 + green * 0.7152 + blue * 0.0722
+        shade = (lum - base_lum) * 0.85
+        for channel, source in enumerate((red, green, blue)):
+            pixels[offset + channel] = max(0, min(255, round(
+                source * 0.08 + (color[channel] + shade) * 0.92)))
+    return Image.frombytes('RGBA', image.size, bytes(pixels))
+
+
 def resize_rgba(image, size):
     """Use an integer reduction before Lanczos on large, alpha-correct downscales."""
     if image.width >= size[0] * 4 and image.height >= size[1] * 4:
@@ -57,6 +124,157 @@ def tint_rgba(image, tint):
     return image.point(lut + list(range(256)))
 
 
+def _heterochromia_setting(item, appearance):
+    item_id = item.get('id')
+    category = item.get('category')
+    if category == 'pupil':
+        key = 'pupilHeterochromia'
+    elif category == 'eyes' and item_id != 'l53' and (item_id == 'l51' or item.get('normalEyes')):
+        key = 'heterochromia'
+    else:
+        return None
+    setting = appearance.get(key)
+    return setting if isinstance(setting, dict) and setting.get('enabled') is True else None
+
+
+def _heterochromia_rgba(image, sprite, item, appearance, palettes, canvas_width):
+    """Apply Android's eye tint to original pixels; preserve alpha."""
+    item_id = item.get('id', sprite.get('itemId'))
+    if item_id == 'l53':
+        return None
+    setting = _heterochromia_setting(item, appearance)
+    if setting is None:
+        return None
+    category = item.get('category')
+    pupil = category == 'pupil'
+
+    def side_color(side, fallback):
+        value = setting.get(side, fallback)
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            numeric = float(fallback)
+        if not numeric.is_integer() or numeric <= 0 or numeric >= len(palettes):
+            numeric = float(fallback)
+        if numeric <= 0 or numeric >= len(palettes):
+            return None
+        return appearance_rgb(str(int(numeric)), palettes)
+
+    left, right = side_color('left', 7), side_color('right', 5)
+    base_lum = sprite.get('baseLum')
+    try:
+        base_lum = float(base_lum)
+        canvas_width = float(canvas_width)
+    except (TypeError, ValueError):
+        return None
+    if (left is None or right is None or not math.isfinite(base_lum)
+            or not math.isfinite(canvas_width) or canvas_width <= 0):
+        return None
+
+    pixels = bytearray(image.tobytes())
+    width = image.width
+    scale_x = float(sprite.get('w', width)) / max(1, width)
+    eye_midpoint = canvas_width * 0.5
+    for offset in range(0, len(pixels), 4):
+        alpha = pixels[offset + 3]
+        if alpha == 0:
+            continue
+        red, green, blue = pixels[offset:offset + 3]
+        luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722
+        if not pupil and luminance > 225:
+            continue
+        source_x = (offset // 4) % width
+        canvas_x = float(sprite.get('x', 0)) + source_x * scale_x
+        color = left if canvas_x < eye_midpoint else right
+        strength = 1.0 if pupil else 0.72
+        shade = (luminance - base_lum) * 0.85
+        for channel, source in enumerate((red, green, blue)):
+            target = source * 0.08 + (color[channel] * strength + shade) * 0.92
+            pixels[offset + channel] = max(0, min(255, round(target)))
+    return Image.frombytes('RGBA', image.size, bytes(pixels))
+
+
+def _hair_gradient_setting(item, appearance):
+    setting = appearance.get('hairGradient')
+    if (item.get('category') in {'front', 'back', 'ponytail', 'tuft', 'sideHair'}
+            and isinstance(setting, dict) and setting.get('enabled') is True):
+        return setting
+    return None
+
+
+def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
+    """Apply Android's outfit-wide hair gradient to native source pixels."""
+    setting = _hair_gradient_setting(item, appearance)
+    if setting is None:
+        return None
+    count = len(palettes)
+
+    def palette_color(value, fallback):
+        try:
+            index = int(value)
+            if float(value) != index or not 0 <= index < count:
+                index = fallback
+        except (TypeError, ValueError, OverflowError):
+            index = fallback
+        return appearance_rgb(str(index), palettes) if index else None
+
+    start = palette_color(setting.get('from', 0), 0)
+    end = palette_color(setting.get('to', 28), 28)
+    direction = setting.get('direction', 'vertical')
+    if direction not in {'vertical', 'horizontal', 'tips'}:
+        direction = 'vertical'
+    selected_ids = set()
+    for category in ('front', 'back', 'ponytail', 'tuft', 'sideHair'):
+        value = appearance.get('selected', {}).get(category, '')
+        if isinstance(value, list):
+            selected_ids.update(entry for entry in value if entry)
+        elif isinstance(value, str) and value:
+            selected_ids.add(value)
+    selected_sprites = [entry for entry in catalog['sprites']
+                        if entry.get('itemId') in selected_ids]
+    if not selected_sprites:
+        return None
+    left = min(entry['x'] for entry in selected_sprites)
+    top = min(entry['y'] for entry in selected_sprites)
+    right = max(entry['x'] + entry['w'] for entry in selected_sprites)
+    bottom = max(entry['y'] + entry['h'] for entry in selected_sprites)
+    item_id = item.get('id', sprite.get('itemId'))
+    base_lum = 162 if item.get('category') in {
+        'front', 'back', 'ponytail', 'tuft', 'sideHair'} else sprite.get('baseLum')
+    try:
+        base_lum = float(base_lum)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(base_lum):
+        return None
+    px_width, px_height = image.size
+    scale_x = float(sprite.get('w', px_width)) / max(1, px_width)
+    scale_y = float(sprite.get('h', px_height)) / max(1, px_height)
+    pixels = bytearray(image.tobytes())
+    for offset in range(0, len(pixels), 4):
+        if pixels[offset + 3] == 0:
+            continue
+        source_x, source_y = (offset // 4) % px_width, (offset // 4) // px_width
+        gx = float(sprite.get('x', 0)) + source_x * scale_x
+        gy = float(sprite.get('y', 0)) + source_y * scale_y
+        t = ((gx - left) / max(1, right - left) if direction == 'horizontal'
+             else (gy - top) / max(1, bottom - top))
+        if direction == 'tips':
+            t = (t - 0.55) / 0.45
+        t = max(0.0, min(1.0, t))
+        t = t * t * (3.0 - 2.0 * t)
+        red, green, blue = pixels[offset:offset + 3]
+        luminance = red * 0.2126 + green * 0.7152 + blue * 0.0722
+        shade = (luminance - base_lum) * 0.85
+        for channel, source in enumerate((red, green, blue)):
+            first = (source * 0.08 + (start[channel] + shade) * 0.92
+                     if start is not None else source)
+            second = (source * 0.08 + (end[channel] + shade) * 0.92
+                      if end is not None else source)
+            pixels[offset + channel] = max(0, min(255, round(first * (1 - t) + second * t)))
+    return Image.frombytes('RGBA', image.size, bytes(pixels))
+
+
 def load_appearance(path):
     return parse_appearance(path.read_bytes(), path.name)
 
@@ -70,12 +288,19 @@ def parse_appearance(payload, name):
         raise ValueError('appearance colors must be an object')
     for category, key in data['selected'].items():
         if not isinstance(key, str):
-            raise ValueError(f'equipped item ID must be a string: {category}')
-    return {'name': name, 'selected': data['selected'], 'colors': colors}
+            data['selected'][category] = selected_ids(category, key)
+    appearance = {'name': name, 'selected': data['selected'], 'colors': colors}
+    for key in ('heterochromia', 'pupilHeterochromia', 'hairGradient', 'itemColors'):
+        if key in data:
+            appearance[key] = data[key]
+    return appearance
 
 
 def appearance_payload(appearance):
     payload = {key: appearance[key] for key in ('selected', 'colors')}
+    payload.update((key, appearance[key]) for key in
+                   ('heterochromia', 'pupilHeterochromia', 'hairGradient', 'itemColors')
+                   if key in appearance)
     return (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
 
 
@@ -129,7 +354,9 @@ def outfit_layers(catalog, appearance):
     # Match Godot: equip by ID, not by slot name; missing IDs are skipped.
     selected = appearance['selected']
     equipped = Counter(catalog['skinIds'])
-    equipped.update(v for k, v in selected.items() if k != 'skin' and v)
+    for key, value in selected.items():
+        if key != 'skin':
+            equipped.update(selected_ids(key, value))
     dress = next((item for item in catalog['items'] if item['id'] == selected.get('dress')), None)
     items = [item for item in catalog['items'] for _ in range(equipped[item['id']])]
     sprites = {sprite['id']: sprite for sprite in catalog['sprites']}
@@ -195,14 +422,60 @@ def write_outfit_bundle(root, catalog, preset, scratch, *, canceled=lambda: Fals
         w = max(1, round(layer['w'] * scale))
         h = max(1, round(layer['h'] * scale))
         src = root / 'assets/parts' / Path(layer['src']).name
-        if load_scaled is not None:
-            rgba = load_scaled(src, (w, h))
-        elif load_rgba is None:
-            with Image.open(src) as image:
-                rgba = resize_rgba(image.convert('RGBA'), (w, h))
+        item = item_by_id.get(layer.get('itemId'), {})
+        item_id = item.get('id', layer.get('itemId'))
+        raw_eye = item_id == 'l53' or item.get('fixedColor') is True
+        item_color = _item_color_index(item, preset, catalog['palettes'])
+        if raw_eye:
+            if load_rgba is None:
+                with Image.open(src) as image:
+                    native = image.convert('RGBA')
+            else:
+                native = load_rgba(src)
+            rgba = resize_rgba(native, (w, h))
+        elif item_color is not None:
+            if load_rgba is None:
+                with Image.open(src) as image:
+                    native = image.convert('RGBA')
+            else:
+                native = load_rgba(src)
+            colored = native if item_color == 0 else _item_color_rgba(
+                native, layer, item, item_color, catalog['palettes'])
+            rgba = resize_rgba(colored, (w, h))
+        elif _hair_gradient_setting(item, preset) is not None:
+            if load_rgba is None:
+                with Image.open(src) as image:
+                    native = image.convert('RGBA')
+            else:
+                native = load_rgba(src)
+            gradient = _hair_gradient_rgba(native, layer, item, preset,
+                                           catalog['palettes'], catalog)
+            if gradient is not None:
+                rgba = resize_rgba(gradient, (w, h))
+            elif load_scaled is not None:
+                rgba = tint_rgba(load_scaled(src, (w, h)), tint)
+            else:
+                rgba = tint_rgba(resize_rgba(native, (w, h)), tint)
+        elif _heterochromia_setting(item, preset) is not None:
+            if load_rgba is None:
+                with Image.open(src) as image:
+                    native = image.convert('RGBA')
+            else:
+                native = load_rgba(src)
+            heterochromia = _heterochromia_rgba(
+                native, layer, item, preset, catalog['palettes'],
+                catalog.get('canvas', (1525, 2048))[0])
+            if heterochromia is not None:
+                rgba = resize_rgba(heterochromia, (w, h))
+            elif load_scaled is not None:
+                rgba = tint_rgba(load_scaled(src, (w, h)), tint)
+            else:
+                rgba = tint_rgba(resize_rgba(native, (w, h)), tint)
+        elif load_scaled is not None:
+            rgba = tint_rgba(load_scaled(src, (w, h)), tint)
         else:
-            rgba = resize_rgba(load_rgba(src), (w, h))
-        rgba = tint_rgba(rgba, tint)
+            with Image.open(src) as image:
+                rgba = tint_rgba(resize_rgba(image.convert('RGBA'), (w, h)), tint)
         cut = w // 2
         parts = [(0, w)] if not eye_pair or cut == 0 else [(0, cut), (cut, w)]
         bone = {'head': 1, 'hair': 2, 'armL': 3, 'armR': 4, 'legL': 5, 'legLLower': 6,

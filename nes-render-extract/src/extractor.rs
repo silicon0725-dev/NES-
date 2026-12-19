@@ -373,15 +373,8 @@ impl RenderExtractor {
             server.set_z(handle, z, node_order);
             server.set_visible(handle, visible);
             // —— S12-3 任务 4：滚动烘焙 + 滚动条 + 自动裁剪（D6）——
-            // 前序遍历的每个节点都取一次滚动上下文（纯函数：祖先滚动
-            // 偏移和 + 祖先 ScrollView 视口矩形交集）。四类承载
-            // ControlState 的准入（Control / Button / TextInput / List）
-            // 在推送前完成：① 烘焙祖先滚动平移；② ScrollView 自身发
-            // 滚动条视觉状态；③ 按类型推 SetClip。纯 Label 不参与 ——
-            // 自由文本既有观感不变。
-            let viewport = (frame.viewport.x, frame.viewport.y);
-            let (scroll_sum, ancestor_clip) =
-                scroll_context_of(tree, ui_states, node, viewport);
+            // 仅承载 ControlState 的布局项需要祖先滚动偏移和视口裁剪；
+            // Sprite/Label 不消费滚动上下文，避免在深场景树上重复遍历祖先链。
             // 恒裁剪类型（无滚动祖先也推自身矩形）：摊平四类 + ScrollView
             // 自身（ScrollView 走 Control 准入，按 kind 判定补上）。
             let always_clip = matches!(
@@ -395,6 +388,10 @@ impl RenderExtractor {
                 | Admission::Button(_, layout, _)
                 | Admission::TextInput(_, layout, _)
                 | Admission::List(_, layout, _) => {
+                    // 仅布局项消费滚动上下文；Sprite/Label 无需逐级扫描祖先。
+                    let viewport = (frame.viewport.x, frame.viewport.y);
+                    let (scroll_sum, ancestor_clip) =
+                        scroll_context_of(tree, ui_states, node, viewport);
                     // ① 滚动烘焙：祖先 ScrollView 把内容**向上**平移
                     //    scroll 渲染（坐标约定单处实现于 nes_scene::ui），
                     //    四边 offset 折进 +(0, -scroll_y) —— P1 冻结规则：
