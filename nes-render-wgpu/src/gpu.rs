@@ -310,9 +310,9 @@ unsafe extern "system" fn on_error(
 ///
 /// 候选顺序（前一个不存在就看下一个，**不猜版本**）：
 /// 1. 环境变量 `NES_RENDER_WGPU_LIB`（显式覆盖，最高优先级）；
-/// 2. `<crate>/../wgpu-win/lib/wgpu_native.dll`（S4.1 资产落点）；
-/// 3. `<crate>/../../temp/wgpu-win/lib/wgpu_native.dll`（会话中间产物目录）；
-/// 4. 工作目录下的 `wgpu_native.dll`。
+/// 2. 仓库旁的 `wgpu-win/lib` 或 `wgpu-linux/lib`；
+/// 3. 会话 `temp` 下对应的平台资产目录；
+/// 4. 工作目录下的平台库文件。
 ///
 /// 全部不存在时返回 [`BackendError::NoLibraryCandidates`] 并列出已尝试的路径 ——
 /// 这正是「如实报告阻塞点」要求的形态：宁可报告「没找到」，也不静默换一个版本。
@@ -322,9 +322,25 @@ pub fn locate_library() -> Result<PathBuf, BackendError> {
         candidates.push(PathBuf::from(explicit));
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest.join("../wgpu-win/lib/wgpu_native.dll"));
-    candidates.push(manifest.join("../../temp/wgpu-win/lib/wgpu_native.dll"));
-    candidates.push(PathBuf::from("wgpu_native.dll"));
+    #[cfg(windows)]
+    let (asset_dir, filename) = ("wgpu-win", "wgpu_native.dll");
+    #[cfg(not(windows))]
+    let (asset_dir, filename) = ("wgpu-linux", "libwgpu_native.so");
+    candidates.push(
+        manifest
+            .join("..")
+            .join(asset_dir)
+            .join("lib")
+            .join(filename),
+    );
+    candidates.push(
+        manifest
+            .join("../../temp")
+            .join(asset_dir)
+            .join("lib")
+            .join(filename),
+    );
+    candidates.push(PathBuf::from(filename));
 
     let mut tried: Vec<String> = Vec::new();
     for candidate in &candidates {
@@ -388,6 +404,69 @@ impl DeviceInfo {
     }
 }
 
+// Adapter information contains native-owned output strings.
+struct AdapterInfoMembers {
+    raw: ffi::AdapterInfo,
+    release: unsafe extern "system" fn(ffi::AdapterInfo),
+}
+
+impl Drop for AdapterInfoMembers {
+    fn drop(&mut self) {
+        // SAFETY: raw was initialized before the query. Each output allocation
+        // is released once through the matching native function, including
+        // partially populated output on a failed query.
+        unsafe { (self.release)(self.raw) };
+    }
+}
+
+fn read_adapter_info_using(
+    query: impl FnOnce(*mut ffi::AdapterInfo) -> i32,
+    release: unsafe extern "system" fn(ffi::AdapterInfo),
+) -> DeviceInfo {
+    let mut members = AdapterInfoMembers {
+        raw: ffi::AdapterInfo::default(),
+        release,
+    };
+    if query(&mut members.raw) != ffi::WGPU_STATUS_SUCCESS {
+        return DeviceInfo::default();
+    }
+    let raw = &members.raw;
+    DeviceInfo {
+        device: raw.device.to_string_lossy(),
+        vendor: raw.vendor.to_string_lossy(),
+        architecture: raw.architecture.to_string_lossy(),
+        description: raw.description.to_string_lossy(),
+        backend_type: raw.backend_type,
+        adapter_type: raw.adapter_type,
+        vendor_id: raw.vendor_id,
+        device_id: raw.device_id,
+    }
+}
+
+fn pump_callback(
+    cell: &CallbackCell,
+    tag: &'static str,
+    deadline: Instant,
+    mut process_events: impl FnMut(),
+    mut wait: impl FnMut(),
+) -> Result<CallbackOutcome, BackendError> {
+    loop {
+        if let Some(outcome) = cell.take() {
+            return Ok(outcome);
+        }
+        if Instant::now() >= deadline {
+            return Err(BackendError::Timeout(tag));
+        }
+        process_events();
+        // ProcessEvents can invoke the callback synchronously. Return its
+        // result immediately instead of sleeping after a completed request.
+        if let Some(outcome) = cell.take() {
+            return Ok(outcome);
+        }
+        wait();
+    }
+}
+
 // ------------------------------------------------------------ GpuContext
 
 /// 一个已装配好的 wgpu-native 设备上下文（实例 → 适配器 → 设备 → 队列）。
@@ -411,14 +490,27 @@ impl GpuContext {
 
     /// 用调用方给定的动态库路径装配上下文。
     pub fn open_at(lib_path: &Path) -> Result<Self, BackendError> {
+        let mut phase_started = std::env::var_os("YOUZIPET_PERF").map(|_| Instant::now());
+        let mut phase = |name: &str| {
+            if let Some(started) = phase_started.as_mut() {
+                let elapsed = started.elapsed();
+                *started = Instant::now();
+                eprintln!(
+                    "YouZiPet perf: GPU initialization {name} {:.2} ms",
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        };
         let lib = NativeLib::open(lib_path)?;
         let api = WgpuApi::load(&lib)?;
+        phase("library+symbols");
         let callbacks = Arc::new(GpuCallbacks::default());
         let userdata = Arc::as_ptr(&callbacks) as *mut c_void;
 
         let instance_desc = ffi::InstanceDescriptor::default();
         // SAFETY: `api` 的函数表在 `lib` 存活期间有效，而 `lib` 被 ctx 持有。
         let instance = unsafe { (api.create_instance)(&instance_desc) };
+        phase("instance");
         if instance.is_null() {
             return Err(BackendError::NullHandle("WGPUInstance"));
         }
@@ -437,8 +529,11 @@ impl GpuContext {
         // 任一步失败时，已创建的句柄由 `ctx` 的 Drop 释放（顺序与创建相反）。
         let adapter = ctx.request_adapter(userdata)?;
         ctx.adapter = adapter;
+        phase("adapter request");
         ctx.info = ctx.read_adapter_info();
+        phase("adapter information");
         let (device, queue) = ctx.request_device(userdata)?;
+        phase("device+queue request");
         ctx.device = device;
         ctx.queue = queue;
         Ok(ctx)
@@ -502,22 +597,13 @@ impl GpuContext {
     }
 
     fn read_adapter_info(&self) -> DeviceInfo {
-        let mut raw = ffi::AdapterInfo::default();
-        let status = unsafe { (self.api.adapter_get_info)(self.adapter, &mut raw) };
-        if status != ffi::WGPU_STATUS_SUCCESS {
-            return DeviceInfo::default();
-        }
-        // 适配器信息里的字符串是**借来的**视图，必须在释放适配器之前拷成 Rust 串。
-        DeviceInfo {
-            device: raw.device.to_string_lossy(),
-            vendor: raw.vendor.to_string_lossy(),
-            architecture: raw.architecture.to_string_lossy(),
-            description: raw.description.to_string_lossy(),
-            backend_type: raw.backend_type,
-            adapter_type: raw.adapter_type,
-            vendor_id: raw.vendor_id,
-            device_id: raw.device_id,
-        }
+        read_adapter_info_using(
+            |raw| {
+                // SAFETY: adapter is live and raw is an initialized output.
+                unsafe { (self.api.adapter_get_info)(self.adapter, raw) }
+            },
+            self.api.adapter_info_free_members,
+        )
     }
 
     /// 请求适配器（本机默认：不强制后端、不要求回退适配器 —— 与原型同路径）。
@@ -588,17 +674,13 @@ impl GpuContext {
         cell: &CallbackCell,
         tag: &'static str,
     ) -> Result<CallbackOutcome, BackendError> {
-        let deadline = Instant::now() + CALLBACK_TIMEOUT;
-        loop {
-            if let Some(outcome) = cell.take() {
-                return Ok(outcome);
-            }
-            if Instant::now() >= deadline {
-                return Err(BackendError::Timeout(tag));
-            }
-            self.flush_events();
-            std::thread::sleep(POLL_INTERVAL);
-        }
+        pump_callback(
+            cell,
+            tag,
+            Instant::now() + CALLBACK_TIMEOUT,
+            || self.flush_events(),
+            || std::thread::sleep(POLL_INTERVAL),
+        )
     }
 
     /// 轮询缓冲映射回调。
@@ -723,9 +805,7 @@ struct TargetOps {
 
 /// 离屏渲染目标：一张 RGBA8 纹理 + 视图 + 读回缓冲。
 ///
-/// 尺寸固定为 64x64（`64 * 4 = 256` 字节/行，正好卡在
-/// [`COPY_ROW_ALIGNMENT`] 边界上，读回时**无需**插入行补齐 ——
-/// 少一段错位的可能，证据更干净）。
+/// 默认尺寸为 64×64；窗口尺寸可使用 [`RenderTarget::with_padded_size`]。
 pub struct RenderTarget {
     pub(crate) size: (u32, u32),
     pub(crate) texture: *mut c_void,
@@ -745,18 +825,48 @@ impl RenderTarget {
         Self::with_size(ctx, Self::DEFAULT_SIZE.0, Self::DEFAULT_SIZE.1)
     }
 
-    /// 按指定尺寸创建离屏目标。
+    /// 按指定尺寸创建离屏目标，要求 RGBA 行原本就满足 GPU 对齐。
     pub fn with_size(ctx: &GpuContext, width: u32, height: u32) -> Result<Self, BackendError> {
+        Self::with_row_padding(ctx, width, height, false)
+    }
+
+    /// 创建指定像素尺寸的目标，仅对 GPU 读回缓冲的行跨度做补齐。
+    /// [`Self::read_back`] 返回的像素不包含这些补齐字节。
+    pub fn with_padded_size(
+        ctx: &GpuContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, BackendError> {
+        Self::with_row_padding(ctx, width, height, true)
+    }
+
+    fn with_row_padding(
+        ctx: &GpuContext,
+        width: u32,
+        height: u32,
+        allow_padding: bool,
+    ) -> Result<Self, BackendError> {
         if width == 0 || height == 0 {
             return Err(BackendError::ConfigMismatch(
                 "渲染目标尺寸不能为 0".to_string(),
             ));
         }
-        let padded_row = width * 4;
-        if padded_row % COPY_ROW_ALIGNMENT != 0 {
+        let size_error = || BackendError::ConfigMismatch("读回缓冲尺寸溢出".to_owned());
+        let row = width.checked_mul(4).ok_or_else(size_error)?;
+        let remainder = row % COPY_ROW_ALIGNMENT;
+        let padded_row = if remainder == 0 {
+            row
+        } else if allow_padding {
+            row.checked_add(COPY_ROW_ALIGNMENT - remainder)
+                .ok_or_else(size_error)?
+        } else {
             return Err(BackendError::ConfigMismatch(format!(
-                "读回要求每行 4 字节对齐到 {COPY_ROW_ALIGNMENT}：{width}px 宽为 {padded_row} 字节，不满足"
+                "读回要求每行 4 字节对齐到 {COPY_ROW_ALIGNMENT}：{width}px 宽为 {row} 字节，不满足"
             )));
+        };
+        let buffer_size = u64::from(padded_row) * u64::from(height);
+        if buffer_size > isize::MAX as u64 {
+            return Err(size_error());
         }
 
         let mut desc = ffi::TextureDescriptor {
@@ -782,7 +892,6 @@ impl RenderTarget {
             return Err(BackendError::NullHandle("WGPUTextureView(render-target)"));
         }
 
-        let buffer_size = (padded_row as u64) * (height as u64);
         let mut buffer_desc = ffi::BufferDescriptor {
             usage: ffi::WGPU_BUFFER_USAGE_MAP_READ | ffi::WGPU_BUFFER_USAGE_COPY_DST,
             size: buffer_size,
@@ -1365,6 +1474,27 @@ impl TextureRegistry {
 
     /// 装配注册表（大纹理 + 采样器 + 绑定组布局与绑定组）。
     pub fn new(ctx: &GpuContext) -> Result<Self, BackendError> {
+        Self::with_capacity(ctx, 0)
+    }
+
+    fn initial_side(minimum_textures: u32) -> Result<u32, BackendError> {
+        // Match the existing geometric growth and 8192px atlas limit.
+        if minimum_textures > (8192 / Self::TILE_PX).pow(2) {
+            return Err(BackendError::ConfigMismatch(format!(
+                "Requested texture capacity {minimum_textures} exceeds the 8192px registry limit"
+            )));
+        }
+        let mut side = Self::INITIAL_TILES_PER_SIDE;
+        while side * side < minimum_textures {
+            side *= 2;
+        }
+        Ok(side)
+    }
+
+    /// Allocate space for at least this many textures before the first upload.
+    /// Zero retains the default capacity. Later uploads may grow normally.
+    pub fn with_capacity(ctx: &GpuContext, minimum_textures: u32) -> Result<Self, BackendError> {
+        let tiles_per_side = Self::initial_side(minimum_textures)?;
         let mut registry = Self {
             texture: ptr::null_mut(),
             view: ptr::null_mut(),
@@ -1372,7 +1502,7 @@ impl TextureRegistry {
             bind_group_layout: ptr::null_mut(),
             bind_group: ptr::null_mut(),
             tile_px: Self::TILE_PX,
-            tiles_per_side: Self::INITIAL_TILES_PER_SIDE,
+            tiles_per_side,
             next_tile: 0,
             layers: Vec::new(),
             keys: std::collections::BTreeMap::new(),
@@ -1386,6 +1516,11 @@ impl TextureRegistry {
         };
         registry.create_handles(ctx, registry.tiles_per_side)?;
         Ok(registry)
+    }
+
+    /// Number of texture slots currently allocated, including unused slots.
+    pub fn capacity(&self) -> u32 {
+        self.tiles_per_side * self.tiles_per_side
     }
 
     /// 创建（或扩容重建）纹理三件套：纹理 + 视图 + 绑定组。
@@ -1705,6 +1840,8 @@ impl TextureRegistry {
 
     /// 容量翻倍：边长 x2 重建大纹理（每边瓦片数翻倍），已有瓦片逐张重传。
     fn grow(&mut self, ctx: &GpuContext) -> Result<(), BackendError> {
+        let started = std::env::var_os("YOUZIPET_PERF").map(|_| std::time::Instant::now());
+        let old_tiles = self.next_tile;
         let new_side = self.tiles_per_side.saturating_mul(2);
         let side = self.tile_px * new_side;
         if side > 8192 {
@@ -1727,6 +1864,15 @@ impl TextureRegistry {
             .collect();
         for (tile, width, height, rgba) in snapshots {
             self.upload_tile(ctx, tile, width, height, &rgba)?;
+        }
+        if let Some(start) = started {
+            eprintln!(
+                "YouZiPet perf: registry grow {}->{} tiles, {} reuploads, {:.2} ms",
+                self.tiles_per_side / 2,
+                self.tiles_per_side,
+                old_tiles,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
         Ok(())
     }
@@ -1803,8 +1949,7 @@ pub fn surface_status_name(status: i32) -> &'static str {
 /// 这是实测成立的最小路径；若未来多 GPU 报错，把 `RequestAdapterOptions::
 /// compatible_surface` 的装配顺序提前即可，入口已备）。
 ///
-/// 表面格式取 caps 中第一个 `RGBA8Unorm`（与离屏管线同一格式，精灵管线
-/// 无需第二份）；caps 里没有则指名报错。
+/// 普通窗口沿用 `RGBA8Unorm`；X11 透明窗口也接受 `BGRA8Unorm`。
 pub struct SurfaceTarget {
     surface: *mut c_void,
     /// 配置用的设备句柄（`new` 时自 ctx 记下；重配沿同一设备）。
@@ -1812,13 +1957,64 @@ pub struct SurfaceTarget {
     width: u32,
     height: u32,
     format: i32,
+    alpha_mode: i32,
     ops: SurfaceOps,
+    // The Xlib connection must remain open through surface_release in Drop.
+    #[cfg(target_os = "linux")]
+    _window: Option<std::rc::Rc<crate::x11::ArgbWindow>>,
+}
+
+fn select_surface_format(transparent: bool, formats: &[i32]) -> Option<i32> {
+    use ffi::{WGPU_TEXTURE_FORMAT_BGRA8_UNORM as BGRA, WGPU_TEXTURE_FORMAT_RGBA8_UNORM as RGBA};
+    [RGBA, BGRA]
+        .into_iter()
+        .find(|&format| (transparent || format == RGBA) && formats.contains(&format))
+}
+
+#[test]
+fn transparent_surface_accepts_bgra_only_swapchains() {
+    use ffi::{WGPU_TEXTURE_FORMAT_BGRA8_UNORM as BGRA, WGPU_TEXTURE_FORMAT_RGBA8_UNORM as RGBA};
+    assert_eq!(select_surface_format(true, &[BGRA]), Some(BGRA));
+    assert_eq!(select_surface_format(true, &[BGRA, RGBA]), Some(RGBA));
+    assert_eq!(select_surface_format(false, &[BGRA]), None);
+    assert_eq!(select_surface_format(true, &[28]), None);
+}
+
+fn select_surface_alpha(transparent: bool, modes: &[i32]) -> Result<i32, BackendError> {
+    if !transparent {
+        return Ok(ffi::WGPU_COMPOSITE_ALPHA_MODE_AUTO);
+    }
+    // X11's ARGB visual uses premultiplied alpha for compositor blending.
+    [
+        ffi::WGPU_COMPOSITE_ALPHA_MODE_PREMULTIPLIED,
+        ffi::WGPU_COMPOSITE_ALPHA_MODE_INHERIT,
+    ]
+    .into_iter()
+    .find(|mode| modes.contains(mode))
+    .ok_or_else(|| {
+        BackendError::ConfigMismatch(format!(
+            "X11 surface has no premultiplied or inherited alpha support (modes {modes:?})"
+        ))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn transparent_surface_does_not_fall_back_to_opaque() {
+    use ffi::{
+        WGPU_COMPOSITE_ALPHA_MODE_INHERIT as INHERIT,
+        WGPU_COMPOSITE_ALPHA_MODE_PREMULTIPLIED as PRE,
+    };
+    assert_eq!(select_surface_alpha(false, &[]).unwrap(), 0);
+    assert_eq!(select_surface_alpha(true, &[INHERIT, PRE]).unwrap(), PRE);
+    assert_eq!(select_surface_alpha(true, &[INHERIT]).unwrap(), INHERIT);
+    assert!(select_surface_alpha(true, &[1, 3]).is_err());
 }
 
 impl SurfaceTarget {
     /// 为窗口创建并配置表面（客户区尺寸、RGBA8Unorm、Fifo）。
+    #[cfg(windows)]
     pub fn new(ctx: &GpuContext, window: &crate::window::Window) -> Result<Self, BackendError> {
-        let api = ctx.api();
         let source = ffi::SurfaceSourceWindowsHwnd {
             chain: ffi::ChainedStruct {
                 next: ptr::null_mut(),
@@ -1831,8 +2027,44 @@ impl SurfaceTarget {
             next_in_chain: &source as *const ffi::SurfaceSourceWindowsHwnd as *mut c_void,
             label: StringView::from_static("nes-surface"),
         };
-        // SAFETY: source/desc 在本次调用期间存活；句柄来自存活的 Window。
-        let surface = unsafe { (api.instance_create_surface)(ctx.instance_handle(), &desc) };
+        Self::from_descriptor(ctx, &desc, window.client_size(), false)
+    }
+
+    /// Create a surface for an ARGB8888 X11 window. Requires an alpha-capable
+    /// compositor and an adapter that supports this surface and RGBA8Unorm or BGRA8Unorm.
+    #[cfg(target_os = "linux")]
+    pub fn new_x11(
+        ctx: &GpuContext,
+        window: std::rc::Rc<crate::x11::ArgbWindow>,
+    ) -> Result<Self, BackendError> {
+        let source = ffi::SurfaceSourceXlibWindow {
+            chain: ffi::ChainedStruct {
+                next: ptr::null_mut(),
+                s_type: ffi::WGPU_STYPE_SURFACE_SOURCE_XLIB_WINDOW,
+            },
+            display: window.display_ptr(),
+            window: u64::from(window.xid()),
+        };
+        let desc = ffi::SurfaceDescriptor {
+            next_in_chain: (&source as *const ffi::SurfaceSourceXlibWindow)
+                .cast_mut()
+                .cast(),
+            label: StringView::from_static("nes-x11-surface"),
+        };
+        let mut target = Self::from_descriptor(ctx, &desc, window.client_size()?, true)?;
+        target._window = Some(window);
+        Ok(target)
+    }
+
+    fn from_descriptor(
+        ctx: &GpuContext,
+        desc: &ffi::SurfaceDescriptor,
+        (width, height): (u32, u32),
+        transparent: bool,
+    ) -> Result<Self, BackendError> {
+        let api = ctx.api();
+        // SAFETY: the descriptor chain and its native handles are live.
+        let surface = unsafe { (api.instance_create_surface)(ctx.instance_handle(), desc) };
         if surface.is_null() {
             return Err(BackendError::NullHandle("WGPUSurface"));
         }
@@ -1856,22 +2088,34 @@ impl SurfaceTarget {
                 "表面能力查询失败（status={status}）：适配器与窗口表面不兼容"
             )));
         }
-        let formats = unsafe { std::slice::from_raw_parts(caps.formats, caps.format_count) };
-        let format = formats
-            .iter()
-            .copied()
-            .find(|f| *f == ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM);
+        let formats = if caps.format_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(caps.formats, caps.format_count) }.to_vec()
+        };
+        let format = select_surface_format(transparent, &formats);
+        let alpha_modes = if caps.alpha_mode_count == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(caps.alpha_modes, caps.alpha_mode_count) }
+        };
+        let alpha = select_surface_alpha(transparent, alpha_modes);
         // SAFETY: caps 的数组成员由该函数释放。
         unsafe { (api.surface_capabilities_free_members)(caps) };
         let Some(format) = format else {
             unsafe { (api.surface_release)(surface) };
             return Err(BackendError::ConfigMismatch(format!(
-                "表面格式不含 RGBA8Unorm（实际 {:?}）：精灵管线暂只为该格式装配",
-                formats
+                "无兼容的表面格式（transparent={transparent}，实际 {formats:?}）"
             )));
         };
 
-        let (width, height) = window.client_size();
+        let alpha_mode = match alpha {
+            Ok(mode) => mode,
+            Err(error) => {
+                unsafe { (api.surface_release)(surface) };
+                return Err(error);
+            }
+        };
         if width == 0 || height == 0 {
             unsafe { (api.surface_release)(surface) };
             return Err(BackendError::ConfigMismatch(
@@ -1887,7 +2131,7 @@ impl SurfaceTarget {
             height,
             view_format_count: 0,
             view_formats: ptr::null(),
-            alpha_mode: ffi::WGPU_COMPOSITE_ALPHA_MODE_AUTO,
+            alpha_mode,
             present_mode: ffi::WGPU_PRESENT_MODE_FIFO,
         };
         // SAFETY: config 在本次调用期间存活；设备来自 ctx。
@@ -1899,12 +2143,20 @@ impl SurfaceTarget {
             width,
             height,
             format,
+            alpha_mode,
+            #[cfg(target_os = "linux")]
+            _window: None,
             ops: SurfaceOps {
                 surface_configure: api.surface_configure,
                 surface_unconfigure: api.surface_unconfigure,
                 surface_release: api.surface_release,
             },
         })
+    }
+
+    /// Whether the renderer must produce premultiplied alpha for desktop composition.
+    pub fn is_transparent(&self) -> bool {
+        self.alpha_mode != ffi::WGPU_COMPOSITE_ALPHA_MODE_AUTO
     }
 
     /// 配置尺寸（客户区像素）。
@@ -1915,7 +2167,7 @@ impl SurfaceTarget {
     /// 重配表面尺寸（S12-4：窗口客户区变化后的根修 —— 开窗时只配置一次
     /// 的旧口径会把小交换链经合成器拉伸铺满大窗口）。
     ///
-    /// 其余配置字段（设备/格式/用法/alpha/呈现模式 = Fifo）与 [`Self::new`]
+    /// 其余配置字段（设备/格式/用法/alpha/呈现模式 = Fifo）与创建时
     /// 逐项同源不变。FFI 口径：`wgpuSurfaceConfigure` 可**重复调用**
     ///（webgpu.h 语义：再次配置即整体替换旧配置，`Unconfigure` 只用于
     /// 销毁前解除）—— 同一 surface 句柄原地换尺寸，无需重建。
@@ -1937,7 +2189,7 @@ impl SurfaceTarget {
             height,
             view_format_count: 0,
             view_formats: ptr::null(),
-            alpha_mode: ffi::WGPU_COMPOSITE_ALPHA_MODE_AUTO,
+            alpha_mode: self.alpha_mode,
             present_mode: ffi::WGPU_PRESENT_MODE_FIFO,
         };
         // SAFETY: config 在本次调用期间存活；device 与 surface 均存活
@@ -1948,7 +2200,7 @@ impl SurfaceTarget {
         Ok(())
     }
 
-    /// 表面格式（恒为 `RGBA8Unorm`，见 [`Self::new`] 口径）。
+    /// Render attachment format selected from surface capabilities.
     pub fn format(&self) -> i32 {
         self.format
     }
@@ -2030,5 +2282,190 @@ impl Drop for SurfaceTarget {
                 self.surface = ptr::null_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod initialization_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static FREE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static FREED_STRINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn native_string(text: &str) -> ffi::StringView {
+        let bytes = text.as_bytes().to_vec().into_boxed_slice();
+        let length = bytes.len();
+        let data = Box::into_raw(bytes) as *const std::ffi::c_char;
+        ffi::StringView { data, length }
+    }
+
+    unsafe extern "system" fn free_members(raw: ffi::AdapterInfo) {
+        FREE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        for view in [raw.device, raw.vendor, raw.architecture, raw.description] {
+            if !view.data.is_null() {
+                let slice = std::ptr::slice_from_raw_parts_mut(view.data as *mut u8, view.length);
+                // SAFETY: these allocations come from native_string, and each
+                // view is distinct and reaches this release function once.
+                let mut bytes = unsafe { Box::from_raw(slice) };
+                bytes.fill(0xDD);
+                drop(bytes);
+                FREED_STRINGS.with(|count| count.set(count.get() + 1));
+            }
+        }
+    }
+
+    fn reset_counts() {
+        FREE_CALLS.with(|calls| calls.set(0));
+        FREED_STRINGS.with(|count| count.set(0));
+    }
+
+    #[test]
+    fn texture_capacity_rounds_like_growth_and_rejects_overflow() {
+        for (requested, side) in [
+            (0, 2),
+            (1, 2),
+            (4, 2),
+            (5, 4),
+            (16, 4),
+            (17, 8),
+            (64, 8),
+            (65, 16),
+            (1024, 32),
+        ] {
+            assert_eq!(TextureRegistry::initial_side(requested).unwrap(), side);
+        }
+        for invalid in [1025, u32::MAX] {
+            assert!(matches!(
+                TextureRegistry::initial_side(invalid),
+                Err(BackendError::ConfigMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn adapter_information_copies_strings_then_frees_members_once() {
+        reset_counts();
+        let actual = read_adapter_info_using(
+            |out| {
+                let raw = ffi::AdapterInfo {
+                    device: native_string("GPU测试"),
+                    vendor: native_string("A\0B"),
+                    architecture: native_string("arch"),
+                    description: native_string("driver"),
+                    backend_type: 6,
+                    adapter_type: 2,
+                    vendor_id: 42,
+                    device_id: 73,
+                    ..Default::default()
+                };
+                unsafe { *out = raw };
+                ffi::WGPU_STATUS_SUCCESS
+            },
+            free_members,
+        );
+        FREE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        FREED_STRINGS.with(|count| assert_eq!(count.get(), 4));
+        assert_eq!(
+            actual,
+            DeviceInfo {
+                device: "GPU测试".into(),
+                vendor: "A\0B".into(),
+                architecture: "arch".into(),
+                description: "driver".into(),
+                backend_type: 6,
+                adapter_type: 2,
+                vendor_id: 42,
+                device_id: 73,
+            }
+        );
+    }
+
+    #[test]
+    fn failed_adapter_information_query_frees_partial_output() {
+        reset_counts();
+        let actual = read_adapter_info_using(
+            |out| {
+                unsafe { (*out).vendor = native_string("partial") };
+                2
+            },
+            free_members,
+        );
+        assert_eq!(actual, DeviceInfo::default());
+        FREE_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        FREED_STRINGS.with(|count| assert_eq!(count.get(), 1));
+        let actual = read_adapter_info_using(|_| 2, free_members);
+        assert_eq!(actual, DeviceInfo::default());
+        FREE_CALLS.with(|calls| assert_eq!(calls.get(), 2));
+        FREED_STRINGS.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    #[test]
+    fn callback_ready_before_pump_skips_processing_and_waiting() {
+        let cell = CallbackCell::default();
+        cell.publish(1, 42, "ready".into());
+        let actual = pump_callback(
+            &cell,
+            "ready",
+            Instant::now(),
+            || panic!("already complete"),
+            || panic!("must not wait"),
+        )
+        .unwrap();
+        assert_eq!(
+            (actual.status, actual.object, actual.message.as_str()),
+            (1, 42, "ready")
+        );
+        assert!(cell.take().is_none());
+    }
+
+    #[test]
+    fn callback_delivered_by_processing_returns_without_sleeping() {
+        let cell = CallbackCell::default();
+        let mut calls = 0;
+        let actual = pump_callback(
+            &cell,
+            "during processing",
+            Instant::now() + CALLBACK_TIMEOUT,
+            || {
+                calls += 1;
+                cell.publish(1, 73, "completed".into());
+            },
+            || panic!("completed callback must not wait"),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!((actual.status, actual.object), (1, 73));
+        assert_eq!(actual.message, "completed");
+        assert!(cell.take().is_none());
+    }
+
+    #[test]
+    fn pending_callback_waits_and_timeout_preserves_error() {
+        let cell = CallbackCell::default();
+        let mut waits = 0;
+        let actual = pump_callback(
+            &cell,
+            "pending",
+            Instant::now() + CALLBACK_TIMEOUT,
+            || {},
+            || {
+                waits += 1;
+                cell.publish(2, 0, "failed".into());
+            },
+        )
+        .unwrap();
+        assert_eq!(waits, 1);
+        assert_eq!((actual.status, actual.message.as_str()), (2, "failed"));
+        let result = pump_callback(
+            &cell,
+            "expired",
+            Instant::now(),
+            || panic!("deadline already expired"),
+            || panic!("deadline already expired"),
+        );
+        assert!(matches!(result, Err(BackendError::Timeout("expired"))));
     }
 }

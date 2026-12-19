@@ -26,6 +26,10 @@ use core::ptr;
 use std::cell::Cell;
 use std::sync::Mutex;
 
+#[path = "layered_window.rs"]
+mod layered;
+pub use layered::LayeredWindow;
+
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const SW_SHOW: i32 = 5;
 const WM_DESTROY: u32 = 0x0002;
@@ -115,14 +119,44 @@ pub fn inject_input(ev: InputEvent) {
 ///（raw input / scancode），属后续。未列举键保留原码（`Other`）。
 pub fn vk_to_key(vk: u32) -> Key {
     const LETTERS: [Key; 26] = [
-        Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, //
-        Key::I, Key::J, Key::K, Key::L, Key::M, Key::N, Key::O, Key::P, //
-        Key::Q, Key::R, Key::S, Key::T, Key::U, Key::V, Key::W, Key::X, //
-        Key::Y, Key::Z,
+        Key::A,
+        Key::B,
+        Key::C,
+        Key::D,
+        Key::E,
+        Key::F,
+        Key::G,
+        Key::H, //
+        Key::I,
+        Key::J,
+        Key::K,
+        Key::L,
+        Key::M,
+        Key::N,
+        Key::O,
+        Key::P, //
+        Key::Q,
+        Key::R,
+        Key::S,
+        Key::T,
+        Key::U,
+        Key::V,
+        Key::W,
+        Key::X, //
+        Key::Y,
+        Key::Z,
     ];
     const DIGITS: [Key; 10] = [
-        Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, //
-        Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+        Key::Num0,
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4, //
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
     ];
     match vk {
         0x41..=0x5A => LETTERS[(vk - 0x41) as usize],
@@ -327,19 +361,43 @@ fn input_event_of(msg: u32, wparam: usize, lparam: isize) -> Option<InputEvent> 
     let lo = (lparam & 0xFFFF) as u16;
     let hi = ((lparam >> 16) & 0xFFFF) as u16;
     match msg {
-        WM_KEYDOWN => Some(InputEvent::Key { key: vk_to_key(wparam as u32), down: true }),
-        WM_KEYUP => Some(InputEvent::Key { key: vk_to_key(wparam as u32), down: false }),
+        WM_KEYDOWN => Some(InputEvent::Key {
+            key: vk_to_key(wparam as u32),
+            down: true,
+        }),
+        WM_KEYUP => Some(InputEvent::Key {
+            key: vk_to_key(wparam as u32),
+            down: false,
+        }),
         WM_CHAR => Some(InputEvent::Char(wparam as u32)),
         WM_MOUSEMOVE => Some(InputEvent::MouseMove {
             x: lo as i16 as f32,
             y: hi as i16 as f32,
         }),
-        WM_LBUTTONDOWN => Some(InputEvent::MouseButton { button: MouseButton::Left, down: true }),
-        WM_LBUTTONUP => Some(InputEvent::MouseButton { button: MouseButton::Left, down: false }),
-        WM_RBUTTONDOWN => Some(InputEvent::MouseButton { button: MouseButton::Right, down: true }),
-        WM_RBUTTONUP => Some(InputEvent::MouseButton { button: MouseButton::Right, down: false }),
-        WM_MBUTTONDOWN => Some(InputEvent::MouseButton { button: MouseButton::Middle, down: true }),
-        WM_MBUTTONUP => Some(InputEvent::MouseButton { button: MouseButton::Middle, down: false }),
+        WM_LBUTTONDOWN => Some(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+        }),
+        WM_LBUTTONUP => Some(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: false,
+        }),
+        WM_RBUTTONDOWN => Some(InputEvent::MouseButton {
+            button: MouseButton::Right,
+            down: true,
+        }),
+        WM_RBUTTONUP => Some(InputEvent::MouseButton {
+            button: MouseButton::Right,
+            down: false,
+        }),
+        WM_MBUTTONDOWN => Some(InputEvent::MouseButton {
+            button: MouseButton::Middle,
+            down: true,
+        }),
+        WM_MBUTTONUP => Some(InputEvent::MouseButton {
+            button: MouseButton::Middle,
+            down: false,
+        }),
         WM_SIZE => Some(InputEvent::Resize {
             w: lo as u32,
             h: hi as u32,
@@ -378,6 +436,15 @@ impl Window {
     /// 创建并显示窗口（`width`/`height` 是**客户区**期望尺寸； decorations 会
     /// 按默认边框外扩）。
     pub fn open(title: &str, width: u32, height: u32) -> Result<Self, crate::error::BackendError> {
+        Self::open_impl(title, width, height, false)
+    }
+
+    fn open_impl(
+        title: &str,
+        width: u32,
+        height: u32,
+        layered: bool,
+    ) -> Result<Self, crate::error::BackendError> {
         let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
         if hinstance.is_null() {
             return Err(crate::error::BackendError::NullHandle("HINSTANCE"));
@@ -410,7 +477,7 @@ impl Window {
             right: width as i32,
             bottom: height as i32,
         };
-        if unsafe { AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0) } == 0 {
+        if !layered && unsafe { AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0) } == 0 {
             unsafe { UnregisterClassW(class_name.as_ptr(), hinstance) };
             return Err(crate::error::BackendError::NullHandle("AdjustWindowRect"));
         }
@@ -418,12 +485,16 @@ impl Window {
         let outer_h = rect.bottom - rect.top;
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                if layered { 0x0008_0000 } else { 0 }, // WS_EX_LAYERED
                 class_name.as_ptr(),
                 title_w.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                0x8000_0000u32 as i32, // CW_USEDEFAULT
-                0x8000_0000u32 as i32,
+                if layered {
+                    0x8000_0000
+                } else {
+                    WS_OVERLAPPEDWINDOW
+                }, // WS_POPUP
+                if layered { 100 } else { i32::MIN },
+                if layered { 100 } else { i32::MIN },
                 outer_w,
                 outer_h,
                 ptr::null_mut(),
@@ -438,11 +509,13 @@ impl Window {
         }
         // 客户区请求不小于下限的窗口登记拖拽钳制（S12-3）；小窗不登记
         //（测试/离屏替身保"客户区精确等于请求尺寸"，见 CLAMPED_WINDOWS）。
-        if width >= MIN_CLIENT_W as u32 && height >= MIN_CLIENT_H as u32 {
+        if !layered && width >= MIN_CLIENT_W as u32 && height >= MIN_CLIENT_H as u32 {
             let mut guard = CLAMPED_WINDOWS.lock().unwrap_or_else(|p| p.into_inner());
             guard.push(hwnd as isize);
         }
-        unsafe { ShowWindow(hwnd, SW_SHOW) };
+        if !layered {
+            unsafe { ShowWindow(hwnd, SW_SHOW) };
+        }
         // 泵一遍待处理消息（含首帧绘制），让窗口真正上屏。
         let window = Self {
             hwnd,
@@ -450,7 +523,9 @@ impl Window {
             class_name,
             ime_saved_ctx: Cell::new(None),
         };
-        let _ = window.pump();
+        if !layered {
+            let _ = window.pump();
+        }
         Ok(window)
     }
 
@@ -476,7 +551,10 @@ impl Window {
         if unsafe { GetClientRect(self.hwnd, &mut rect) } == 0 {
             return (0, 0);
         }
-        ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
+        (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        )
     }
 
     /// 把 IME 组合窗（预编辑/候选窗）锚到**客户区**指定点（IME 第 1 期）：
@@ -496,7 +574,12 @@ impl Window {
             let form = CompositionForm {
                 dw_style: CFS_POINT,
                 pt_current_pos: Point { x, y },
-                rc_area: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                rc_area: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
             };
             ImmSetCompositionWindow(himc, &form);
             ImmReleaseContext(self.hwnd, himc);

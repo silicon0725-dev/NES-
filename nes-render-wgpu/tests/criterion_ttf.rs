@@ -1,7 +1,7 @@
 //! T-TTF 契约回归：真字体解析 + 灰度光栅化（S12-10 第 1 期）。
 //!
-//! 系统字体路径（本机 Windows 自带）：`C:\Windows\Fonts\simhei.ttf`
-//!（单 TTF，GBK 覆盖）与 `msyh.ttc`（TTC 集合）。字体缺失时照 GPU
+//! 系统字体路径：Windows 的 `C:\Windows\Fonts\simhei.ttf` / `msyh.ttc`，以及
+//! Linux 的文泉驿 Zen Hei / 文鼎 TrueType 字体。字体缺失时照 GPU
 //! 用例惯例 skip——契约在字体在场的机器上验证。
 //!
 //! | 编号 | 契约 |
@@ -15,13 +15,25 @@
 use nes_render_wgpu::ttf::TtfFont;
 
 fn simhei() -> Option<Vec<u8>> {
-    let p = std::path::Path::new("C:/Windows/Fonts/simhei.ttf");
-    std::fs::read(p).ok()
+    [
+        "C:/Windows/Fonts/simhei.ttf",
+        "/usr/share/fonts/truetype/arphic/ukai.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    .into_iter()
+    .find_map(|path| std::fs::read(path).ok())
 }
 
 fn msyh() -> Option<Vec<u8>> {
-    let p = std::path::Path::new("C:/Windows/Fonts/msyh.ttc");
-    std::fs::read(p).ok()
+    [
+        "C:/Windows/Fonts/msyh.ttc",
+        "/usr/share/fonts/truetype/arphic/ukai.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    .into_iter()
+    .find_map(|path| std::fs::read(path).ok())
 }
 
 /// T-TTF-01：simhei 解析 + cmap 映射。

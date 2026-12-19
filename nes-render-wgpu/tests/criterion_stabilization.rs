@@ -7,9 +7,11 @@
 //! | T-Stab-03 | 输入事件队列**有界**（S7.2 起为中性事件队列）：超限丢弃新事件（FIFO 头保留）、drain 清空 |
 //! | T-Stab-04 | BMP 解码**checked 算术**：恶构头（尺寸近 i32 上限）报"头尺寸字段非法"错误而非溢出 panic/回绕；正常路径不受影响 |
 
+#[cfg(windows)]
 use nes_render_api::input::InputEvent;
 use nes_render_wgpu::bmp::load_rgba;
 use nes_render_wgpu::gpu::surface_status_name;
+#[cfg(windows)]
 use nes_render_wgpu::window::{drain_input, inject_input};
 
 /// T-Stab-02：状态名映射（收束动机：实测一次 status=3 —— wgpu 的
@@ -28,6 +30,7 @@ fn t_stab_02_surface_status_names() {
 
 /// T-Stab-03：事件队列容量上限（S7.2 起为中性事件队列，1024）——
 /// 宿主不排空时内存也不无界增长；满时丢新保旧（FIFO），drain 取走清空。
+#[cfg(windows)]
 #[test]
 fn t_stab_03_typed_queue_bounded() {
     let _ = drain_input(); // 清前置状态（测试进程共享静态队列）
@@ -36,7 +39,11 @@ fn t_stab_03_typed_queue_bounded() {
     }
     let drained = drain_input();
     assert_eq!(drained.len(), 1024, "封顶在 1024");
-    assert_eq!(drained[0], InputEvent::Char(32), "FIFO 头保留（最早的事件在队首）");
+    assert_eq!(
+        drained[0],
+        InputEvent::Char(32),
+        "FIFO 头保留（最早的事件在队首）"
+    );
     assert_eq!(
         drained.last().copied(),
         Some(InputEvent::Char(32 + 1023 % 90)),

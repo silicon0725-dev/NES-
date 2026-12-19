@@ -22,8 +22,7 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use nes_render_api::{
-    Affine2, Camera2DState, ControlState, FrameInfo, LabelState, RenderAssetKey, RenderServer,
-    Vec2,
+    Affine2, Camera2DState, ControlState, FrameInfo, LabelState, RenderAssetKey, RenderServer, Vec2,
 };
 use nes_render_wgpu::{
     BackendError, CommandConsumer, FontParams, GpuContext, RenderTarget, SpriteAtlas,
@@ -35,8 +34,7 @@ const BASELINE_FNV1A: u64 = 0x68d1_4f07_989f_cbaa;
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -123,7 +121,10 @@ fn render_baseline_png() -> Result<Vec<u8>, BackendError> {
     // 控件边框。
     let control = server.create_item(RenderAssetKey::NIL);
     server.set_z(control, 1, 0);
-    server.set_rect(control, &ControlState::new([0.0; 4], [16.0, 48.0, 112.0, 80.0]));
+    server.set_rect(
+        control,
+        &ControlState::new([0.0; 4], [16.0, 48.0, 112.0, 80.0]),
+    );
     // 文本。
     let label = server.create_item(RenderAssetKey::NIL);
     server.set_z(label, 2, 0);

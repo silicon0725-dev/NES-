@@ -84,7 +84,12 @@ fn open_canvas() -> (MutexGuard<'static, ()>, Option<CommandConsumer>) {
             match CommandConsumer::new(ctx, target, atlas) {
                 Ok(mut consumer) => {
                     consumer
-                        .register_texture(RenderAssetKey::from_parts(7, 1), 32, 32, &quadrant_texture())
+                        .register_texture(
+                            RenderAssetKey::from_parts(7, 1),
+                            32,
+                            32,
+                            &quadrant_texture(),
+                        )
                         .expect("注册四象限纹理");
                     Some(consumer)
                 }
@@ -166,7 +171,11 @@ fn t_p_02_center_pivot_anchors_position() {
     assert_eq!(image.pixel(37, 37), Some(YELLOW), "右下象限随锚点右移");
     // 包围盒之外是清屏色（原点侧与远端对称退让各 8px）。
     assert_eq!(image.pixel(22, 22), Some(CLEAR_RGBA), "原点侧退让");
-    assert_eq!(image.pixel(42, 42), Some(CLEAR_RGBA), "远端同样退让（位置=中心）");
+    assert_eq!(
+        image.pixel(42, 42),
+        Some(CLEAR_RGBA),
+        "远端同样退让（位置=中心）"
+    );
 
     server.destroy_item(h);
     let _ = flush(&mut consumer, &mut server);
@@ -210,7 +219,10 @@ fn t_p_04_frame_switch_keeps_pivot_geometry() {
     let mut server = WgpuRenderServer::new();
     let h = server.create_item(RenderAssetKey::from_parts(7, 1));
     // 缩放 2：四边形 32px，中心锚定在 (32,32) -> 占 (16..48)。
-    server.set_transform(h, Affine2::translation(32.0, 32.0).mul(&Affine2::scale(2.0, 2.0)));
+    server.set_transform(
+        h,
+        Affine2::translation(32.0, 32.0).mul(&Affine2::scale(2.0, 2.0)),
+    );
     server.set_pivot(h, [0.5, 0.5]);
 
     // 帧 0（红象限铺满四边形）。
@@ -275,7 +287,10 @@ fn t_p_06_center_pivot_scales_around_anchor() {
     let Some(mut consumer) = consumer else { return };
     let mut server = WgpuRenderServer::new();
     let h = server.create_item(RenderAssetKey::from_parts(7, 1));
-    server.set_transform(h, Affine2::translation(32.0, 32.0).mul(&Affine2::scale(2.0, 2.0)));
+    server.set_transform(
+        h,
+        Affine2::translation(32.0, 32.0).mul(&Affine2::scale(2.0, 2.0)),
+    );
     server.set_pivot(h, [0.5, 0.5]);
 
     let outcome = flush(&mut consumer, &mut server);
@@ -335,7 +350,11 @@ fn pivot_bookkeeping_semantics_on_wgpu_server() {
     // 四边形占 (32..48) x (16..32)（对比缺省的 (32..48) x (32..48)）。
     assert_eq!(outcome.image.pixel(34, 18), Some(RED), "底边锚定的顶角");
     assert_eq!(outcome.image.pixel(46, 30), Some(YELLOW), "底边锚定的远角");
-    assert_eq!(outcome.image.pixel(34, 34), Some(CLEAR_RGBA), "旧锚定位已空");
+    assert_eq!(
+        outcome.image.pixel(34, 34),
+        Some(CLEAR_RGBA),
+        "旧锚定位已空"
+    );
 
     // 销毁：pivot 随条目消亡 —— 命令流里不再出现 SetPivot、像素消失。
     server.destroy_item(h);

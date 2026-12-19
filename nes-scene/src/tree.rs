@@ -2538,10 +2538,14 @@ impl SceneTree {
 
     /// 落地全部待处理结构变更，返回产生的事件。
     pub fn apply_pending(&mut self) -> Vec<TreeEvent> {
+        self.apply_pending_with_exit(|_, _| {})
+    }
+
+    fn apply_pending_with_exit(&mut self, mut exit: impl FnMut(&Self, NodeId)) -> Vec<TreeEvent> {
         let ops = std::mem::take(&mut self.pending);
         let mut events = Vec::with_capacity(ops.len());
         for op in ops {
-            self.apply_op(op, &mut events);
+            self.apply_op(op, &mut events, &mut exit);
         }
         events
     }
@@ -2625,7 +2629,11 @@ impl SceneTree {
         let mut emitted: Vec<Signal> = Vec::new();
 
         // 1. 结构变更落地 + 信号桥（S6.15）
-        let events = self.apply_pending();
+        let events = self.apply_pending_with_exit(|tree, node| {
+            if tree.nodes.get(node).is_some_and(|nd| nd.is_entered()) {
+                obs.on_exit_tree(tree, node);
+            }
+        });
         stats.events = events.len();
         // 订阅册修剪：本帧结构落地销毁的节点，其连接随之清理（草案 §12）。
         self.prune_dead_connections();
@@ -3358,9 +3366,26 @@ impl SceneTree {
         }
     }
 
-    fn apply_op(&mut self, op: TreeOp, events: &mut Vec<TreeEvent>) {
+    fn apply_op(
+        &mut self,
+        op: TreeOp,
+        events: &mut Vec<TreeEvent>,
+        exit: &mut dyn FnMut(&Self, NodeId),
+    ) {
         match op {
             TreeOp::Add { node, parent, at } => {
+                // queue 也接受外部构造的 Add；只有占位节点可挂载或回收。
+                if !self
+                    .nodes
+                    .get(node)
+                    .is_some_and(|n| !n.is_in_tree() && n.parent.is_none())
+                {
+                    events.push(TreeEvent::Rejected {
+                        op: "Add",
+                        reason: format!("节点 {:?} 已在树中或已失效", node),
+                    });
+                    return;
+                }
                 if !self.is_in_tree(parent) {
                     self.nodes.remove(node);
                     events.push(TreeEvent::Rejected {
@@ -3389,8 +3414,11 @@ impl SceneTree {
                 events.push(TreeEvent::Added { node, parent });
             }
 
-            TreeOp::Remove { node, keep_children } => {
-                self.apply_remove(node, keep_children, events);
+            TreeOp::Remove {
+                node,
+                keep_children,
+            } => {
+                self.apply_remove(node, keep_children, events, exit);
             }
 
             TreeOp::Reparent {
@@ -3471,7 +3499,13 @@ impl SceneTree {
         }
     }
 
-    fn apply_remove(&mut self, node: NodeId, keep_children: bool, events: &mut Vec<TreeEvent>) {
+    fn apply_remove(
+        &mut self,
+        node: NodeId,
+        keep_children: bool,
+        events: &mut Vec<TreeEvent>,
+        exit: &mut dyn FnMut(&Self, NodeId),
+    ) {
         let parent = match self.nodes.get(node).and_then(|n| n.parent) {
             Some(p) => p,
             None => {
@@ -3484,6 +3518,7 @@ impl SceneTree {
         };
 
         if keep_children {
+            exit(self, node);
             let kids: Vec<NodeId> = self
                 .nodes
                 .get(node)
@@ -3510,6 +3545,10 @@ impl SceneTree {
                     reason: format!("节点 {:?} 不在树中", node),
                 });
                 return;
+            }
+            // 销毁前通知，回调仍能查询完整父链；Removed 事件顺序不变。
+            for &n in &subtree {
+                exit(self, n);
             }
             for n in subtree {
                 if let Some(p) = self.nodes.get(n).and_then(|x| x.parent) {
@@ -3555,30 +3594,10 @@ impl SceneTree {
             return;
         }
 
-        // 1) 落地新顺序
-        let new_children: Vec<NodeId> = {
-            let mut kids = self
-                .nodes
-                .get(parent)
-                .map(|p| p.children.clone())
-                .unwrap_or_default();
-            let item = kids.remove(from);
-            kids.insert(to, item);
-            kids
-        };
-        // 2) 重写 order 键，使数组顺序即排序结果
-        let mut next = self.order_seq;
-        for &c in &new_children {
-            next = next.wrapping_add(1);
-            if let Some(nd) = self.nodes.get_mut(c) {
-                nd.order = next;
-            }
-        }
-        self.order_seq = next;
-        // 3) 写回。换位只改兄弟顺序、不改父链，因此**不需要**动变换脏标记。
-        if let Some(pd) = self.nodes.get_mut(parent) {
-            pd.children = new_children;
-        }
+        let children = &mut self.nodes.get_mut(parent).unwrap().children;
+        children.remove(from);
+        children.insert(to, node);
+        self.rekey_children(parent);
         events.push(TreeEvent::Moved { node, from, to });
     }
 
@@ -3599,8 +3618,11 @@ impl SceneTree {
                 _ => len,
             };
             pd.children.insert(idx, node);
+            // 追加时新键已最大，无需再分配或排序。
+            if idx < len {
+                self.rekey_children(parent);
+            }
         }
-        self.sort_children(parent);
         // 新挂载节点及其**整棵子树**的世界矩阵全部失效：它的父变了。
         // （`attach` 也被 `keep_children` 的移除路径复用，因此这一条覆盖了
         //  "删父保留子"时把孙节点提升到祖父下导致的世界矩阵变化。）
@@ -3622,23 +3644,16 @@ impl SceneTree {
         }
     }
 
-    /// 子列表按 `(order, slot)` 排序。`slot` 是兜底决断项，保证全序无并列。
-    fn sort_children(&mut self, parent: NodeId) {
-        let mut items: Vec<(u64, u32, NodeId)> = Vec::new();
-        if let Some(pd) = self.nodes.get(parent) {
-            for &c in &pd.children {
-                let key = self
-                    .nodes
-                    .get(c)
-                    .map(|n| (n.order, c.slot()))
-                    .unwrap_or((u64::MAX, c.slot()));
-                items.push((key.0, key.1, c));
+    // 中间插入与 Move 共用同一套顺序键；临时取出原数组，避免克隆兄弟列表。
+    fn rekey_children(&mut self, parent: NodeId) {
+        let children = std::mem::take(&mut self.nodes.get_mut(parent).unwrap().children);
+        for &child in &children {
+            let order = self.next_order();
+            if let Some(nd) = self.nodes.get_mut(child) {
+                nd.order = order;
             }
         }
-        items.sort_unstable();
-        if let Some(pd) = self.nodes.get_mut(parent) {
-            pd.children = items.into_iter().map(|(_, _, c)| c).collect();
-        }
+        self.nodes.get_mut(parent).unwrap().children = children;
     }
 
     /// 标记 `start` 的**全部祖先**为 `DIRTY_SUBTREE`：告诉它们"子树里有人要重算"。

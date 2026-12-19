@@ -17,9 +17,7 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use nes_render_api::command::RenderCommand;
-use nes_render_api::{
-    Affine2, Camera2DState, FrameInfo, RenderAssetKey, RenderServer, Vec2,
-};
+use nes_render_api::{Affine2, Camera2DState, FrameInfo, RenderAssetKey, RenderServer, Vec2};
 use nes_render_wgpu::{
     BackendError, CommandConsumer, FrameOutcome, GpuContext, RenderTarget, SpriteAtlas,
     WgpuRenderServer,
@@ -31,8 +29,7 @@ const EYE_RGBA: [u8; 4] = [250, 250, 250, 255];
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -78,10 +75,7 @@ fn flush_with(
 }
 
 /// 不设相机直接提交（T-Camera-07 用）。
-fn flush_no_camera(
-    consumer: &mut CommandConsumer,
-    server: &mut WgpuRenderServer,
-) -> FrameOutcome {
+fn flush_no_camera(consumer: &mut CommandConsumer, server: &mut WgpuRenderServer) -> FrameOutcome {
     let mut commands = Vec::new();
     server.submit_into(&frame(0), &mut commands);
     consumer.consume(&commands).expect("消费一帧")
@@ -138,8 +132,16 @@ fn t_camera_03_zoom_per_axis_and_negative() {
     let image = &outcome.image;
     // 世界 (32,32) -> x=(32-64)+128=96，y=(32-64)*2+64=0；四边形 [96,112)x[0,32)。
     assert_eq!(image.pixel(96, 0), Some(BODY_RGBA), "x 轴单位缩放");
-    assert_eq!(image.pixel(111, 31), Some(BODY_RGBA), "y 轴 2 倍（高 32px）");
-    assert_eq!(image.pixel(112, 0), Some(CLEAR_RGBA), "x 轴未放大（宽 16px）");
+    assert_eq!(
+        image.pixel(111, 31),
+        Some(BODY_RGBA),
+        "y 轴 2 倍（高 32px）"
+    );
+    assert_eq!(
+        image.pixel(112, 0),
+        Some(CLEAR_RGBA),
+        "x 轴未放大（宽 16px）"
+    );
     // 眼睛 [35,36)^2 -> 屏幕 x [99,100) -> 像素 99；y [6,8) -> 像素 6。
     assert_eq!(image.pixel(99, 6), Some(EYE_RGBA));
     assert_eq!(image.pixel(99, 7), Some(EYE_RGBA), "y 方向眼睛拉高 2 像素");
@@ -193,7 +195,10 @@ fn t_camera_06_invalid_viewport_falls_back() {
     let outcome = flush_with(&mut consumer, &mut server, &camera);
     assert!(!outcome.stats.camera_applied, "非法视口视同未生效");
     assert_eq!(outcome.image.pixel(13, 13), Some(EYE_RGBA), "回退单位视图");
-    assert_eq!(outcome.stats.driver_errors, 0, "不得产生除零 NaN 坐标类错误");
+    assert_eq!(
+        outcome.stats.driver_errors, 0,
+        "不得产生除零 NaN 坐标类错误"
+    );
 }
 
 /// T-Camera-07：无相机 -> 单位视图。
@@ -246,6 +251,10 @@ fn t_camera_08_last_write_wins() {
     let outcome = consumer.consume(&commands).expect("消费一帧");
     assert!(outcome.stats.camera_applied);
     let image = &outcome.image;
-    assert_eq!(image.pixel(13, 13), Some(EYE_RGBA), "最后一条相机（单位）生效");
+    assert_eq!(
+        image.pixel(13, 13),
+        Some(EYE_RGBA),
+        "最后一条相机（单位）生效"
+    );
     assert_eq!(image.pixel(10, 10), Some(BODY_RGBA));
 }

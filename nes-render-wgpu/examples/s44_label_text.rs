@@ -126,7 +126,10 @@ fn run() -> Result<FrameOutcome, BackendError> {
 
     let frame_box = server.create_item(RenderAssetKey::NIL);
     server.set_z(frame_box, 1, 0);
-    server.set_rect(frame_box, &ControlState::new([0.0; 4], [200.0, 24.0, 280.0, 88.0]));
+    server.set_rect(
+        frame_box,
+        &ControlState::new([0.0; 4], [200.0, 24.0, 280.0, 88.0]),
+    );
 
     let mut add_label = |text: &str, x: f32, y: f32, order: u64| {
         let handle = server.create_item(RenderAssetKey::NIL);
@@ -163,7 +166,12 @@ fn report(outcome: &FrameOutcome) {
     let stats = &outcome.stats;
     println!(
         "[统计] commands={} drawn={} sprites(registry)={} controls={} glyphs={} driver_errors={}",
-        stats.commands, stats.drawn, stats.from_registry, stats.controls, stats.glyphs, stats.driver_errors
+        stats.commands,
+        stats.drawn,
+        stats.from_registry,
+        stats.controls,
+        stats.glyphs,
+        stats.driver_errors
     );
 }
 
@@ -173,7 +181,12 @@ fn verify(outcome: &FrameOutcome) -> bool {
     let image = &outcome.image;
     let mut failures = Vec::new();
 
-    let texts = ["NES 2.0", "wgpu-native", "S4.4 text", "clear + sprite + control + text"];
+    let texts = [
+        "NES 2.0",
+        "wgpu-native",
+        "S4.4 text",
+        "clear + sprite + control + text",
+    ];
     let expect_glyphs: usize = texts
         .iter()
         .map(|t| t.chars().filter(|c| *c != ' ').count())

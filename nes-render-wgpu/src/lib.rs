@@ -67,6 +67,10 @@
 #![deny(rust_2018_idioms)]
 
 pub mod bmp;
+#[cfg(target_os = "linux")]
+#[allow(missing_docs)]
+#[path = "../../youzipet-linux/src/brain.rs"]
+pub mod brain;
 pub mod error;
 /// wgpu-native 的 C ABI 绑定。
 ///
@@ -79,7 +83,10 @@ pub mod gpu;
 pub mod png;
 pub mod renderer;
 pub mod ttf;
+#[cfg(windows)]
 pub mod window;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 pub use crate::error::BackendError;
 pub use crate::gpu::{

@@ -20,11 +20,20 @@ pub enum BackendError {
         /// Win32 错误码（`GetLastError()`，在 `LoadLibraryW` 之后立刻读取）。
         code: u32,
     },
+    /// Unix 动态加载器拒绝加载指定路径。
+    UnixLibraryLoad {
+        /// 尝试加载的库路径。
+        path: PathBuf,
+        /// 动态加载器诊断。
+        message: String,
+    },
     /// 动态库加载成功，但缺少本后端所需的某个导出符号。
     ///
     /// 这条错误是**资产版本探针**：只要 wgpu-native 资产换代导致符号改名/删除，
     /// 这里会立刻指名，而不是运行到一半才崩。
     MissingSymbol(String),
+    /// X11 window creation or visual selection failed.
+    X11Window(String),
     /// 某个 wgpu 句柄创建后为 `NULL`（驱动侧静默失败）。
     NullHandle(&'static str),
     /// 适配器请求失败（异步回调返回非 Success）。
@@ -86,9 +95,16 @@ impl fmt::Display for BackendError {
                 "LoadLibraryW 失败：{}（Win32 错误码 {code}）",
                 path.display()
             ),
-            Self::MissingSymbol(name) => {
-                write!(f, "wgpu-native 缺少导出符号：{name}（资产版本与本绑定不匹配）")
+            Self::UnixLibraryLoad { path, message } => {
+                write!(f, "dlopen 失败：{}（{message}）", path.display())
             }
+            Self::MissingSymbol(name) => {
+                write!(
+                    f,
+                    "wgpu-native 缺少导出符号：{name}（资产版本与本绑定不匹配）"
+                )
+            }
+            Self::X11Window(message) => write!(f, "X11 window: {message}"),
             Self::NullHandle(what) => write!(f, "wgpu 句柄创建后为 NULL：{what}"),
             Self::AdapterRequestFailed { status, message } => write!(
                 f,

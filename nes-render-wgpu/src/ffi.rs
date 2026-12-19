@@ -40,6 +40,7 @@ pub const WGPU_STYPE_SHADER_SOURCE_WGSL: i32 = 0x0000_0002;
 pub const WGPU_INSTANCE_FEATURE_TIMED_WAIT_ANY: i32 = 0x0000_0001;
 /// `WGPUTextureFormat_RGBA8Unorm`
 pub const WGPU_TEXTURE_FORMAT_RGBA8_UNORM: i32 = 22;
+pub const WGPU_TEXTURE_FORMAT_BGRA8_UNORM: i32 = 27;
 /// `WGPUTextureDimension_2D`
 pub const WGPU_TEXTURE_DIMENSION_2D: i32 = 2;
 /// `WGPUTextureAspect_All`
@@ -69,6 +70,9 @@ pub const WGPU_STYPE_SURFACE_SOURCE_WINDOWS_HWND: i32 = 0x0000_0005;
 pub const WGPU_PRESENT_MODE_FIFO: i32 = 1;
 /// `WGPUCompositeAlphaMode_Auto`（不透明合成，驱动自选）。
 pub const WGPU_COMPOSITE_ALPHA_MODE_AUTO: i32 = 0;
+pub const WGPU_COMPOSITE_ALPHA_MODE_PREMULTIPLIED: i32 = 2;
+pub const WGPU_COMPOSITE_ALPHA_MODE_INHERIT: i32 = 4;
+pub const WGPU_STYPE_SURFACE_SOURCE_XLIB_WINDOW: i32 = 6;
 /// `WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal`。
 pub const WGPU_SURFACE_STATUS_SUCCESS_OPTIMAL: i32 = 1;
 /// `WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal`（仍可呈现）。
@@ -142,7 +146,7 @@ pub const WGPU_CALLBACK_MODE_ALLOW_PROCESS_EVENTS: i32 = 2;
 /// `WGPUStatus_Success`
 ///
 /// 注意：这里的 `Success` 是 **1** 而不是 0（webgpu.h 的枚举从 1 起算），
-/// `wgpuAdapterGetInfo` 的返回值必须按 1 判定；而"回调尚未触发"的哨兵值用 0 —— 
+/// `wgpuAdapterGetInfo` 的返回值必须按 1 判定；而"回调尚未触发"的哨兵值用 0 ——
 /// 两个都用了同一个 `i32`，弄混就会出现"明明成功却报失败"的假故障。
 pub const WGPU_STATUS_SUCCESS: i32 = 1;
 /// `WGPURequestAdapterStatus_Success`
@@ -436,6 +440,24 @@ pub struct VertexState {
     pub buffers: *const VertexBufferLayout,
 }
 
+#[repr(C)]
+pub struct BlendComponent {
+    pub operation: i32,
+    pub src_factor: i32,
+    pub dst_factor: i32,
+}
+
+#[repr(C)]
+pub struct BlendState {
+    pub color: BlendComponent,
+    pub alpha: BlendComponent,
+}
+
+pub const WGPU_BLEND_OPERATION_ADD: i32 = 1;
+pub const WGPU_BLEND_FACTOR_ONE: i32 = 2;
+pub const WGPU_BLEND_FACTOR_SRC_ALPHA: i32 = 5;
+pub const WGPU_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: i32 = 6;
+
 /// `WGPUColorTargetState`。
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -445,7 +467,7 @@ pub struct ColorTargetState {
     /// 纹理格式。
     pub format: i32,
     /// 混合状态（null = 不混合）。
-    pub blend: *const c_void,
+    pub blend: *const BlendState,
     /// `WGPUColorWriteMask`。
     pub write_mask: u64,
 }
@@ -701,6 +723,13 @@ pub struct SurfaceSourceWindowsHwnd {
     pub hinstance: *mut c_void,
     /// 被包裹的窗口句柄。
     pub hwnd: *mut c_void,
+}
+
+#[repr(C)]
+pub struct SurfaceSourceXlibWindow {
+    pub chain: ChainedStruct,
+    pub display: *mut c_void,
+    pub window: u64,
 }
 
 /// `WGPUSurfaceDescriptor`（`nextInChain` 挂 HWND 源）。
@@ -1035,12 +1064,21 @@ pub type MapCallback = unsafe extern "system" fn(i32, StringView, *mut c_void, *
 
 // ------------------------------------------------------------ 动态库加载
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
     fn GetLastError() -> u32;
     // 不声明 FreeLibrary：动态库按进程生命周期持有，见 NativeLib 的 Drop 说明。
+}
+
+#[cfg(unix)]
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(path: *const c_char, flags: std::ffi::c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
 }
 
 /// 已加载的 wgpu-native 动态库。
@@ -1059,19 +1097,49 @@ impl NativeLib {
         if !path.is_file() {
             return Err(BackendError::LibraryNotFound(path.to_path_buf()));
         }
-        let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
-        wide.push(0);
-        // SAFETY: `wide` 是 NUL 结尾的宽字符串，生命周期覆盖本次调用。
-        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if handle.is_null() {
-            // SAFETY: GetLastError 无前置条件；必须在 LoadLibraryW 之后立刻读，
-            // 中间不能再插入任何可能覆盖 last-error 的调用。
-            let code = unsafe { GetLastError() };
-            return Err(BackendError::LibraryLoad {
+        #[cfg(windows)]
+        let handle = {
+            let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+            wide.push(0);
+            // SAFETY: `wide` 是 NUL 结尾的宽字符串，生命周期覆盖本次调用。
+            let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if handle.is_null() {
+                // SAFETY: GetLastError 无前置条件；必须在 LoadLibraryW 之后立刻读，
+                // 中间不能再插入任何可能覆盖 last-error 的调用。
+                let code = unsafe { GetLastError() };
+                return Err(BackendError::LibraryLoad {
+                    path: path.to_path_buf(),
+                    code,
+                });
+            }
+            handle
+        };
+        #[cfg(unix)]
+        let handle = {
+            use std::os::unix::ffi::OsStrExt;
+            let fail = |message: String| BackendError::UnixLibraryLoad {
                 path: path.to_path_buf(),
-                code,
-            });
-        }
+                message,
+            };
+            // Resolve relative paths ourselves: dlopen otherwise searches system paths for a basename.
+            let absolute = std::path::absolute(path).map_err(|err| fail(err.to_string()))?;
+            let name = std::ffi::CString::new(absolute.as_os_str().as_bytes())
+                .map_err(|err| fail(err.to_string()))?;
+            // RTLD_NOW; libraries remain mapped for the lifetime of the process.
+            let handle = unsafe { dlopen(name.as_ptr(), 2) };
+            if handle.is_null() {
+                let detail = unsafe { dlerror() };
+                let message = if detail.is_null() {
+                    "no dynamic loader diagnostic".to_owned()
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(detail) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                return Err(fail(message));
+            }
+            handle
+        };
         Ok(Self {
             handle,
             path: path.display().to_string(),
@@ -1087,8 +1155,11 @@ impl NativeLib {
     pub fn symbol(&self, name: &str) -> Result<*mut c_void, BackendError> {
         let cname = std::ffi::CString::new(name)
             .map_err(|_| BackendError::MissingSymbol(format!("{name}（名称含 NUL）")))?;
-        // SAFETY: handle 来自 LoadLibraryW 且未释放；cname 是 NUL 结尾字符串。
+        // SAFETY: handle 来自平台动态加载器且未释放；cname 是 NUL 结尾字符串。
+        #[cfg(windows)]
         let proc = unsafe { GetProcAddress(self.handle, cname.as_ptr()) };
+        #[cfg(unix)]
+        let proc = unsafe { dlsym(self.handle, cname.as_ptr()) };
         if proc.is_null() {
             Err(BackendError::MissingSymbol(name.to_string()))
         } else {
@@ -1111,7 +1182,9 @@ impl Drop for NativeLib {
 
 impl std::fmt::Debug for NativeLib {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeLib").field("path", &self.path).finish()
+        f.debug_struct("NativeLib")
+            .field("path", &self.path)
+            .finish()
     }
 }
 
@@ -1165,6 +1238,7 @@ wgpu_api! {
         (*mut c_void, *const RequestAdapterOptions, CallbackInfo) -> u64;
     instance_process_events: "wgpuInstanceProcessEvents", (*mut c_void);
     adapter_get_info: "wgpuAdapterGetInfo", (*mut c_void, *mut AdapterInfo) -> i32;
+    adapter_info_free_members: "wgpuAdapterInfoFreeMembers", (AdapterInfo);
     adapter_request_device: "wgpuAdapterRequestDevice",
         (*mut c_void, *const DeviceDescriptor, CallbackInfo) -> u64;
     device_get_queue: "wgpuDeviceGetQueue", (*mut c_void) -> *mut c_void;

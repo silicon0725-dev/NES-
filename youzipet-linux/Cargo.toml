@@ -1,0 +1,11 @@
+[package]
+name = "youzipet-linux"
+version = "0.1.1"
+edition = "2021"
+publish = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nes-render-api = { path = "../nes-render-api" }
+nes-render-wgpu = { path = "../nes-render-wgpu" }
+
+[workspace]

@@ -56,6 +56,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod adpcm;
+#[path = "device_api.rs"]
 pub mod device;
 pub mod mixer;
 pub mod wav;

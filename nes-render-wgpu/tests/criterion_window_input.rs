@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 //! T-In 契约回归：窗口输入泵（S7.2：平台消息 → 中性事件队列）。
 //!
 //! | 编号 | 契约 |
@@ -45,7 +47,9 @@ fn t_in_01_events_round_trip() {
     window.pump();
     let initial = drain_input();
     assert!(
-        initial.iter().all(|e| !matches!(e, InputEvent::Key { .. } | InputEvent::Char(_))),
+        initial
+            .iter()
+            .all(|e| !matches!(e, InputEvent::Key { .. } | InputEvent::Char(_))),
         "无人按键：无键/字符事件（系统消息可有）：{initial:?}"
     );
 
@@ -72,10 +76,16 @@ fn t_in_01_events_round_trip() {
     window.pump(); // 分发 -> wnd_proc -> 映射入队（含合成字符）
     let drained = drain_input();
     let expected = [
-        InputEvent::Key { key: Key::W, down: true },
+        InputEvent::Key {
+            key: Key::W,
+            down: true,
+        },
         InputEvent::Char('w' as u32),
         InputEvent::MouseMove { x: 10.0, y: 20.0 },
-        InputEvent::MouseButton { button: MouseButton::Left, down: true },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+        },
         InputEvent::Resize { w: 100, h: 50 },
     ];
     // 投递序即到达序（同队 FIFO）—— 钉**保序子序列**，允许系统自发
@@ -97,7 +107,10 @@ fn t_in_01_events_round_trip() {
         tail,
         vec![
             InputEvent::Char(0x0D),
-            InputEvent::Key { key: Key::W, down: false },
+            InputEvent::Key {
+                key: Key::W,
+                down: false
+            },
         ],
         "KEYUP 不再合成字符（泵只翻译按下族）"
     );
@@ -175,8 +188,8 @@ fn t_in_03_wheel_notches_and_min_track() {
     assert_eq!(
         wheels,
         vec![
-            InputEvent::Wheel { x: 0.0, y: 0.5 }, // 注入先在队头
-            InputEvent::Wheel { x: 0.0, y: 2.0 }, // +240 原码
+            InputEvent::Wheel { x: 0.0, y: 0.5 },  // 注入先在队头
+            InputEvent::Wheel { x: 0.0, y: 2.0 },  // +240 原码
             InputEvent::Wheel { x: 0.0, y: -1.0 }, // -120 回绕还原
         ],
         "三路滚轮按到达序、增量归一成格：{drained:?}"
@@ -198,14 +211,31 @@ fn t_in_03_wheel_notches_and_min_track() {
     // SendMessageW 直达 wnd_proc —— 指针 lparam 无跨线程问题。
     let sentinel = 123_456_789i32;
     let mut mmi = ProbeMinMaxInfo {
-        pt_reserved: ProbePoint { x: sentinel, y: sentinel },
-        pt_max_size: ProbePoint { x: sentinel, y: sentinel },
-        pt_max_position: ProbePoint { x: sentinel, y: sentinel },
+        pt_reserved: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
+        pt_max_size: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
+        pt_max_position: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
         pt_min_track_size: ProbePoint { x: 0, y: 0 },
-        pt_max_track_size: ProbePoint { x: sentinel, y: sentinel },
+        pt_max_track_size: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
     };
     unsafe {
-        SendMessageW(window.hwnd(), WM_GETMINMAXINFO, 0, &mut mmi as *mut ProbeMinMaxInfo as isize);
+        SendMessageW(
+            window.hwnd(),
+            WM_GETMINMAXINFO,
+            0,
+            &mut mmi as *mut ProbeMinMaxInfo as isize,
+        );
     }
     assert!(
         mmi.pt_min_track_size.x >= 384 && mmi.pt_min_track_size.y >= 240,
@@ -214,7 +244,12 @@ fn t_in_03_wheel_notches_and_min_track() {
     );
     assert_eq!(mmi.pt_reserved.x, sentinel, "reserved 不动");
     assert_eq!(
-        (mmi.pt_max_size.x, mmi.pt_max_size.y, mmi.pt_max_position.x, mmi.pt_max_position.y),
+        (
+            mmi.pt_max_size.x,
+            mmi.pt_max_size.y,
+            mmi.pt_max_position.x,
+            mmi.pt_max_position.y
+        ),
         (sentinel, sentinel, sentinel, sentinel),
         "最大化尺寸/位置原样放行（系统默认的预填不被破坏）"
     );
@@ -233,11 +268,23 @@ fn t_in_03_wheel_notches_and_min_track() {
     let small = Window::open("t-in-03-small", 256, 128).expect("小窗");
     assert_eq!(small.client_size(), (256, 128), "小窗不被钳制顶大");
     let mut probe_small = ProbeMinMaxInfo {
-        pt_reserved: ProbePoint { x: sentinel, y: sentinel },
-        pt_max_size: ProbePoint { x: sentinel, y: sentinel },
-        pt_max_position: ProbePoint { x: sentinel, y: sentinel },
+        pt_reserved: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
+        pt_max_size: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
+        pt_max_position: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
         pt_min_track_size: ProbePoint { x: 0, y: 0 },
-        pt_max_track_size: ProbePoint { x: sentinel, y: sentinel },
+        pt_max_track_size: ProbePoint {
+            x: sentinel,
+            y: sentinel,
+        },
     };
     unsafe {
         SendMessageW(
@@ -248,11 +295,17 @@ fn t_in_03_wheel_notches_and_min_track() {
         );
     }
     assert_eq!(
-        (probe_small.pt_min_track_size.x, probe_small.pt_min_track_size.y),
+        (
+            probe_small.pt_min_track_size.x,
+            probe_small.pt_min_track_size.y
+        ),
         (0, 0),
         "未登记窗口：min_track 不被覆写（沿默认路径）"
     );
-    assert_eq!(probe_small.pt_max_size.x, sentinel, "未登记窗口：其余字段也不动");
+    assert_eq!(
+        probe_small.pt_max_size.x, sentinel,
+        "未登记窗口：其余字段也不动"
+    );
 
     let _ = drain_input(); // 收尾清队列（下一测试自会再清，双保险）
 }

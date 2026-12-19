@@ -26,8 +26,7 @@ const CYAN: [u8; 4] = [0, 255, 255, 255];
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -70,8 +69,14 @@ fn t_stats_01_empty_frame_zero_counts() {
     let commands = vec![RenderCommand::Submit { frame: frame(0) }];
     let outcome = consumer.consume(&commands).expect("消费空帧");
     let s = &outcome.stats;
-    assert_eq!((s.commands, s.creates, s.destroys, s.updates, s.ignored), (1, 0, 0, 0, 0));
-    assert_eq!((s.drawn, s.controls, s.glyphs, s.from_registry, s.skipped), (0, 0, 0, 0, 0));
+    assert_eq!(
+        (s.commands, s.creates, s.destroys, s.updates, s.ignored),
+        (1, 0, 0, 0, 0)
+    );
+    assert_eq!(
+        (s.drawn, s.controls, s.glyphs, s.from_registry, s.skipped),
+        (0, 0, 0, 0, 0)
+    );
     assert!(!s.camera_applied);
     assert_eq!(s.driver_errors, 0);
 }
@@ -130,7 +135,12 @@ fn t_stats_03_mixed_frame_full_reconciliation() {
         )
         .expect("设置最小字形表");
     consumer
-        .register_texture(RenderAssetKey::from_parts(160, 1), 16, 16, &CYAN.repeat(16 * 16))
+        .register_texture(
+            RenderAssetKey::from_parts(160, 1),
+            16,
+            16,
+            &CYAN.repeat(16 * 16),
+        )
         .expect("注册青色纹理");
 
     let mut server = WgpuRenderServer::new();
@@ -142,7 +152,10 @@ fn t_stats_03_mixed_frame_full_reconciliation() {
     server.set_transform(registered, Affine2::translation(32.0, 0.0));
     // 3) 控件（画）。
     let control = server.create_item(RenderAssetKey::NIL);
-    server.set_rect(control, &ControlState::new([0.0; 4], [64.0, 32.0, 96.0, 64.0]));
+    server.set_rect(
+        control,
+        &ControlState::new([0.0; 4], [64.0, 32.0, 96.0, 64.0]),
+    );
     // 4) 文本 "AB"（画 2 字形）。
     let label = server.create_item(RenderAssetKey::NIL);
     server.set_transform(label, Affine2::translation(0.0, 96.0));
@@ -160,7 +173,10 @@ fn t_stats_03_mixed_frame_full_reconciliation() {
 
     let outcome = flush(&mut consumer, &mut server);
     let s = &outcome.stats;
-    assert_eq!(s.commands, 36, "7 创建 + 1 销毁 + 1 相机 + 24 属性 + SetRect + SetText + Submit");
+    assert_eq!(
+        s.commands, 36,
+        "7 创建 + 1 销毁 + 1 相机 + 24 属性 + SetRect + SetText + Submit"
+    );
     assert_eq!(s.creates, 7);
     assert_eq!(s.destroys, 1);
     assert_eq!(s.updates, 26, "属性 24 + SetRect 1 + SetText 1");
@@ -190,7 +206,11 @@ fn t_stats_04_per_frame_reset() {
     // 第二帧：属性流照常（服务端全量快照），但统计从零起算。
     let again = flush(&mut consumer, &mut server);
     let s = &again.stats;
-    assert_eq!(s.commands, 1 + 4 + 1, "无生命周期事件：相机 + 属性 4 + Submit");
+    assert_eq!(
+        s.commands,
+        1 + 4 + 1,
+        "无生命周期事件：相机 + 属性 4 + Submit"
+    );
     assert_eq!(s.creates, 0, "生命周期事件一次性，不重复计数");
     assert_eq!(s.drawn, 1);
 }
@@ -201,7 +221,9 @@ fn t_stats_05_frame_index_passthrough() {
     let (_guard, consumer) = open_canvas();
     let Some(mut consumer) = consumer else { return };
     for index in [0u64, 7, 12345] {
-        let commands = vec![RenderCommand::Submit { frame: frame(index) }];
+        let commands = vec![RenderCommand::Submit {
+            frame: frame(index),
+        }];
         let outcome = consumer.consume(&commands).expect("消费");
         assert_eq!(outcome.stats.frame_index, index);
     }
@@ -215,7 +237,11 @@ fn t_stats_06_drawn_zero_iff_clear_canvas() {
     let empty = vec![RenderCommand::Submit { frame: frame(0) }];
     let empty_outcome = consumer.consume(&empty).expect("空帧");
     assert_eq!(empty_outcome.stats.drawn, 0);
-    assert_eq!(empty_outcome.image.distinct_colors(), 1, "画面 == 清屏色单色");
+    assert_eq!(
+        empty_outcome.image.distinct_colors(),
+        1,
+        "画面 == 清屏色单色"
+    );
 
     let mut server = WgpuRenderServer::new();
     let handle = server.create_item(RenderAssetKey::from_parts(16, 1));

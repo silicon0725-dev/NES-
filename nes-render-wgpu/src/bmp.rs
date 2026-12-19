@@ -27,7 +27,9 @@ pub fn load_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BackendError> {
 
     let data_off = u32at(10) as usize;
     if u32at(14) < 40 {
-        return Err(invalid("只支持 BITMAPINFOHEADER 及其扩展（DIB 头 < 40 字节）"));
+        return Err(invalid(
+            "只支持 BITMAPINFOHEADER 及其扩展（DIB 头 < 40 字节）",
+        ));
     }
     let (w, h) = (i32at(18), i32at(22));
     let (bpp, compression) = (u16at(28), u32at(30));
@@ -37,7 +39,9 @@ pub fn load_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BackendError> {
         )));
     }
     if compression != 0 {
-        return Err(invalid(&format!("压缩方式 {compression} 不支持（仅 BI_RGB）")));
+        return Err(invalid(&format!(
+            "压缩方式 {compression} 不支持（仅 BI_RGB）"
+        )));
     }
     let (w, h) = (w as u32, h as u32);
     let bytes_per_px = match bpp {
@@ -96,7 +100,7 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
         out.extend_from_slice(&16u32.to_le_bytes()); // 图像字节数
         out.extend_from_slice(&[0; 16]); // 分辨率/调色板
-        // 像素：文件行序 = 自底向上（图像最后一行在前），行内顺序不变。
+                                         // 像素：文件行序 = 自底向上（图像最后一行在前），行内顺序不变。
         for row in bgra_rows_top_down.chunks_exact(2).rev() {
             for px in row {
                 out.extend_from_slice(px);
@@ -124,14 +128,23 @@ mod tests {
 
     #[test]
     fn rejects_malformed() {
-        assert!(matches!(load_rgba(b"nope"), Err(BackendError::ConfigMismatch(_))));
+        assert!(matches!(
+            load_rgba(b"nope"),
+            Err(BackendError::ConfigMismatch(_))
+        ));
         // 压缩位非零。
         let mut bmp = tiny_bmp([[0; 4]; 4]);
         bmp[30..34].copy_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(load_rgba(&bmp), Err(BackendError::ConfigMismatch(_))));
+        assert!(matches!(
+            load_rgba(&bmp),
+            Err(BackendError::ConfigMismatch(_))
+        ));
         // 像素截断。
         let mut bmp = tiny_bmp([[0; 4]; 4]);
         bmp.truncate(60);
-        assert!(matches!(load_rgba(&bmp), Err(BackendError::ConfigMismatch(_))));
+        assert!(matches!(
+            load_rgba(&bmp),
+            Err(BackendError::ConfigMismatch(_))
+        ));
     }
 }

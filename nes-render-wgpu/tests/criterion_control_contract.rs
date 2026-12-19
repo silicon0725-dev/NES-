@@ -29,8 +29,7 @@ const CONTROL_RGBA: [u8; 4] = [0, 255, 0, 255];
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -91,7 +90,11 @@ fn t_control_01_full_rect_covers_viewport() {
     let image = &outcome.image;
     assert_eq!(image.pixel(0, 0), Some(CONTROL_RGBA), "视口左上角");
     // E-1（S12.1）：边框是像素精确的 1px 平直条 —— (1,1) 已是内部。
-    assert_eq!(image.pixel(1, 1), Some(CLEAR_RGBA), "边框恰 1px（内一格即透明）");
+    assert_eq!(
+        image.pixel(1, 1),
+        Some(CLEAR_RGBA),
+        "边框恰 1px（内一格即透明）"
+    );
     assert_eq!(image.pixel(255, 127), Some(CONTROL_RGBA), "视口右下角");
     assert_eq!(image.pixel(16, 16), Some(CLEAR_RGBA), "内部透明");
     assert_eq!(image.pixel(128, 64), Some(CLEAR_RGBA), "中心透出背景");
@@ -107,7 +110,11 @@ fn t_control_02_pixel_rect_position() {
     let outcome = flush(&mut consumer, &mut server);
     let image = &outcome.image;
     assert_eq!(image.pixel(8, 8), Some(CONTROL_RGBA), "矩形角点");
-    assert_eq!(image.pixel(9, 9), Some(CLEAR_RGBA), "边框恰 1px（E-1 平直边框）");
+    assert_eq!(
+        image.pixel(9, 9),
+        Some(CLEAR_RGBA),
+        "边框恰 1px（E-1 平直边框）"
+    );
     assert_eq!(image.pixel(11, 11), Some(CLEAR_RGBA), "深入内部透明");
     assert_eq!(image.pixel(60, 60), Some(CLEAR_RGBA), "矩形（8..56）之外");
     assert_eq!(image.pixel(4, 4), Some(CLEAR_RGBA), "矩形之外（左上）");
@@ -126,7 +133,11 @@ fn t_control_03_anchor_resolution() {
     );
     let outcome = flush(&mut consumer, &mut server);
     let image = &outcome.image;
-    assert_eq!(image.pixel(112, 48), Some(CONTROL_RGBA), "0.5 锚点矩形角 (112,48)");
+    assert_eq!(
+        image.pixel(112, 48),
+        Some(CONTROL_RGBA),
+        "0.5 锚点矩形角 (112,48)"
+    );
     assert_eq!(image.pixel(111, 47), Some(CLEAR_RGBA), "矩形外");
     assert_eq!(image.pixel(120, 56), Some(CLEAR_RGBA), "矩形内透明");
 }
@@ -145,7 +156,11 @@ fn t_control_04_transparent_interior() {
     let image = &outcome.image;
     assert_eq!(image.pixel(23, 23), Some(EYE_RGBA), "精灵眼睛透过控件内部");
     assert_eq!(image.pixel(20, 20), Some([255, 0, 0, 255]), "精灵主体透过");
-    assert_eq!(image.pixel(16, 16), Some(CONTROL_RGBA), "控件边框仍在最上层");
+    assert_eq!(
+        image.pixel(16, 16),
+        Some(CONTROL_RGBA),
+        "控件边框仍在最上层"
+    );
 }
 
 /// T-Control-05（架构口径）：HUD 不随相机移动 —— 相机 zoom=2 且注视别处时，
@@ -170,11 +185,27 @@ fn t_control_05_hud_immovable_under_camera() {
     let outcome = consumer.consume(&commands).expect("消费一帧");
 
     let image = &outcome.image;
-    assert_eq!(image.pixel(120, 56), Some([255, 0, 0, 255]), "精灵随相机缩放移动到 (120,56)");
-    assert_eq!(image.pixel(126, 62), Some(EYE_RGBA), "精灵眼睛 (63,63) -> (126,62)");
-    assert_eq!(image.pixel(16, 16), Some(CONTROL_RGBA), "控件钉在视口 (16,16)");
+    assert_eq!(
+        image.pixel(120, 56),
+        Some([255, 0, 0, 255]),
+        "精灵随相机缩放移动到 (120,56)"
+    );
+    assert_eq!(
+        image.pixel(126, 62),
+        Some(EYE_RGBA),
+        "精灵眼睛 (63,63) -> (126,62)"
+    );
+    assert_eq!(
+        image.pixel(16, 16),
+        Some(CONTROL_RGBA),
+        "控件钉在视口 (16,16)"
+    );
     assert_eq!(image.pixel(17, 17), Some(CLEAR_RGBA), "边框恰 1px（E-1）");
-    assert_eq!(image.pixel(30, 30), Some(CLEAR_RGBA), "控件内部（无精灵处）背景");
+    assert_eq!(
+        image.pixel(30, 30),
+        Some(CLEAR_RGBA),
+        "控件内部（无精灵处）背景"
+    );
     // 若控件错误地走了视图矩阵，边框会落到 ((16-64)*2+128, (16-64)*2+64)=(32,-16)：
     // (16,16) 将是背景 -> 上面的断言即是本契约的反证锚点。
 }
@@ -216,7 +247,10 @@ fn t_control_07_rect_hot_update() {
     // 注意 offsets 是四边偏移（left/top/right/bottom），不是 (x,y,w,h)：
     // 矩形 (64,8)-(96,40) 写作 [64, 8, 96, 40]。（写错次序会得到负宽 —— 契约
     // 规定负宽高原样透传，表现为四边形镜像，本用例顺带钉住这个语义。）
-    server.set_rect(handle, &ControlState::new([0.0; 4], [64.0, 8.0, 96.0, 40.0]));
+    server.set_rect(
+        handle,
+        &ControlState::new([0.0; 4], [64.0, 8.0, 96.0, 40.0]),
+    );
     let after = flush(&mut consumer, &mut server);
     assert_eq!(after.image.pixel(8, 8), Some(CLEAR_RGBA), "旧位置空出");
     assert_eq!(after.image.pixel(64, 8), Some(CONTROL_RGBA), "新位置生效");
@@ -244,5 +278,9 @@ fn t_control_08_parent_is_camera_viewport() {
     assert_eq!(image.pixel(0, 0), Some(CONTROL_RGBA), "视口左上");
     assert_eq!(image.pixel(1, 1), Some(CONTROL_RGBA));
     assert_eq!(image.pixel(100, 100), Some(CLEAR_RGBA), "视口内部透明");
-    assert_eq!(image.pixel(200, 60), Some(CLEAR_RGBA), "视口（128 宽）之外的画布区域不受影响");
+    assert_eq!(
+        image.pixel(200, 60),
+        Some(CLEAR_RGBA),
+        "视口（128 宽）之外的画布区域不受影响"
+    );
 }

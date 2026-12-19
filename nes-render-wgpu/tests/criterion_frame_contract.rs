@@ -74,7 +74,12 @@ fn open_canvas() -> (MutexGuard<'static, ()>, Option<CommandConsumer>) {
             match CommandConsumer::new(ctx, target, atlas) {
                 Ok(mut consumer) => {
                     consumer
-                        .register_texture(RenderAssetKey::from_parts(7, 1), 32, 32, &quadrant_texture())
+                        .register_texture(
+                            RenderAssetKey::from_parts(7, 1),
+                            32,
+                            32,
+                            &quadrant_texture(),
+                        )
                         .expect("注册四象限纹理");
                     Some(consumer)
                 }
@@ -218,14 +223,20 @@ fn t_f_03_bookkeeping_semantics() {
     );
 
     let outcome = consumer.consume(&commands).expect("消费首帧");
-    assert_eq!(outcome.image.pixel(8, 8), Some([0, 0, 255, 255]), "覆写后写者生效");
+    assert_eq!(
+        outcome.image.pixel(8, 8),
+        Some([0, 0, 255, 255]),
+        "覆写后写者生效"
+    );
 
     // 销毁：uv 随条目消亡 —— 命令流里不再出现 SetUv、像素消失。
     server.destroy_item(h);
     let mut commands = Vec::new();
     server.submit_into(&frame(2), &mut commands);
     assert!(
-        commands.iter().all(|c| !matches!(c, RenderCommand::SetUv { .. })),
+        commands
+            .iter()
+            .all(|c| !matches!(c, RenderCommand::SetUv { .. })),
         "销毁后命令流不再出现 SetUv"
     );
     let outcome2 = consumer.consume(&commands).expect("消费销毁帧");

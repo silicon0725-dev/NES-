@@ -84,10 +84,7 @@ fn run() -> Result<FrameOutcome, BackendError> {
     // 2) GPU 侧：装配 + 消费一帧（清屏 + 精灵 + 读回）。
     let mut consumer = CommandConsumer::open()?;
     let info = consumer.ctx().info();
-    println!(
-        "[装配] 库：{}",
-        consumer.ctx().library_path(),
-    );
+    println!("[装配] 库：{}", consumer.ctx().library_path(),);
     println!(
         "[装配] 适配器：{} / {} / backend={} ({}) / type={} ({})",
         info.vendor,
@@ -176,9 +173,7 @@ fn verify(outcome: &FrameOutcome) -> bool {
     let mut expect = |x: u32, y: u32, want: [u8; 4], what: &str| {
         let got = image.pixel(x, y).unwrap_or([0, 0, 0, 0]);
         if got != want {
-            failures.push(format!(
-                "px({x},{y}) 期望 {what} {want:?}，实际 {got:?}"
-            ));
+            failures.push(format!("px({x},{y}) 期望 {what} {want:?}，实际 {got:?}"));
         }
     };
     expect(9, 9, CLEAR, "背景");

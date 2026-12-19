@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use nes_render_api::command::RenderCommand;
 use nes_render_api::{
-    Affine2, Camera2DState, ControlState, FrameInfo, RenderAssetKey, RenderServer, Vec2, Flip,
+    Affine2, Camera2DState, ControlState, Flip, FrameInfo, RenderAssetKey, RenderServer, Vec2,
 };
 use nes_render_wgpu::renderer::CLEAR_COLOR;
 use nes_render_wgpu::{
@@ -57,8 +57,7 @@ fn solid_rgba(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
 /// 锁只作用于本测试二进制内的 GPU 用例；无 GPU 用例（失败路径、锚点互锁）不受影响。
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -97,19 +96,35 @@ fn criterion_backend_library_not_found() {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn criterion_backend_missing_symbol_probe() {
-    // 用系统自带的 kernel32.dll 当"不是 wgpu 的库"：它能被加载，但不含任何
+    // 用系统动态库当"不是 wgpu 的库"：它能被加载，但不含任何
     // wgpu 导出 —— 正是"资产版本与本绑定不匹配"的探针场景。
-    let sys = Path::new(r"C:\Windows\System32\kernel32.dll");
-    assert!(sys.is_file(), "测试前提：Windows 系统 DLL 存在");
-    match GpuContext::open_at(sys) {
+    #[cfg(windows)]
+    let sys = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32/kernel32.dll");
+    #[cfg(target_os = "linux")]
+    let sys = {
+        // Cargo's C linker is already required for the Linux test executable.
+        let output = std::process::Command::new("cc")
+            .arg("-print-file-name=libgcc_s.so.1")
+            .output()
+            .expect("locate Linux runtime test library");
+        assert!(output.status.success());
+        std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    };
+    assert!(sys.is_file(), "测试前提：系统动态库存在：{}", sys.display());
+    match GpuContext::open_at(&sys) {
         // WgpuApi::load 按字段序解析，第一个就是 wgpuCreateInstance。
         Err(BackendError::MissingSymbol(name)) => {
-            assert_eq!(name, "wgpuCreateInstance", "应报出首个缺失符号（资产版本探针）");
+            assert_eq!(
+                name, "wgpuCreateInstance",
+                "应报出首个缺失符号（资产版本探针）"
+            );
         }
         Err(other) => panic!("期望 MissingSymbol，实际 {other}"),
-        Ok(_) => panic!("期望 MissingSymbol，实际装配成功（kernel32 不含 wgpu 导出）"),
+        Ok(_) => panic!("期望 MissingSymbol，实际装配成功（系统库不含 wgpu 导出）"),
     }
 }
 
@@ -175,7 +190,11 @@ fn criterion_backend_clear_frame_and_row_alignment() {
     assert_eq!(image.storage_format(), "RGBA8Unorm");
     // 行对齐自检：紧凑行长 = 宽 * 4；声明跨度是对齐后的值且为 256 的倍数。
     for y in 0..image.height {
-        assert_eq!(image.row(y).map(<[u8]>::len), Some(256), "第 {y} 行紧凑长度");
+        assert_eq!(
+            image.row(y).map(<[u8]>::len),
+            Some(256),
+            "第 {y} 行紧凑长度"
+        );
     }
     assert_eq!(image.bytes_per_row % 256, 0);
     // 清屏帧：全部像素 == 清屏色，且只有这一种颜色。
@@ -183,7 +202,11 @@ fn criterion_backend_clear_frame_and_row_alignment() {
     assert_eq!(image.distinct_colors(), 1);
     for y in 0..image.height {
         for x in 0..image.width {
-            assert_eq!(image.pixel(x, y), Some(CLEAR_RGBA), "px({x},{y}) 应为清屏色");
+            assert_eq!(
+                image.pixel(x, y),
+                Some(CLEAR_RGBA),
+                "px({x},{y}) 应为清屏色"
+            );
         }
     }
 }
@@ -245,7 +268,11 @@ fn criterion_backend_sprite_frame_and_png_roundtrip() {
     assert_eq!(image.pixel(10, 10), Some(BODY_RGBA), "精灵左上应为红");
     assert_eq!(image.pixel(13, 13), Some(EYE_RGBA), "精灵眼睛应为近白");
     assert_eq!(image.pixel(25, 25), Some(BODY_RGBA), "精灵右下应为红");
-    assert_eq!(image.pixel(26, 26), Some(CLEAR_RGBA), "精灵外(右下)应为背景");
+    assert_eq!(
+        image.pixel(26, 26),
+        Some(CLEAR_RGBA),
+        "精灵外(右下)应为背景"
+    );
     assert_eq!(image.distinct_colors(), 3, "背景 + 红 + 近白，仅此三种");
     for y in 0..image.height {
         for x in 0..image.width {
@@ -316,7 +343,11 @@ fn criterion_backend_capacity_growth_and_batch() {
     let image = &outcome.image;
     assert_eq!(image.distinct_colors(), 2);
     assert_eq!(image.pixel(3, 3), Some(EYE_RGBA), "首块眼睛");
-    assert_eq!(image.pixel(19, 19), Some(EYE_RGBA), "次块眼睛（块起点 16,16）");
+    assert_eq!(
+        image.pixel(19, 19),
+        Some(EYE_RGBA),
+        "次块眼睛（块起点 16,16）"
+    );
     assert_eq!(image.pixel(0, 0), Some(BODY_RGBA));
     for y in 0..image.height {
         for x in 0..image.width {
@@ -387,9 +418,21 @@ fn criterion_backend_camera_zoom_scales_sprite() {
     assert!(outcome.stats.camera_applied);
 
     let image = &outcome.image;
-    assert_eq!(image.pixel(19, 19), Some(CLEAR_RGBA), "放大后左上之外是背景");
-    assert_eq!(image.pixel(20, 20), Some(BODY_RGBA), "世界 (10,10) -> 视口 (20,20)");
-    assert_eq!(image.pixel(26, 26), Some(EYE_RGBA), "眼睛 (13,13) -> 视口 (26,26)");
+    assert_eq!(
+        image.pixel(19, 19),
+        Some(CLEAR_RGBA),
+        "放大后左上之外是背景"
+    );
+    assert_eq!(
+        image.pixel(20, 20),
+        Some(BODY_RGBA),
+        "世界 (10,10) -> 视口 (20,20)"
+    );
+    assert_eq!(
+        image.pixel(26, 26),
+        Some(EYE_RGBA),
+        "眼睛 (13,13) -> 视口 (26,26)"
+    );
     assert_eq!(image.pixel(51, 51), Some(BODY_RGBA), "精灵右下边缘内");
     assert_eq!(image.pixel(52, 52), Some(CLEAR_RGBA), "精灵之外是背景");
 }
@@ -415,7 +458,10 @@ fn criterion_backend_control_frame_hud() {
     // 子矩形控件：锚点全 0，偏移 (8,8,40,40) -> 视口矩形 (8,8,40,40)。
     let sub = server.create_item(RenderAssetKey::NIL);
     server.set_z(sub, 1, 1);
-    server.set_rect(sub, &ControlState::new([0.0, 0.0, 0.0, 0.0], [8.0, 8.0, 40.0, 40.0]));
+    server.set_rect(
+        sub,
+        &ControlState::new([0.0, 0.0, 0.0, 0.0], [8.0, 8.0, 40.0, 40.0]),
+    );
 
     let mut commands = Vec::new();
     server.submit_into(&frame(0), &mut commands);
@@ -429,7 +475,11 @@ fn criterion_backend_control_frame_hud() {
     let image = &outcome.image;
     // FULL_RECT 边框：像素精确 1px 平直条（E-1），内部透明。
     assert_eq!(image.pixel(0, 0), Some(CONTROL_RGBA), "全幅边框左上");
-    assert_eq!(image.pixel(3, 3), Some(CLEAR_RGBA), "边框恰 1px（内一格透明）");
+    assert_eq!(
+        image.pixel(3, 3),
+        Some(CLEAR_RGBA),
+        "边框恰 1px（内一格透明）"
+    );
     assert_eq!(image.pixel(63, 63), Some(CONTROL_RGBA), "全幅边框右下");
     assert_eq!(image.pixel(5, 5), Some(CLEAR_RGBA), "全幅内部透明 -> 背景");
     // 子矩形 (8,8,40,40)：1px 平直边框。
@@ -460,7 +510,11 @@ fn criterion_backend_texture_registry_sampling() {
     for y in 0..16u32 {
         for x in 0..16u32 {
             let color = if x < 8 {
-                if y < 8 { BLUE } else { CYAN }
+                if y < 8 {
+                    BLUE
+                } else {
+                    CYAN
+                }
             } else if y < 8 {
                 YELLOW
             } else {
@@ -507,7 +561,11 @@ fn criterion_backend_texture_registry_sampling() {
     server.submit_into(&frame(1), &mut commands);
     let outcome = consumer.consume(&commands).expect("覆写帧消费");
     assert_eq!(outcome.image.pixel(5, 5), Some(ORANGE), "覆写内容生效");
-    assert_eq!(outcome.image.pixel(32, 0), Some(BODY_RGBA), "内建路径不受影响");
+    assert_eq!(
+        outcome.image.pixel(32, 0),
+        Some(BODY_RGBA),
+        "内建路径不受影响"
+    );
 }
 
 /// 源行补齐上传：2x1 纹理（红|蓝）的行字节只有 8，须补齐到 256 再上传；
@@ -550,10 +608,10 @@ fn criterion_backend_texture_registry_growth() {
         return;
     };
     const COLORS: [[u8; 4]; 5] = [
-        [255, 128, 0, 255], // 橙
-        [128, 0, 255, 255], // 紫
-        [0, 255, 128, 255], // 薄荷
-        [255, 0, 128, 255], // 玫红
+        [255, 128, 0, 255],   // 橙
+        [128, 0, 255, 255],   // 紫
+        [0, 255, 128, 255],   // 薄荷
+        [255, 0, 128, 255],   // 玫红
         [128, 128, 255, 255], // 长春花
     ];
     let keys: Vec<RenderAssetKey> = (0..5)
@@ -567,7 +625,13 @@ fn criterion_backend_texture_registry_growth() {
     }
 
     let mut server = WgpuRenderServer::new();
-    let positions = [(0.0, 0.0), (16.0, 0.0), (32.0, 0.0), (48.0, 0.0), (0.0, 16.0)];
+    let positions = [
+        (0.0, 0.0),
+        (16.0, 0.0),
+        (32.0, 0.0),
+        (48.0, 0.0),
+        (0.0, 16.0),
+    ];
     for (key, (x, y)) in keys.iter().zip(positions) {
         let handle = server.create_item(*key);
         server.set_transform(handle, Affine2::translation(x, y));
@@ -599,18 +663,27 @@ fn criterion_backend_texture_registry_rejects() {
         return;
     };
     let key = RenderAssetKey::from_parts(80, 1);
-    assert!(matches!(
-        consumer.register_texture(key, 257, 1, &solid_rgba(257, 1, [255, 0, 0, 255])),
-        Err(BackendError::ConfigMismatch(_))
-    ), "超过图层上限应拒绝");
-    assert!(matches!(
-        consumer.register_texture(key, 16, 16, &[0u8; 10]),
-        Err(BackendError::PixelBufferSize { .. })
-    ), "字节数不符应拒绝");
-    assert!(matches!(
-        consumer.register_texture(key, 0, 0, &[]),
-        Err(BackendError::InvalidImageSize { .. })
-    ), "零尺寸应拒绝");
+    assert!(
+        matches!(
+            consumer.register_texture(key, 257, 1, &solid_rgba(257, 1, [255, 0, 0, 255])),
+            Err(BackendError::ConfigMismatch(_))
+        ),
+        "超过图层上限应拒绝"
+    );
+    assert!(
+        matches!(
+            consumer.register_texture(key, 16, 16, &[0u8; 10]),
+            Err(BackendError::PixelBufferSize { .. })
+        ),
+        "字节数不符应拒绝"
+    );
+    assert!(
+        matches!(
+            consumer.register_texture(key, 0, 0, &[]),
+            Err(BackendError::InvalidImageSize { .. })
+        ),
+        "零尺寸应拒绝"
+    );
     assert!(consumer.registry().is_empty(), "被拒的注册不留痕");
     assert_eq!(consumer.registry().layer_of(key), None);
 }
@@ -658,7 +731,12 @@ fn procedural_font_sheet() -> (nes_render_wgpu::FontParams, Vec<u8>) {
 
 /// 字符码点 -> 测试用纯色（可区分且不与既有锚点色冲突）。
 fn char_color(code: u32) -> [u8; 4] {
-    [40 + (code * 3 % 200) as u8, 40 + (code * 7 % 200) as u8, 40 + (code * 11 % 200) as u8, 255]
+    [
+        40 + (code * 3 % 200) as u8,
+        40 + (code * 7 % 200) as u8,
+        40 + (code * 11 % 200) as u8,
+        255,
+    ]
 }
 
 /// 文本光栅化（S4.4）：字形落位（字距推进）、多行（行高 + line_spacing）、
@@ -680,7 +758,9 @@ fn criterion_backend_label_text_raster() {
         Err(err) => panic!("GPU 装配失败（应如实暴露）：{err}"),
     };
     let (params, sheet) = procedural_font_sheet();
-    let tile = consumer.set_default_font(params, &sheet).expect("设置默认字体");
+    let tile = consumer
+        .set_default_font(params, &sheet)
+        .expect("设置默认字体");
     assert_eq!(tile, 0);
 
     let color_of = |ch: char| char_color(ch as u32);
@@ -706,7 +786,10 @@ fn criterion_backend_label_text_raster() {
     let mut commands = Vec::new();
     server.submit_into(&frame(0), &mut commands);
     let outcome = consumer.consume(&commands).expect("文本帧消费");
-    assert_eq!(outcome.stats.glyphs, 6, "AB 两个 + 多行两个 + A B 两个 = 6 个字形");
+    assert_eq!(
+        outcome.stats.glyphs, 6,
+        "AB 两个 + 多行两个 + A B 两个 = 6 个字形"
+    );
     assert_eq!(outcome.stats.drawn, 6);
     assert_eq!(outcome.stats.driver_errors, 0);
 
@@ -741,7 +824,10 @@ fn criterion_backend_label_text_raster() {
     assert_eq!(image.pixel(0, 112), Some(ca), "A 照常");
     assert_eq!(image.pixel(16, 112), Some(CLEAR_RGBA), "表外字符不画");
     assert_eq!(image.pixel(32, 112), Some(cb), "B 仍按笔位落在 x=32");
-    assert_eq!(outcome.stats.glyphs, 6, "AB 2 + 多行 2 + A€B 的 A/B 2（€ 跳过）");
+    assert_eq!(
+        outcome.stats.glyphs, 6,
+        "AB 2 + 多行 2 + A€B 的 A/B 2（€ 跳过）"
+    );
 
     // 未设置字体前的另一消费器：文本静默不画（如实记账，不误报）。
     drop(consumer);
@@ -764,7 +850,10 @@ fn criterion_backend_label_text_raster() {
 #[test]
 fn clear_color_channels_match_rgba_bytes() {
     let expect = |channel: f64, byte: u8| {
-        assert!((channel * 255.0 - byte as f64).abs() < 0.5, "通道 {channel} 与 {byte} 不一致");
+        assert!(
+            (channel * 255.0 - byte as f64).abs() < 0.5,
+            "通道 {channel} 与 {byte} 不一致"
+        );
     };
     expect(CLEAR_COLOR.r, CLEAR_RGBA[0]);
     expect(CLEAR_COLOR.g, CLEAR_RGBA[1]);

@@ -126,7 +126,10 @@ fn t_clip_01_stream_order_clear_and_ignore() {
     );
 
     // 未知句柄：静默忽略（契约 I1），不产生任何命令。
-    server.set_clip(ItemHandle::from_raw(999), Some(Rect::new(0.0, 0.0, 4.0, 4.0)));
+    server.set_clip(
+        ItemHandle::from_raw(999),
+        Some(Rect::new(0.0, 0.0, 4.0, 4.0)),
+    );
     let unknown = server.submit(&frame(4));
     assert_eq!(
         unknown
@@ -169,16 +172,36 @@ fn t_clip_02_pixel_scissor_half_open() {
 
     // 左边界：15 外、16 内（半开区间含左端）。
     assert_eq!(image.pixel(15, 20), Some(CLEAR_RGBA), "left of clip: clear");
-    assert_eq!(image.pixel(16, 20), Some(FILL_RGBA), "clip start x=16: fill");
+    assert_eq!(
+        image.pixel(16, 20),
+        Some(FILL_RGBA),
+        "clip start x=16: fill"
+    );
     // 右边界：47 内（最后一列）、48 外（半开区间不含右端）。
-    assert_eq!(image.pixel(47, 20), Some(FILL_RGBA), "last column x=47: fill");
-    assert_eq!(image.pixel(48, 20), Some(CLEAR_RGBA), "x=48 is outside [16,48)");
+    assert_eq!(
+        image.pixel(47, 20),
+        Some(FILL_RGBA),
+        "last column x=47: fill"
+    );
+    assert_eq!(
+        image.pixel(48, 20),
+        Some(CLEAR_RGBA),
+        "x=48 is outside [16,48)"
+    );
     // 上边界。
     assert_eq!(image.pixel(20, 15), Some(CLEAR_RGBA), "above clip: clear");
-    assert_eq!(image.pixel(20, 16), Some(FILL_RGBA), "clip start y=16: fill");
+    assert_eq!(
+        image.pixel(20, 16),
+        Some(FILL_RGBA),
+        "clip start y=16: fill"
+    );
     // 下边界。
     assert_eq!(image.pixel(20, 47), Some(FILL_RGBA), "last row y=47: fill");
-    assert_eq!(image.pixel(20, 48), Some(CLEAR_RGBA), "y=48 is outside [16,48)");
+    assert_eq!(
+        image.pixel(20, 48),
+        Some(CLEAR_RGBA),
+        "y=48 is outside [16,48)"
+    );
     // 角点。
     assert_eq!(image.pixel(16, 16), Some(FILL_RGBA), "clip corner in");
     assert_eq!(image.pixel(47, 47), Some(FILL_RGBA), "clip corner in");
@@ -242,9 +265,21 @@ fn t_clip_04_bounds_intersection_and_empty_clip() {
     // 负原点：(-16,-16,32,32) 与目标求交 -> [0,16)²。
     server.set_clip(alone, Some(Rect::new(-16.0, -16.0, 32.0, 32.0)));
     let neg = flush(&mut consumer, &mut server);
-    assert_eq!(neg.image.pixel(0, 0), Some(FILL_RGBA), "intersection includes (0,0)");
-    assert_eq!(neg.image.pixel(15, 15), Some(FILL_RGBA), "intersection corner in");
-    assert_eq!(neg.image.pixel(16, 16), Some(CLEAR_RGBA), "outside [0,16): clear");
+    assert_eq!(
+        neg.image.pixel(0, 0),
+        Some(FILL_RGBA),
+        "intersection includes (0,0)"
+    );
+    assert_eq!(
+        neg.image.pixel(15, 15),
+        Some(FILL_RGBA),
+        "intersection corner in"
+    );
+    assert_eq!(
+        neg.image.pixel(16, 16),
+        Some(CLEAR_RGBA),
+        "outside [0,16): clear"
+    );
     assert_eq!(neg.image.pixel(127, 127), Some(CLEAR_RGBA));
 
     // 越过右下角：(96,96,64,64) 与目标求交 -> [96,128)²。
@@ -252,7 +287,11 @@ fn t_clip_04_bounds_intersection_and_empty_clip() {
     let over = flush(&mut consumer, &mut server);
     assert_eq!(over.image.pixel(95, 100), Some(CLEAR_RGBA), "x=95 outside");
     assert_eq!(over.image.pixel(96, 100), Some(FILL_RGBA), "x=96 inside");
-    assert_eq!(over.image.pixel(127, 127), Some(FILL_RGBA), "target edge clamped in");
+    assert_eq!(
+        over.image.pixel(127, 127),
+        Some(FILL_RGBA),
+        "target edge clamped in"
+    );
 }
 
 /// T-Clip-05：分段绘制 —— 两个不同 clip 的条目各画各的 scissor；若 scissor
@@ -274,15 +313,35 @@ fn t_clip_05_segments_keep_their_own_scissor() {
     assert_eq!(image.pixel(39, 39), Some(FILL_RGBA), "segment A last pixel");
     assert_eq!(image.pixel(40, 40), Some(CLEAR_RGBA), "outside segment A");
     // 段 B：[64,96)² 只有三号填充色。
-    assert_eq!(image.pixel(64, 64), Some(FILL_B_RGBA), "segment B area (own scissor)");
-    assert_eq!(image.pixel(95, 95), Some(FILL_B_RGBA), "segment B last pixel");
+    assert_eq!(
+        image.pixel(64, 64),
+        Some(FILL_B_RGBA),
+        "segment B area (own scissor)"
+    );
+    assert_eq!(
+        image.pixel(95, 95),
+        Some(FILL_B_RGBA),
+        "segment B last pixel"
+    );
     // 两段互不渗透：段 B 的色不出现在段 A 区域，反之亦然。
-    assert_eq!(image.pixel(64, 8), Some(CLEAR_RGBA), "A scissor must not leak into B");
-    assert_eq!(image.pixel(8, 64), Some(CLEAR_RGBA), "B must not paint inside A's scissor");
+    assert_eq!(
+        image.pixel(64, 8),
+        Some(CLEAR_RGBA),
+        "A scissor must not leak into B"
+    );
+    assert_eq!(
+        image.pixel(8, 64),
+        Some(CLEAR_RGBA),
+        "B must not paint inside A's scissor"
+    );
     // 其余区域清屏。
     assert_eq!(image.pixel(0, 0), Some(CLEAR_RGBA));
     assert_eq!(image.pixel(127, 127), Some(CLEAR_RGBA));
-    assert_eq!(image.pixel(48, 48), Some(CLEAR_RGBA), "between the two segments");
+    assert_eq!(
+        image.pixel(48, 48),
+        Some(CLEAR_RGBA),
+        "between the two segments"
+    );
 }
 
 // ------------------------------------------------------------ S12-3 任务 4（List 摊平）
@@ -410,7 +469,11 @@ fn t_clip_06_list_view_scroll_rows_and_thumb() {
     //    之下）必须全为清屏色 —— 覆盖行 0-2 若未滚出本应出现墨迹的列段。
     for y in 11..14u32 {
         for x in 14..94u32 {
-            assert_eq!(image.pixel(x, y), Some(CLEAR_RGBA), "行 0-2 已滚出：({x},{y}) 应为清屏色");
+            assert_eq!(
+                image.pixel(x, y),
+                Some(CLEAR_RGBA),
+                "行 0-2 已滚出：({x},{y}) 应为清屏色"
+            );
         }
     }
 
@@ -424,19 +487,39 @@ fn t_clip_06_list_view_scroll_rows_and_thumb() {
         );
     }
     // 行 3 第二字符 'O'（x 30..46）。
-    assert_eq!(image.pixel(31, 20), Some(char_color(b'O' as u32)), "行 3 'O' 可见");
+    assert_eq!(
+        image.pixel(31, 20),
+        Some(char_color(b'O' as u32)),
+        "行 3 'O' 可见"
+    );
 
     // ③ 滑块：x = rect.x+rect.w-5 = 95，4px 宽（95..99），右缘 1px 仍是
     //    边框；行程 y = rect.y+1+pos*(h-2-滑块高)，滑块高 = frac*(h-2)。
     for x in 95..99u32 {
-        assert_eq!(image.pixel(x, 38), Some(THUMB_RGBA), "滑块像素在右缘内侧（x={x}）");
+        assert_eq!(
+            image.pixel(x, 38),
+            Some(THUMB_RGBA),
+            "滑块像素在右缘内侧（x={x}）"
+        );
     }
-    assert_eq!(image.pixel(94, 38), Some(CLEAR_RGBA), "滑块左侧即字形列段之外");
-    assert_eq!(image.pixel(99, 38), Some(BORDER_RGBA), "滑块右缘贴 1px 边框");
+    assert_eq!(
+        image.pixel(94, 38),
+        Some(CLEAR_RGBA),
+        "滑块左侧即字形列段之外"
+    );
+    assert_eq!(
+        image.pixel(99, 38),
+        Some(BORDER_RGBA),
+        "滑块右缘贴 1px 边框"
+    );
     assert_eq!(image.pixel(100, 38), Some(CLEAR_RGBA), "矩形右缘之外");
     // 滑块纵向：行程 25.09..50.65 —— 两端之外无滑块色。
     assert_eq!(image.pixel(96, 26), Some(THUMB_RGBA), "滑块上段");
-    assert_eq!(image.pixel(96, 50), Some(THUMB_RGBA), "滑块下段（末像素行）");
+    assert_eq!(
+        image.pixel(96, 50),
+        Some(THUMB_RGBA),
+        "滑块下段（末像素行）"
+    );
     assert_eq!(image.pixel(96, 51), Some(CLEAR_RGBA), "滑块行程之外");
 }
 
@@ -454,7 +537,11 @@ fn t_clip_07_zero_rect_clip_draws_nothing() {
     assert_eq!(outcome.stats.drawn, 0, "全裁：一次 draw 都不发");
     for y in [0u32, 64, 127] {
         for x in [0u32, 64, 127] {
-            assert_eq!(outcome.image.pixel(x, y), Some(CLEAR_RGBA), "全裁：({x},{y}) 清屏色");
+            assert_eq!(
+                outcome.image.pixel(x, y),
+                Some(CLEAR_RGBA),
+                "全裁：({x},{y}) 清屏色"
+            );
         }
     }
 }

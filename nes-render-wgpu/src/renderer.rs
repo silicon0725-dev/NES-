@@ -188,8 +188,7 @@ fn vs_main(@builtin(vertex_index) vi: u32, data: SpriteData) -> VSOut {
     return out;
 }
 
-@fragment
-fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+fn shade_sprite(in: VSOut, transparent: bool) -> vec4<f32> {
     let uv = in.uv_rect.xy + in.corner * in.uv_rect.zw;
     // 两路采样同构（texture_2d 的四参显式 LOD 形式，S4.1 实证可用）：
     // 隐式 LOD 的 textureSample 要求均匀控制流，而来源选择是逐实例数据；
@@ -202,7 +201,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     }
     // 透明像素丢弃（控件边框格的内部与注册表图层的未写区域）：
     // 管线不带混合，靠丢弃"透出"下层。
-    if (color.a < 0.5) {
+    if (!transparent && color.a < 0.5) {
         discard;
     }
     // E-1 着色：采样色 x tint（中性 tint = 恒等）。图集图案格是中性白，
@@ -210,9 +209,118 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     // 字段在 draw_into 侧折算成本属性。
     return color * in.tint;
 }
+
+@fragment
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+    return shade_sprite(in, false);
+}
+
+@fragment
+fn fs_transparent(in: VSOut) -> @location(0) vec4<f32> {
+    return shade_sprite(in, true);
+}
 "#;
 
 // ------------------------------------------------------------ WgpuRenderServer
+
+/// 高频精灵属性跟随条目移动。None 必须与显式白色或整张纹理区分，以保持快照语义。
+#[derive(Debug, Copy, Clone)]
+struct DrawEntry {
+    item: RenderItem,
+    tint: Option<[u8; 4]>,
+    uv: Option<[f32; 4]>,
+}
+
+/// 稀疏句柄只在更新时查表，按缓存的稠密索引读取最新属性。
+#[derive(Debug, Default)]
+struct DrawItems {
+    slots: BTreeMap<ItemHandle, usize>,
+    entries: Vec<DrawEntry>,
+    order: Vec<usize>,
+    dirty: bool,
+}
+
+impl DrawItems {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    fn slot(&self, handle: &ItemHandle) -> Option<usize> {
+        // 未发生移位的连续句柄可直接命中。任意输入、删除与稀疏句柄必须核对身份。
+        let index = handle.raw().wrapping_sub(1) as usize;
+        if self
+            .entries
+            .get(index)
+            .is_some_and(|entry| entry.item.handle == *handle)
+        {
+            Some(index)
+        } else {
+            self.slots.get(handle).copied()
+        }
+    }
+    fn contains_key(&self, handle: &ItemHandle) -> bool {
+        self.slot(handle).is_some()
+    }
+    fn get(&self, handle: &ItemHandle) -> Option<&RenderItem> {
+        Some(&self.entries[self.slot(handle)?].item)
+    }
+    fn entry_mut(&mut self, handle: &ItemHandle) -> Option<&mut DrawEntry> {
+        let slot = self.slot(handle)?;
+        Some(&mut self.entries[slot])
+    }
+    fn get_mut(&mut self, handle: &ItemHandle) -> Option<&mut RenderItem> {
+        Some(&mut self.entry_mut(handle)?.item)
+    }
+    fn create(&mut self, handle: ItemHandle, key: RenderAssetKey) {
+        let item = RenderItem::new(handle, key, Affine2::IDENTITY);
+        // 重复 Create 恢复默认深度和可见性，保持原有附加属性表语义。
+        let slot = *self.slots.entry(handle).or_insert(self.entries.len());
+        if slot == self.entries.len() {
+            self.entries.push(DrawEntry {
+                item,
+                tint: None,
+                uv: None,
+            });
+        } else {
+            self.entries[slot].item = item;
+        }
+        self.dirty = true;
+    }
+    fn remove(&mut self, handle: &ItemHandle) -> Option<RenderItem> {
+        let slot = self.slots.remove(handle)?;
+        let old = self.entries.swap_remove(slot);
+        if let Some(moved) = self.entries.get(slot) {
+            self.slots.insert(moved.item.handle, slot);
+        }
+        self.dirty = true;
+        Some(old.item)
+    }
+    fn set_z(&mut self, handle: &ItemHandle, z: i32, order: u64) -> bool {
+        let Some(item) = self.get_mut(handle) else {
+            return false;
+        };
+        if (item.z, item.order) != (z, order) {
+            item.z = z;
+            item.order = order;
+            self.dirty = true;
+        }
+        true
+    }
+    fn ordered(&mut self) -> impl Iterator<Item = &DrawEntry> {
+        let entries = &self.entries;
+        if self.dirty {
+            self.order.clear();
+            self.order.extend(0..entries.len());
+            // DrawKey 含唯一句柄，同层同序的结果也确定。
+            self.order
+                .sort_unstable_by_key(|&slot| entries[slot].item.draw_key());
+            self.dirty = false;
+        }
+        self.order.iter().map(move |&slot| &entries[slot])
+    }
+}
 
 /// 契约侧渲染服务端（纯 CPU 簿记）。
 ///
@@ -223,7 +331,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 #[derive(Debug, Default)]
 pub struct WgpuRenderServer {
     next_handle: u64,
-    items: BTreeMap<ItemHandle, RenderItem>,
+    items: DrawItems,
     labels: BTreeMap<ItemHandle, LabelState>,
     /// 列表/页签簿记（S12-3 任务 4，与 `NullRenderServer` 同构）。
     lists: BTreeMap<ItemHandle, ListState>,
@@ -231,13 +339,6 @@ pub struct WgpuRenderServer {
     /// 裁剪簿记（E-2 / D1，与 `NullRenderServer` 同构）：`Some(rect)` 存、
     /// `None`/销毁移除；`submit_into` 在对应条目的 `SetRect` 之后追加 `SetClip`。
     clips: BTreeMap<ItemHandle, Rect>,
-    /// 相乘色簿记（S16.1 alpha 通道，与 `NullRenderServer` 同构）：同键覆写、
-    /// 销毁移除；`submit_into` 在对应条目的 `SetClip` 之后追加 `SetTint`。
-    tints: BTreeMap<ItemHandle, [u8; 4]>,
-    /// 子矩形采样簿记（S16.2 图集帧动画，与 `NullRenderServer` 同构）：
-    /// 同键覆写、销毁移除；`submit_into` 在对应条目的 `SetTint` 之后追加
-    /// `SetUv`。无记录 = 整瓦片采样（既有行为逐位不变）。
-    uvs: BTreeMap<ItemHandle, [f32; 4]>,
     /// 精灵锚点簿记（S16.3，与 `NullRenderServer` 同构）：同键覆写、
     /// 销毁移除；`submit_into` 在对应条目的 `SetUv` 之后追加 `SetPivot`。
     /// 无记录 = 无平移（既有行为逐位不变）。
@@ -280,8 +381,16 @@ impl WgpuRenderServer {
 
     /// 按 [`DrawKey`](nes_render_api::DrawKey) 升序的句柄序列 —— 即本帧应采纳的绘制次序。
     pub fn draw_order(&self) -> Vec<ItemHandle> {
-        let mut items: Vec<&RenderItem> = self.items.values().collect();
-        items.sort_by_key(|item| item.draw_key());
+        if !self.items.dirty {
+            return self
+                .items
+                .order
+                .iter()
+                .map(|&i| self.items.entries[i].item.handle)
+                .collect();
+        }
+        let mut items: Vec<&RenderItem> = self.items.entries.iter().map(|e| &e.item).collect();
+        items.sort_unstable_by_key(|item| item.draw_key());
         items.into_iter().map(|item| item.handle).collect()
     }
 }
@@ -292,8 +401,7 @@ impl RenderServer for WgpuRenderServer {
         // 真实 arena + 代际分配是后续优化，行为契约与此等价。
         self.next_handle += 1;
         let handle = ItemHandle::from_raw(self.next_handle);
-        self.items
-            .insert(handle, RenderItem::new(handle, key, Affine2::IDENTITY));
+        self.items.create(handle, key);
         self.lifecycle
             .push(RenderCommand::CreateItem { handle, key });
         handle
@@ -307,8 +415,6 @@ impl RenderServer for WgpuRenderServer {
         self.lists.remove(&handle);
         self.rects.remove(&handle);
         self.clips.remove(&handle);
-        self.tints.remove(&handle);
-        self.uvs.remove(&handle);
         self.pivots.remove(&handle);
         self.nines.remove(&handle);
         self.lifecycle.push(RenderCommand::DestroyItem { handle });
@@ -327,10 +433,7 @@ impl RenderServer for WgpuRenderServer {
     }
 
     fn set_z(&mut self, handle: ItemHandle, z: i32, order: u64) {
-        if let Some(item) = self.items.get_mut(&handle) {
-            item.z = z;
-            item.order = order;
-        }
+        self.items.set_z(&handle, z, order);
     }
 
     fn set_flip(&mut self, handle: ItemHandle, flip: Flip) {
@@ -378,21 +481,15 @@ impl RenderServer for WgpuRenderServer {
     }
 
     fn set_tint(&mut self, handle: ItemHandle, rgba: [u8; 4]) {
-        if !self.items.contains_key(&handle) {
-            // 空句柄 / 未知句柄：静默忽略（契约 I1 口径）。
-            return;
+        if let Some(entry) = self.items.entry_mut(&handle) {
+            entry.tint = Some(rgba);
         }
-        // 同键覆写（全量快照语义，S16.1 alpha 通道）。
-        self.tints.insert(handle, rgba);
     }
 
     fn set_uv(&mut self, handle: ItemHandle, rect: [f32; 4]) {
-        if !self.items.contains_key(&handle) {
-            // 空句柄 / 未知句柄：静默忽略（契约 I1 口径）。
-            return;
+        if let Some(entry) = self.items.entry_mut(&handle) {
+            entry.uv = Some(rect);
         }
-        // 同键覆写（全量快照语义，S16.2 图集帧动画）。
-        self.uvs.insert(handle, rect);
     }
 
     fn set_pivot(&mut self, handle: ItemHandle, pivot: [f32; 2]) {
@@ -448,9 +545,8 @@ impl RenderServer for WgpuRenderServer {
         }
 
         // 4) 各渲染物：按 DrawKey 升序输出全量属性快照（契约 I5）。
-        let mut ordered: Vec<&RenderItem> = self.items.values().collect();
-        ordered.sort_by_key(|item| item.draw_key());
-        for item in ordered {
+        for entry in self.items.ordered() {
+            let item = &entry.item;
             out.push(RenderCommand::SetTransform {
                 handle: item.handle,
                 transform: item.transform,
@@ -498,7 +594,7 @@ impl RenderServer for WgpuRenderServer {
             // 相乘色（S16.1 alpha 通道）：恒在 SetClip 之后（契约 I5 顺序
             // 冻结；与 `NullRenderServer` 严格同序）。仅当该条目存在 tint
             // 簿记时追加。
-            if let Some(rgba) = self.tints.get(&item.handle) {
+            if let Some(rgba) = entry.tint.as_ref() {
                 out.push(RenderCommand::SetTint {
                     handle: item.handle,
                     rgba: *rgba,
@@ -508,7 +604,7 @@ impl RenderServer for WgpuRenderServer {
             // 顺序冻结；与 `NullRenderServer` 严格同序）。仅当该条目存在
             // uv 簿记时追加 —— 无记录 = 整瓦片采样，命令流与既有路径
             // 逐条相同。
-            if let Some(rect) = self.uvs.get(&item.handle) {
+            if let Some(rect) = entry.uv.as_ref() {
                 out.push(RenderCommand::SetUv {
                     handle: item.handle,
                     rect: *rect,
@@ -829,8 +925,8 @@ fn push_nine_slice(
     let (sx_mid, sy_mid) = (tw - r, th - b);
     let sw_edge = sx_mid - l; // 源上/下边条宽（未钳制时 = 中段宽）
     let sh_edge = sy_mid - t; // 源左/右边条高（未钳制时 = 中段高）
-    // 单片发射（拉伸九片与平铺片共用）：宽或高 <= 0 的片跳过 —— 零中段
-    // 的合法退化，半开区间无像素可画。
+                              // 单片发射（拉伸九片与平铺片共用）：宽或高 <= 0 的片跳过 —— 零中段
+                              // 的合法退化，半开区间无像素可画。
     let mut emit = |dx: f32, dy: f32, dw: f32, dh: f32, sx: f32, sy: f32, sw: f32, sh: f32| {
         if dw <= 0.0 || dh <= 0.0 {
             return;
@@ -876,9 +972,9 @@ fn push_nine_slice(
     let db = margins[3].max(0.0);
     let unit_h = tw - dl - dr; // 上/下条与中心列的平铺单元
     let unit_v = th - dt - db; // 左/右条与中心行的平铺单元
-    // 轴向片数：span > 0 且单元 > 0 才平铺（ceil(span/unit)）；单元退化
-    //（声明边距和 >= 纹理边长）该轴回落单片拉伸；零中段无片可画（不占
-    // 预算，emit 对零尺寸片本就跳过）。
+                               // 轴向片数：span > 0 且单元 > 0 才平铺（ceil(span/unit)）；单元退化
+                               //（声明边距和 >= 纹理边长）该轴回落单片拉伸；零中段无片可画（不占
+                               // 预算，emit 对零尺寸片本就跳过）。
     let count = |span: f32, unit: f32| -> u64 {
         if span > 0.0 && unit > 0.0 {
             (span / unit).ceil() as u64
@@ -895,7 +991,7 @@ fn push_nine_slice(
 
     // 角（1:1，与拉伸模式同款）。
     emit(0.0, 0.0, l, t, 0.0, 0.0, l, t); // 左上
-    // 上条（水平平铺）。
+                                          // 上条（水平平铺）。
     let n = count(cx, unit_h).min(budget);
     for i in 0..n {
         let pw = if unit_h > 0.0 {
@@ -903,13 +999,17 @@ fn push_nine_slice(
         } else {
             cx
         };
-        let sw_i = if unit_h > 0.0 { sw_edge * pw / unit_h } else { sw_edge };
+        let sw_i = if unit_h > 0.0 {
+            sw_edge * pw / unit_h
+        } else {
+            sw_edge
+        };
         emit(l + i as f32 * unit_h, 0.0, pw, t, l, 0.0, sw_i, t);
     }
     truncated += count(cx, unit_h) - n;
     budget -= n;
     emit(l + cx, 0.0, r, t, sx_mid, 0.0, r, t); // 右上
-    // 左条（垂直平铺）。
+                                                // 左条（垂直平铺）。
     let n = count(cy, unit_v).min(budget);
     for j in 0..n {
         let ph = if unit_v > 0.0 {
@@ -917,7 +1017,11 @@ fn push_nine_slice(
         } else {
             cy
         };
-        let sh_j = if unit_v > 0.0 { sh_edge * ph / unit_v } else { sh_edge };
+        let sh_j = if unit_v > 0.0 {
+            sh_edge * ph / unit_v
+        } else {
+            sh_edge
+        };
         emit(0.0, t + j as f32 * unit_v, l, ph, 0.0, t, l, sh_j);
     }
     truncated += count(cy, unit_v) - n;
@@ -938,8 +1042,16 @@ fn push_nine_slice(
         } else {
             cy
         };
-        let sw_i = if unit_h > 0.0 { sw_edge * pw / unit_h } else { sw_edge };
-        let sh_j = if unit_v > 0.0 { sh_edge * ph / unit_v } else { sh_edge };
+        let sw_i = if unit_h > 0.0 {
+            sw_edge * pw / unit_h
+        } else {
+            sw_edge
+        };
+        let sh_j = if unit_v > 0.0 {
+            sh_edge * ph / unit_v
+        } else {
+            sh_edge
+        };
         emit(
             l + i as f32 * unit_h,
             t + j as f32 * unit_v,
@@ -961,22 +1073,17 @@ fn push_nine_slice(
         } else {
             cy
         };
-        let sh_j = if unit_v > 0.0 { sh_edge * ph / unit_v } else { sh_edge };
-        emit(
-            l + cx,
-            t + j as f32 * unit_v,
-            r,
-            ph,
-            sx_mid,
-            t,
-            r,
-            sh_j,
-        );
+        let sh_j = if unit_v > 0.0 {
+            sh_edge * ph / unit_v
+        } else {
+            sh_edge
+        };
+        emit(l + cx, t + j as f32 * unit_v, r, ph, sx_mid, t, r, sh_j);
     }
     truncated += count(cy, unit_v) - n;
     budget -= n;
     emit(0.0, t + cy, l, b, 0.0, sy_mid, l, b); // 左下角
-    // 下条（水平平铺）。
+                                                // 下条（水平平铺）。
     let n = count(cx, unit_h).min(budget);
     for i in 0..n {
         let pw = if unit_h > 0.0 {
@@ -984,7 +1091,11 @@ fn push_nine_slice(
         } else {
             cx
         };
-        let sw_i = if unit_h > 0.0 { sw_edge * pw / unit_h } else { sw_edge };
+        let sw_i = if unit_h > 0.0 {
+            sw_edge * pw / unit_h
+        } else {
+            sw_edge
+        };
         emit(l + i as f32 * unit_h, t + cy, pw, b, l, sy_mid, sw_i, b);
     }
     truncated += count(cx, unit_h) - n;
@@ -1051,6 +1162,7 @@ struct PipelineOps {
 pub struct SpritePipeline {
     module: *mut c_void,
     pipeline: *mut c_void,
+    transparent: bool,
     pipeline_layout: *mut c_void,
     instance_buffer: *mut c_void,
     instance_capacity: u32,
@@ -1062,12 +1174,43 @@ pub struct SpritePipeline {
     ops: PipelineOps,
 }
 
+// WGSL emits straight RGBA. Source-over blending stores associated RGB in
+// the attachment, starting from transparent black. Alpha uses One, not SrcAlpha.
+const TRANSPARENT_BLEND: ffi::BlendState = ffi::BlendState {
+    color: ffi::BlendComponent {
+        operation: ffi::WGPU_BLEND_OPERATION_ADD,
+        src_factor: ffi::WGPU_BLEND_FACTOR_SRC_ALPHA,
+        dst_factor: ffi::WGPU_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    },
+    alpha: ffi::BlendComponent {
+        operation: ffi::WGPU_BLEND_OPERATION_ADD,
+        src_factor: ffi::WGPU_BLEND_FACTOR_ONE,
+        dst_factor: ffi::WGPU_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+    },
+};
+
 impl SpritePipeline {
     /// 装配管线（创建着色器、管线布局、实例缓冲与渲染管线；group 0 沿用图集装配）。
     pub fn new(
         ctx: &GpuContext,
         atlas: &SpriteAtlas,
         registry: &gpu::TextureRegistry,
+    ) -> Result<Self, BackendError> {
+        Self::with_composition(
+            ctx,
+            atlas,
+            registry,
+            false,
+            ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+        )
+    }
+
+    fn with_composition(
+        ctx: &GpuContext,
+        atlas: &SpriteAtlas,
+        registry: &gpu::TextureRegistry,
+        transparent: bool,
+        format: i32,
     ) -> Result<Self, BackendError> {
         debug_assert_eq!(gpu::ATLAS_CELLS, 4, "WGSL 内嵌的图集格数字面量需要同步更新");
         debug_assert_eq!(gpu::CELL_PX, 16, "WGSL 内嵌的精灵边长字面量需要同步更新");
@@ -1186,15 +1329,23 @@ impl SpritePipeline {
         };
         let targets = [ffi::ColorTargetState {
             next_in_chain: ptr::null_mut(),
-            // 与 RenderTarget 的纹理格式一致，否则管线与附件不兼容。
-            format: ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
-            blend: ptr::null(),
+            // Must match the render attachment format.
+            format,
+            blend: if transparent {
+                &TRANSPARENT_BLEND
+            } else {
+                ptr::null()
+            },
             write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
         }];
         let fragment_state = ffi::FragmentState {
             next_in_chain: ptr::null_mut(),
             module,
-            entry_point: ffi::StringView::from_static("fs_main"),
+            entry_point: ffi::StringView::from_static(if transparent {
+                "fs_transparent"
+            } else {
+                "fs_main"
+            }),
             constant_count: 0,
             constants: ptr::null(),
             target_count: targets.len(),
@@ -1236,6 +1387,7 @@ impl SpritePipeline {
         Ok(Self {
             module,
             pipeline,
+            transparent,
             pipeline_layout,
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
@@ -1355,7 +1507,16 @@ impl SpritePipeline {
             resolve_target: ptr::null_mut(),
             load_op: ffi::WGPU_LOAD_OP_CLEAR,
             store_op: ffi::WGPU_STORE_OP_STORE,
-            clear_value: CLEAR_COLOR,
+            clear_value: if self.transparent {
+                ffi::ClearColor {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            } else {
+                CLEAR_COLOR
+            },
         };
         let attachments = [attachment];
         let pass_desc = ffi::RenderPassDescriptor {
@@ -1507,7 +1668,9 @@ fn create_buffer(
 pub struct CommandConsumer {
     /// 跨帧条目登记表（`CreateItem` 建、`DestroyItem` 删；属性命令按句柄更新）。
     /// 契约 I4：生命周期事件一次性落缓冲，没有这张表，第二帧起属性就无人认领。
-    items: BTreeMap<ItemHandle, RenderItem>,
+    items: DrawItems,
+    draw_list_scratch: Vec<DrawEntry>,
+    sprite_scratch: Vec<SpriteInstance>,
     /// 跨帧控件布局登记表（`SetRect` 建、`DestroyItem` 删）。有 `SetRect` 状态的
     /// 渲染物按 HUD 口径画成控件边框（S4.2，见模块文档）。
     rects: BTreeMap<ItemHandle, ControlState>,
@@ -1518,15 +1681,6 @@ pub struct CommandConsumer {
     /// 有 `SetList` 状态的渲染物按行/页签展开成字形序列（笔起点 = 矩形
     /// 左上 + 4 内衬，行 y 随 `ListState::scroll` 平移）。
     lists: BTreeMap<ItemHandle, ListState>,
-    /// 跨帧相乘色登记表（`SetTint` 建/覆写、`DestroyItem` 删；S16.1 alpha
-    /// 通道）。精灵实例的 tint 从中性改查此表 —— 无记录 = 中性恒等
-    ///（与 E-1 之前的像素逐位相同）。
-    tints: BTreeMap<ItemHandle, [u8; 4]>,
-    /// 跨帧子矩形采样登记表（`SetUv` 建/覆写、`DestroyItem` 删；S16.2 图集
-    /// 帧动画）。注册表精灵分支的 uv_rect 从全瓦片改查此表折算 —— 无记录
-    /// = 整瓦片采样（与既有路径逐位相同）。归一化矩形 `[u0, v0, us, vs]`
-    /// （相对整张注册纹理），消费点单处折算（见 draw_into 精灵分支）。
-    uvs: BTreeMap<ItemHandle, [f32; 4]>,
     /// 跨帧精灵锚点登记表（`SetPivot` 建/覆写、`DestroyItem` 删；S16.3）。
     /// 注册表精灵分支的 world 从 `transform ∘ flip` 改查此表多乘一截
     /// **局部空间**平移 `-pivot × 16px 基准格` —— 无记录 = 无平移（与既有
@@ -1553,6 +1707,7 @@ pub struct CommandConsumer {
     // ffi::NativeLib 的 Drop 说明），顺序不再是"函数指针失效"意义上的硬约束，
     // 但保持"子件先于上下文释放"仍与资源所属关系一致。
     pipeline: SpritePipeline,
+    transparent_pipelines: BTreeMap<i32, SpritePipeline>,
     atlas: SpriteAtlas,
     registry: gpu::TextureRegistry,
     target: RenderTarget,
@@ -1627,21 +1782,34 @@ impl CommandConsumer {
         target: RenderTarget,
         atlas: SpriteAtlas,
     ) -> Result<Self, BackendError> {
-        let registry = gpu::TextureRegistry::new(&ctx)?;
+        Self::new_with_texture_capacity(ctx, target, atlas, 0)
+    }
+
+    /// Construct a consumer with room for at least `minimum_textures` uploads.
+    /// Texture slots include bitmap fonts and dynamic glyph pages. Zero retains
+    /// the default allocation. Exceeding the hint still uses ordinary growth.
+    pub fn new_with_texture_capacity(
+        ctx: GpuContext,
+        target: RenderTarget,
+        atlas: SpriteAtlas,
+        minimum_textures: u32,
+    ) -> Result<Self, BackendError> {
+        let registry = gpu::TextureRegistry::with_capacity(&ctx, minimum_textures)?;
         let pipeline = SpritePipeline::new(&ctx, &atlas, &registry)?;
         Ok(Self {
-            items: BTreeMap::new(),
+            items: DrawItems::default(),
+            draw_list_scratch: Vec::new(),
+            sprite_scratch: Vec::new(),
             rects: BTreeMap::new(),
             texts: BTreeMap::new(),
             lists: BTreeMap::new(),
-            tints: BTreeMap::new(),
-            uvs: BTreeMap::new(),
             pivots: BTreeMap::new(),
             nines: BTreeMap::new(),
             fonts: BTreeMap::new(),
             ttf: None,
             glyph_atlas: GlyphAtlas::default(),
             pipeline,
+            transparent_pipelines: BTreeMap::new(),
             atlas,
             registry,
             target,
@@ -1715,8 +1883,16 @@ impl CommandConsumer {
     pub fn set_ttf_default(&mut self, data: &[u8]) -> Result<(), BackendError> {
         let font = TtfFont::parse(data)
             .map_err(|err| BackendError::ConfigMismatch(format!("TTF 默认字体解析失败：{err}")))?;
-        self.ttf = Some(font);
+        self.set_parsed_ttf_default(font);
         Ok(())
+    }
+
+    /// Install an already validated font without parsing or copying its bytes again.
+    ///
+    /// Clones of [`TtfFont`] share the owned font bytes. Cache and bitmap-font behavior
+    /// follow [`Self::set_ttf_default`], including its font replacement semantics.
+    pub fn set_parsed_ttf_default(&mut self, font: TtfFont) {
+        self.ttf = Some(font);
     }
 
     /// 登记自定义字体（`LabelState.font` 指向该键时使用），返回瓦片号。
@@ -2020,25 +2196,36 @@ impl CommandConsumer {
     /// 契约 I1 静默忽略（计入 `stats.ignored`，不中断本帧）。条目表跨帧持有：
     /// `CreateItem` / `DestroyItem` 一次性登记/注销，属性命令更新已有条目。
     pub fn consume(&mut self, commands: &[RenderCommand]) -> Result<FrameOutcome, BackendError> {
-        let frame = stream_terminator(commands)?;
-        let (w, h) = self.target.size();
-        let mut stats = self.draw_into(commands, self.target.view, (w, h))?;
-        stats.frame_index = frame.frame_index;
+        self.consume_offscreen(commands, None)
+    }
 
+    /// Render to the offscreen target with transparent black and source-over blending.
+    /// The returned image is tightly packed, top-down, premultiplied RGBA8.
+    /// This synchronous readback is intended for CPU-backed compositors or verification.
+    pub fn consume_transparent(
+        &mut self,
+        commands: &[RenderCommand],
+    ) -> Result<FrameOutcome, BackendError> {
+        self.consume_offscreen(commands, Some(ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM))
+    }
+
+    fn consume_offscreen(
+        &mut self,
+        commands: &[RenderCommand],
+        transparent_format: Option<i32>,
+    ) -> Result<FrameOutcome, BackendError> {
+        let frame = stream_terminator(commands)?;
         let errors_before = self.ctx.errors_len();
+        let mut stats = self.draw_into(
+            commands,
+            self.target.view,
+            self.target.size(),
+            transparent_format,
+        )?;
+        stats.frame_index = frame.frame_index;
         let image = self.target.read_back(&self.ctx)?;
         stats.driver_errors = self.ctx.errors_len().saturating_sub(errors_before) as u64;
         Ok(FrameOutcome { image, stats })
-    }
-
-    /// 精灵实例的相乘色（S16.1 alpha 通道）：查跨帧 tint 簿记，无记录 =
-    /// 中性恒等 —— 与 E-1 之前的像素逐位相同。字形/控件实例不查此表
-    ///（颜色各走契约字段 `LabelState::color` / `ControlState::fill` 等）。
-    fn sprite_tint(&self, handle: ItemHandle) -> [f32; 4] {
-        match self.tints.get(&handle) {
-            Some(rgba) => SpriteInstance::tint_of(*rgba),
-            None => [1.0, 1.0, 1.0, 1.0],
-        }
     }
 
     /// 把一整条命令流绘制到一个渲染目标视图上（离屏与表面路径共用）。
@@ -2050,8 +2237,48 @@ impl CommandConsumer {
         commands: &[RenderCommand],
         target_view: *mut c_void,
         viewport_size: (u32, u32),
+        transparent_format: Option<i32>,
     ) -> Result<FrameStats, BackendError> {
-        let _ = stream_terminator(commands)?;
+        let mut draw_list = std::mem::take(&mut self.draw_list_scratch);
+        let mut sprites = std::mem::take(&mut self.sprite_scratch);
+        let result = self.draw_into_with_scratch(
+            commands,
+            target_view,
+            viewport_size,
+            transparent_format,
+            &mut draw_list,
+            &mut sprites,
+        );
+        self.draw_list_scratch = draw_list;
+        self.sprite_scratch = sprites;
+        result
+    }
+
+    fn draw_into_with_scratch(
+        &mut self,
+        commands: &[RenderCommand],
+        target_view: *mut c_void,
+        viewport_size: (u32, u32),
+        transparent_format: Option<i32>,
+        draw_list: &mut Vec<DrawEntry>,
+        sprites: &mut Vec<SpriteInstance>,
+    ) -> Result<FrameStats, BackendError> {
+        let frame = stream_terminator(commands)?;
+        let perf_frame = std::env::var_os("YOUZIPET_PERF").is_some() && frame.frame_index == 0;
+        let mut phase_started = perf_frame.then(std::time::Instant::now);
+        macro_rules! mark_perf_phase {
+            ($name:literal) => {
+                if let Some(started) = phase_started.as_mut() {
+                    let elapsed = started.elapsed();
+                    *started = std::time::Instant::now();
+                    eprintln!(
+                        "YouZiPet perf: renderer {} {:.2} ms",
+                        $name,
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+            };
+        }
         let mut stats = FrameStats::default();
         let mut camera: Option<Camera2DState> = None;
         let errors_before = self.ctx.errors_len();
@@ -2066,8 +2293,7 @@ impl CommandConsumer {
             stats.commands += 1;
             match command {
                 RenderCommand::CreateItem { handle, key } => {
-                    self.items
-                        .insert(*handle, RenderItem::new(*handle, *key, Affine2::IDENTITY));
+                    self.items.create(*handle, *key);
                     stats.creates += 1;
                 }
                 RenderCommand::DestroyItem { handle } => {
@@ -2075,8 +2301,6 @@ impl CommandConsumer {
                         self.rects.remove(handle);
                         self.texts.remove(handle);
                         self.lists.remove(handle);
-                        self.tints.remove(handle);
-                        self.uvs.remove(handle);
                         self.pivots.remove(handle);
                         self.nines.remove(handle);
                         stats.destroys += 1;
@@ -2101,14 +2325,13 @@ impl CommandConsumer {
                         None => stats.ignored += 1,
                     }
                 }
-                RenderCommand::SetZ { handle, z, order } => match self.items.get_mut(handle) {
-                    Some(item) => {
-                        item.z = *z;
-                        item.order = *order;
+                RenderCommand::SetZ { handle, z, order } => {
+                    if self.items.set_z(handle, *z, *order) {
                         stats.updates += 1;
+                    } else {
+                        stats.ignored += 1;
                     }
-                    None => stats.ignored += 1,
-                },
+                }
                 RenderCommand::SetFlip { handle, flip } => match self.items.get_mut(handle) {
                     Some(item) => {
                         item.flip = *flip;
@@ -2168,8 +2391,8 @@ impl CommandConsumer {
                 // 按此覆写（无记录 = 中性恒等）；已知句柄同键覆写，未知句柄
                 // 静默忽略（契约 I1 口径）。
                 RenderCommand::SetTint { handle, rgba } => {
-                    if self.items.contains_key(handle) {
-                        self.tints.insert(*handle, *rgba);
+                    if let Some(entry) = self.items.entry_mut(handle) {
+                        entry.tint = Some(*rgba);
                         stats.updates += 1;
                     } else {
                         stats.ignored += 1;
@@ -2179,8 +2402,8 @@ impl CommandConsumer {
                 // 按此折算采样矩形（无记录 = 整瓦片，逐位不变）；已知句柄
                 // 同键覆写，未知句柄静默忽略（契约 I1 口径）。
                 RenderCommand::SetUv { handle, rect } => {
-                    if self.items.contains_key(handle) {
-                        self.uvs.insert(*handle, *rect);
+                    if let Some(entry) = self.items.entry_mut(handle) {
+                        entry.uv = Some(*rect);
                         stats.updates += 1;
                     } else {
                         stats.ignored += 1;
@@ -2234,25 +2457,54 @@ impl CommandConsumer {
             }
         }
 
+        mark_perf_phase!("command apply");
+
         // 绘制列表：可见，且（精灵：资源键已绑定 / 控件：有 SetRect / 文本：
         // 有 SetText / 列表：有 SetList），按 DrawKey 升序（契约 I5）。
         // 拷贝而非借用（RenderItem 是 Copy 的小结构）：条目循环体内的 TTF
         // 路径需要 &mut self（字形缓存未命中会装箱新页并注册上传），持有
         // 借用会把整个消费器锁死。
-        let mut draw_list: Vec<RenderItem> = self
-            .items
-            .values()
-            .copied()
-            .filter(|item| {
-                item.visible
-                    && (!item.key.is_nil()
-                        || self.rects.contains_key(&item.handle)
-                        || self.texts.contains_key(&item.handle)
-                        || self.lists.contains_key(&item.handle))
-            })
-            .collect();
-        draw_list.sort_by_key(|item| item.draw_key());
+        draw_list.clear();
+        for entry in self.items.ordered() {
+            let item = &entry.item;
+            if item.visible
+                && (!item.key.is_nil()
+                    || self.rects.contains_key(&item.handle)
+                    || self.texts.contains_key(&item.handle)
+                    || self.lists.contains_key(&item.handle))
+            {
+                draw_list.push(*entry);
+            }
+        }
         stats.skipped = (self.items.len() - draw_list.len()) as u64;
+
+        // 全裁条目不参与字形装箱和实例展开；保留原有 skipped 统计口径。
+        if !clips.is_empty() {
+            draw_list.retain(|entry| {
+                !clips
+                    .get(&entry.item.handle)
+                    .is_some_and(|rect| rect.w <= 0.0 || rect.h <= 0.0)
+            });
+        }
+        mark_perf_phase!("draw-list build");
+        // 新增字形页可能扩容并重排整张纹理图集。先完成装箱，再计算本帧所有 UV。
+        if self.ttf.is_some() && !self.texts.is_empty() {
+            for entry in draw_list.iter() {
+                let item = &entry.item;
+                let Some(label) = self.texts.get(&item.handle) else {
+                    continue;
+                };
+                if !label.font.is_nil() || self.lists.contains_key(&item.handle) {
+                    continue;
+                }
+                let size_px = label.font_size.clamp(8.0, 128.0).round() as i32;
+                let text = label.text.clone();
+                for ch in text.split('\n').flat_map(str::chars) {
+                    self.glyph_slot(ch, size_px)?;
+                }
+            }
+        }
+        mark_perf_phase!("TTF glyph preparation");
 
         // 相机 -> 视图矩阵（契约 I9：视图矩阵的唯一权威出口，本层不另行推导）。
         // 相机缺位 / 禁用 / 视口非法时退回单位视图 + 目标尺寸（帧本地，无历史可退）。
@@ -2278,7 +2530,8 @@ impl CommandConsumer {
         // 视图退化（不可逆，理论上线性部分行列式为 zoom²，正常不会发生）时跳过控件。
         let inv_view = view.inverse();
         let cell_uv = gpu::CELL_PX as f32 / gpu::ATLAS_PX as f32;
-        let mut sprites: Vec<SpriteInstance> = Vec::with_capacity(draw_list.len());
+        sprites.clear();
+        sprites.reserve(draw_list.len());
         // E-1 颜色通道（S12.1）：填充/边框条按 ControlState 的颜色发实例
         //（填充格 + 四条 border_w 宽的边条 —— 像素精确的平直边框，不再
         // 随矩形尺寸缩放图案边）。按钮（同句柄 rect+text）的文字锚定
@@ -2289,19 +2542,11 @@ impl CommandConsumer {
             cell_uv,
             cell_uv,
         ];
-        for item in draw_list {
+        for entry in draw_list.iter() {
+            let item = entry.item;
             // E-2 裁剪：该条目本帧的视口空间裁剪矩形（帧本地表，无则哨兵），
             // 条目的全部实例共享同一裁剪 —— render 侧按连续相同 clip 值分段设 scissor。
             let clip_entry = clips.get(&item.handle);
-            // D6 全裁（S12-3 任务 4）：零尺寸/负尺寸裁剪矩形 = 本帧什么都不画
-            //（空交集条目）。实例侧的零矩形与 NO_CLIP 哨兵（[0,0,0,0] = 全目标
-            // scissor）在表示上不可区分，"空交 = 全裁"必须在这里提前拦下 ——
-            // 该条目的实例整条省略，效果等同空 scissor。
-            if let Some(rect) = clip_entry {
-                if rect.w <= 0.0 || rect.h <= 0.0 {
-                    continue;
-                }
-            }
             let item_clip = clip_entry
                 .map(|rect| rect.to_array())
                 .unwrap_or(SpriteInstance::NO_CLIP);
@@ -2339,7 +2584,7 @@ impl CommandConsumer {
                                 [1.0, 1.0, 1.0, 1.0]
                             };
                             stats.nines_truncated += push_nine_slice(
-                                &mut sprites,
+                                sprites,
                                 item.handle,
                                 item_clip,
                                 &inv,
@@ -2463,7 +2708,7 @@ impl CommandConsumer {
                                             rows.row_h - 2.0,
                                         );
                                         push_list_row(
-                                            &mut sprites,
+                                            sprites,
                                             item.handle,
                                             item_clip,
                                             &inv,
@@ -2503,7 +2748,7 @@ impl CommandConsumer {
                                             rows.row_h - 2.0,
                                         );
                                         push_list_row(
-                                            &mut sprites,
+                                            sprites,
                                             item.handle,
                                             item_clip,
                                             &inv,
@@ -2547,7 +2792,7 @@ impl CommandConsumer {
                         _ => item.world_transform(),
                     };
                     self.push_ttf_label(
-                        &mut sprites,
+                        sprites,
                         item.handle,
                         item_clip,
                         &world,
@@ -2643,7 +2888,7 @@ impl CommandConsumer {
                 // sample_info 的全瓦片矩形是唯一参照）。恒等矩形 `[0,0,1,1]`
                 // 折算结果与全瓦片逐位相同（0.0 偏移 + 1.0 比例都是精确浮点）；
                 // 无记录走原矩形 —— 既有路径逐位不变。
-                let uv_rect = match self.uvs.get(&item.handle) {
+                let uv_rect = match entry.uv.as_ref() {
                     Some(r) => [
                         uv_rect[0] + r[0] * uv_rect[2],
                         uv_rect[1] + r[1] * uv_rect[3],
@@ -2674,8 +2919,8 @@ impl CommandConsumer {
                     world: world.to_array(),
                     uv_rect,
                     source: [layer as f32, 1.0],
-                    // S16.1：tint 查跨帧簿记（无记录 = 中性恒等，逐位不变）。
-                    tint: self.sprite_tint(item.handle),
+                    // S16.1：tint 取自条目（无记录 = 中性恒等，逐位不变）。
+                    tint: entry.tint.map(SpriteInstance::tint_of).unwrap_or([1.0; 4]),
                     clip: item_clip,
                 });
                 stats.from_registry += 1;
@@ -2686,20 +2931,44 @@ impl CommandConsumer {
                     uv_rect: cell_uv_rect(item.key),
                     source: [0.0, 0.0],
                     // S16.1：同上 —— 图集格路径同样查 tint 簿记。
-                    tint: self.sprite_tint(item.handle),
+                    tint: entry.tint.map(SpriteInstance::tint_of).unwrap_or([1.0; 4]),
                     clip: item_clip,
                 });
             }
         }
 
-        stats.drawn = self.pipeline.render(
+        mark_perf_phase!("instance expansion");
+        let pipeline = if let Some(format) = transparent_format {
+            match self.transparent_pipelines.entry(format) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(SpritePipeline::with_composition(
+                        &self.ctx,
+                        &self.atlas,
+                        &self.registry,
+                        true,
+                        format,
+                    )?)
+                }
+            }
+        } else {
+            &mut self.pipeline
+        };
+        mark_perf_phase!("pipeline selection");
+        stats.drawn = pipeline.render(
             &self.ctx,
             target_view,
             &self.registry,
             &view_params,
-            &sprites,
+            sprites,
             target_size,
         )?;
+        if let Some(started) = phase_started {
+            eprintln!(
+                "YouZiPet perf: renderer GPU encoding+submit {:.2} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         stats.driver_errors = self.ctx.errors_len().saturating_sub(errors_before) as u64;
         Ok(stats)
     }
@@ -2716,11 +2985,50 @@ impl CommandConsumer {
     ) -> Result<FrameStats, BackendError> {
         let frame = stream_terminator(commands)?;
         let (w, h) = surface.size();
+        let profile = std::env::var_os("YOUZIPET_PERF").is_some();
+        let started = profile.then(std::time::Instant::now);
         let surface_frame = surface.acquire(&self.ctx)?;
-        let stats = self.draw_into(commands, surface_frame.view, (w, h))?;
-        surface.present(&self.ctx)?;
+        if let Some(start) = started {
+            let elapsed = start.elapsed();
+            if elapsed > std::time::Duration::from_millis(5) {
+                eprintln!(
+                    "YouZiPet perf: wgpu acquire {:.2} ms",
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        }
+        let draw_started = profile.then(std::time::Instant::now);
+        let result = self.draw_into(
+            commands,
+            surface_frame.view,
+            (w, h),
+            surface.is_transparent().then(|| surface.format()),
+        );
+        if let Some(start) = draw_started {
+            let elapsed = start.elapsed();
+            if elapsed > std::time::Duration::from_millis(5) {
+                eprintln!(
+                    "YouZiPet perf: wgpu draw+submit {:.2} ms",
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        }
+        let result = result.and_then(|stats| {
+            let present_started = profile.then(std::time::Instant::now);
+            let presented = surface.present(&self.ctx);
+            if let Some(start) = present_started {
+                let elapsed = start.elapsed();
+                if elapsed > std::time::Duration::from_millis(5) {
+                    eprintln!(
+                        "YouZiPet perf: wgpu present {:.2} ms",
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            presented.map(|()| stats)
+        });
         surface.release_frame(&self.ctx, surface_frame);
-        let mut stats = stats;
+        let mut stats = result?;
         stats.frame_index = frame.frame_index;
         Ok(stats)
     }
@@ -2745,6 +3053,49 @@ mod tests {
 
     fn frame(index: u64) -> FrameInfo {
         FrameInfo::new(index, 0.0, 0.0, Vec2::new(64.0, 64.0))
+    }
+
+    #[test]
+    #[ignore = "requires the matching wgpu-native library and a GPU adapter"]
+    fn transparent_pipeline_premultiplied_pixels() -> Result<(), BackendError> {
+        let ctx = GpuContext::open()?;
+        let target = RenderTarget::with_padded_size(&ctx, 65, 64)?;
+        let atlas = SpriteAtlas::new(&ctx)?;
+        let mut consumer = CommandConsumer::new(ctx, target, atlas)?;
+        let mut server = WgpuRenderServer::new();
+        let mut camera = Camera2DState::new(Vec2::new(65.0, 64.0));
+        camera.transform = Affine2::translation(32.5, 32.0);
+        server.set_camera(&camera);
+
+        for (index, x, color) in [(16, 0.0, [255, 0, 0, 64]), (17, 8.0, [0, 0, 255, 128])] {
+            let key = RenderAssetKey::from_parts(index, 1);
+            consumer.register_texture(key, 16, 16, &color.repeat(16 * 16))?;
+            let sprite = server.create_item(key);
+            server.set_transform(sprite, Affine2::translation(x, 0.0));
+            server.set_z(sprite, index as i32, 0);
+        }
+        let mut commands = Vec::new();
+        server.submit_into(
+            &FrameInfo::new(42, 0.0, 0.0, Vec2::new(65.0, 64.0)),
+            &mut commands,
+        );
+        let FrameOutcome { image, stats } = consumer.consume_transparent(&commands)?;
+        assert_eq!(stats.frame_index, 42);
+        assert_eq!(stats.drawn, 2);
+        assert_eq!(stats.driver_errors, 0);
+        assert_eq!((image.width, image.height), (65, 64));
+        assert_eq!(image.bytes_per_row, 512);
+        assert_eq!(image.rgba.len(), 65 * 64 * 4);
+        assert_eq!(image.row(5).unwrap().len(), 65 * 4);
+        assert_eq!(image.pixel(64, 5), Some([0, 0, 0, 0]));
+        assert_eq!(image.pixel(30, 5), Some([0, 0, 0, 0]));
+        assert_eq!(image.pixel(4, 5), Some([64, 0, 0, 64]));
+        assert_eq!(image.pixel(20, 5), Some([0, 0, 128, 128]));
+        let overlap = image.pixel(12, 5).expect("overlap pixel");
+        for (actual, expected) in overlap.into_iter().zip([32, 0, 128, 160]) {
+            assert!(actual.abs_diff(expected) <= 1, "overlap pixel: {overlap:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2788,6 +3139,73 @@ mod tests {
         assert_eq!(server.len(), 1);
         assert!(!server.is_empty());
         assert_eq!(server.draw_order(), vec![h1]);
+    }
+
+    #[test]
+    fn server_draw_order_cache_invalidates_only_on_structural_or_draw_key_changes() {
+        let mut server = WgpuRenderServer::new();
+        let a = server.create_item(RenderAssetKey::from_parts(1, 1));
+        let b = server.create_item(RenderAssetKey::from_parts(2, 1));
+        let c = server.create_item(RenderAssetKey::from_parts(3, 1));
+        server.set_z(a, 0, 0);
+        server.set_z(b, 0, 0);
+        server.set_z(c, 0, 0);
+
+        let mut commands = Vec::new();
+        server.submit_into(&frame(1), &mut commands);
+        assert!(!server.items.dirty);
+        let capacity = server.items.order.capacity();
+        let ptr = server.items.order.as_ptr();
+        let handles = |commands: &[RenderCommand]| {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    RenderCommand::SetTransform { handle, .. } => Some(*handle),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            handles(&commands),
+            [a, b, c],
+            "equal DrawKey uses handle tie-break"
+        );
+
+        server.set_transform(b, Affine2::translation(9.0, 4.0));
+        server.set_z(a, 0, 0); // repeated identical z/order must not dirty the cache
+        assert!(!server.items.dirty);
+        server.submit_into(&frame(2), &mut commands);
+        assert!(!server.items.dirty);
+        assert_eq!(server.items.order.capacity(), capacity);
+        assert_eq!(
+            server.items.order.as_ptr(),
+            ptr,
+            "stable ordering reuses allocation"
+        );
+        assert_eq!(handles(&commands), [a, b, c]);
+        assert!(commands.iter().any(|command| matches!(command,
+            RenderCommand::SetTransform { handle, transform }
+                if *handle == b && *transform == Affine2::translation(9.0, 4.0))));
+
+        // Multiple updates in an arbitrary order collapse to the final DrawKey.
+        server.set_z(c, -4, 7);
+        server.set_z(a, -4, 7);
+        server.set_z(b, -4, 7);
+        server.set_z(c, -4, 7);
+        assert!(server.items.dirty);
+        server.submit_into(&frame(3), &mut commands);
+        assert!(!server.items.dirty);
+        assert_eq!(handles(&commands), [a, b, c]);
+
+        // Create then destroy in the same frame still invalidates without leaving
+        // a stale handle in the cached permutation.
+        let transient = server.create_item(RenderAssetKey::from_parts(4, 1));
+        server.destroy_item(transient);
+        assert!(server.items.dirty);
+        server.submit_into(&frame(4), &mut commands);
+        assert_eq!(handles(&commands), [a, b, c]);
+        assert!(commands.iter().all(|command| !matches!(command,
+            RenderCommand::SetTransform { handle, .. } if *handle == transient)));
     }
 
     #[test]

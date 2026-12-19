@@ -28,8 +28,7 @@ const FILLER_RGBA: [u8; 4] = [255, 0, 255, 255];
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -67,7 +66,12 @@ fn flush(consumer: &mut CommandConsumer, server: &mut WgpuRenderServer) -> Frame
 }
 
 /// 建一个精灵并摆放。
-fn sprite_at(server: &mut WgpuRenderServer, slot: u32, x: f32, y: f32) -> nes_render_api::ItemHandle {
+fn sprite_at(
+    server: &mut WgpuRenderServer,
+    slot: u32,
+    x: f32,
+    y: f32,
+) -> nes_render_api::ItemHandle {
     let handle = server.create_item(RenderAssetKey::from_parts(slot, 1));
     server.set_transform(handle, Affine2::translation(x, y));
     handle
@@ -110,9 +114,17 @@ fn t_sprite_02_slot_to_cell_mapping() {
     let image = &outcome.image;
     assert_eq!(image.pixel(5, 5), Some(BODY_RGBA), "slot 16 -> 格 0（红）");
     // E-1（S12.1）：边框格转中性白（颜色经 tint 进入，本路径 tint=1）。
-    assert_eq!(image.pixel(20, 0), Some([255, 255, 255, 255]), "slot 17 -> 格 1（白边框角）");
+    assert_eq!(
+        image.pixel(20, 0),
+        Some([255, 255, 255, 255]),
+        "slot 17 -> 格 1（白边框角）"
+    );
     assert_eq!(image.pixel(28, 8), Some(CLEAR_RGBA), "格 1 内部透明");
-    assert_eq!(image.pixel(45, 8), Some(FILLER_RGBA), "slot 3 -> 品红哨兵可见");
+    assert_eq!(
+        image.pixel(45, 8),
+        Some(FILLER_RGBA),
+        "slot 3 -> 品红哨兵可见"
+    );
 }
 
 /// T-Sprite-03：NIL 键 = 未绑定，不渲染（契约："未绑定不渲染"不是错误）。
@@ -145,7 +157,11 @@ fn t_sprite_04_invisible_retains_state() {
     server.set_visible(handle, true);
     let shown = flush(&mut consumer, &mut server);
     assert_eq!(shown.stats.drawn, 1, "恢复可见即回来");
-    assert_eq!(shown.image.pixel(13, 13), Some(EYE_RGBA), "属性（位置）保留");
+    assert_eq!(
+        shown.image.pixel(13, 13),
+        Some(EYE_RGBA),
+        "属性（位置）保留"
+    );
 }
 
 /// T-Sprite-05：DrawKey 三级全序 —— z 不同看 z；z 同看 order；再同看 handle。
@@ -186,7 +202,11 @@ fn t_sprite_05_drawkey_total_order() {
     let image = &outcome.image;
     assert_eq!(image.pixel(5, 5), Some(ORANGE), "z 高者在上");
     assert_eq!(image.pixel(5, 37), Some(CYAN), "z 同看 order：大者在后画");
-    assert_eq!(image.pixel(5, 69), Some(CYAN), "z/order 同看 handle：大者在上");
+    assert_eq!(
+        image.pixel(5, 69),
+        Some(CYAN),
+        "z/order 同看 handle：大者在上"
+    );
 }
 
 /// T-Sprite-06：flip 三态绕渲染物原点镜像（契约 I8 + 左上锚点约定），

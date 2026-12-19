@@ -255,7 +255,10 @@ mod tests {
         assert!(atlas.cached('A', 16).is_none(), "未写入前必未命中");
         atlas.cache_insert('A', 16, slot_of(0, 3, 5, 9, 12));
         let slot = atlas.cached('A', 16).expect("写入后命中");
-        assert_eq!((slot.page, slot.x, slot.y, slot.w, slot.h), (0, 3, 5, 9, 12));
+        assert_eq!(
+            (slot.page, slot.x, slot.y, slot.w, slot.h),
+            (0, 3, 5, 9, 12)
+        );
         assert!(atlas.cached('A', 32).is_none(), "字号是键的一部分");
         assert!(atlas.cached('B', 16).is_none(), "字符是键的一部分");
     }

@@ -77,7 +77,9 @@ fn load_bmp_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err(format!("只支持 32bpp BI_RGB，实际 bpp={bpp} comp={comp}"));
     }
     if w <= 0 || h <= 0 {
-        return Err(format!("不支持的尺寸 {w}x{h}（顶朝下 BMP 不在 GDI+ 输出形态内）"));
+        return Err(format!(
+            "不支持的尺寸 {w}x{h}（顶朝下 BMP 不在 GDI+ 输出形态内）"
+        ));
     }
     let (w, h) = (w as u32, h as u32);
     let row = (w * 4) as usize;
@@ -178,7 +180,6 @@ fn load_sources() -> Result<Vec<SourceImage>, BackendError> {
 }
 
 fn run(sources: &[SourceImage]) -> Result<FrameOutcome, BackendError> {
-
     // 2) GPU 装配（512x768 离屏目标）+ 注册全部纹理。
     let ctx = GpuContext::open()?;
     println!("[装配] 库：{}", ctx.library_path());
@@ -203,12 +204,8 @@ fn run(sources: &[SourceImage]) -> Result<FrameOutcome, BackendError> {
         )));
     }
     for source in sources {
-        let tile = consumer.register_texture(
-            source.key,
-            source.width,
-            source.height,
-            &source.rgba,
-        )?;
+        let tile =
+            consumer.register_texture(source.key, source.width, source.height, &source.rgba)?;
         println!(
             "[注册] {} -> 瓦片 {tile}（{}x{}）",
             source.name, source.width, source.height
@@ -220,25 +217,16 @@ fn run(sources: &[SourceImage]) -> Result<FrameOutcome, BackendError> {
     for source in sources {
         let handle = server.create_item(source.key);
         let quad = Affine2::translation(source.origin.0 as f32, source.origin.1 as f32).mul(
-            &Affine2::scale(
-                source.width as f32 / 16.0,
-                source.height as f32 / 16.0,
-            ),
+            &Affine2::scale(source.width as f32 / 16.0, source.height as f32 / 16.0),
         );
         server.set_transform(handle, quad);
         server.set_z(handle, 0, source.key.slot() as u64);
     }
     let mut camera = Camera2DState::new(Vec2::new(CANVAS.0 as f32, CANVAS.1 as f32));
-    camera.transform =
-        Affine2::translation(CANVAS.0 as f32 / 2.0, CANVAS.1 as f32 / 2.0);
+    camera.transform = Affine2::translation(CANVAS.0 as f32 / 2.0, CANVAS.1 as f32 / 2.0);
     server.set_camera(&camera);
 
-    let frame = FrameInfo::new(
-        0,
-        0.0,
-        0.0,
-        Vec2::new(CANVAS.0 as f32, CANVAS.1 as f32),
-    );
+    let frame = FrameInfo::new(0, 0.0, 0.0, Vec2::new(CANVAS.0 as f32, CANVAS.1 as f32));
     let mut commands = Vec::new();
     server.submit_into(&frame, &mut commands);
     let outcome = consumer.consume(&commands)?;

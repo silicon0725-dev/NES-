@@ -27,8 +27,7 @@ const CLEAR_RGBA: [u8; 4] = [13, 13, 25, 255];
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -95,7 +94,11 @@ fn t_alpha_01_neutral_identity_and_alpha_multiply() {
     assert_eq!(outcome.stats.drawn, 2);
     let image = &outcome.image;
     // 中性：RGB 与 A 全 255（与无 SetTint 命令的旧路径逐位相同）。
-    assert_eq!(image.pixel(5, 5), Some([255, 255, 255, 255]), "无簿记 = 恒等");
+    assert_eq!(
+        image.pixel(5, 5),
+        Some([255, 255, 255, 255]),
+        "无簿记 = 恒等"
+    );
     // 半透明：采样白 x tint A(127/255) -> RGB 仍 255、A = 127（写入直通）。
     assert_eq!(
         image.pixel(25, 5),
@@ -139,14 +142,20 @@ fn t_alpha_04_bookkeeping_semantics() {
 
     let outcome = flush(&mut consumer, &mut server);
     let image = &outcome.image;
-    assert_eq!(image.pixel(5, 5), Some([255, 255, 255, 64]), "覆写后写者生效");
+    assert_eq!(
+        image.pixel(5, 5),
+        Some([255, 255, 255, 64]),
+        "覆写后写者生效"
+    );
 
     // 销毁：tint 随条目消亡 —— 同一条命令流里既无 SetTint、也无像素。
     server.destroy_item(h);
     let mut commands = Vec::new();
     server.submit_into(&frame(1), &mut commands);
     assert!(
-        commands.iter().all(|c| !matches!(c, RenderCommand::SetTint { .. })),
+        commands
+            .iter()
+            .all(|c| !matches!(c, RenderCommand::SetTint { .. })),
         "销毁后命令流不再出现 SetTint"
     );
     let outcome2 = consumer.consume(&commands).expect("消费销毁帧");
@@ -158,5 +167,9 @@ fn t_alpha_04_bookkeeping_semantics() {
     server2.set_transform(h2, Affine2::translation(40.0, 0.0));
     server2.set_tint(h2, [255, 255, 255, 127]);
     let outcome3 = flush(&mut consumer, &mut server2);
-    assert_eq!(outcome3.image.pixel(45, 5).map(|p| p[3]), Some(127), "图集格路径同查 tint");
+    assert_eq!(
+        outcome3.image.pixel(45, 5).map(|p| p[3]),
+        Some(127),
+        "图集格路径同查 tint"
+    );
 }

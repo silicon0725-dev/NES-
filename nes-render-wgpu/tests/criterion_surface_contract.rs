@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 //! T-Surf 契约回归：窗口表面生命周期（S6.1）。
 //!
 //! | 编号 | 契约 |
@@ -35,8 +37,7 @@ const H: u32 = 128;
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -112,7 +113,12 @@ fn t_surf_02_present_matches_offscreen_ledger() {
         return;
     };
     consumer
-        .register_texture(RenderAssetKey::from_parts(16, 1), 16, 16, &[200, 120, 40, 255].repeat(16 * 16))
+        .register_texture(
+            RenderAssetKey::from_parts(16, 1),
+            16,
+            16,
+            &[200, 120, 40, 255].repeat(16 * 16),
+        )
         .expect("注册纹理");
     let stats = present_sprite(&mut consumer, &surface, 7);
     assert_eq!(stats.drawn, 1, "一个精灵");
@@ -130,7 +136,12 @@ fn t_surf_03_multi_frame_reuse() {
         return;
     };
     consumer
-        .register_texture(RenderAssetKey::from_parts(16, 1), 16, 16, &[120, 40, 200, 255].repeat(16 * 16))
+        .register_texture(
+            RenderAssetKey::from_parts(16, 1),
+            16,
+            16,
+            &[120, 40, 200, 255].repeat(16 * 16),
+        )
         .expect("注册纹理");
     for index in 0..3u64 {
         let stats = present_sprite(&mut consumer, &surface, index);
@@ -149,7 +160,12 @@ fn t_surf_04_clean_teardown_order() {
         return;
     };
     consumer
-        .register_texture(RenderAssetKey::from_parts(16, 1), 16, 16, &[40, 200, 120, 255].repeat(16 * 16))
+        .register_texture(
+            RenderAssetKey::from_parts(16, 1),
+            16,
+            16,
+            &[40, 200, 120, 255].repeat(16 * 16),
+        )
         .expect("注册纹理");
     let stats = present_sprite(&mut consumer, &surface, 0);
     assert_eq!(stats.drawn, 1, "析构前最后一帧正常呈现");
@@ -170,12 +186,19 @@ fn t_surf_05_reconfigure_tracks_client_resize() {
         return;
     };
     consumer
-        .register_texture(RenderAssetKey::from_parts(16, 1), 16, 16, &[90, 160, 220, 255].repeat(16 * 16))
+        .register_texture(
+            RenderAssetKey::from_parts(16, 1),
+            16,
+            16,
+            &[90, 160, 220, 255].repeat(16 * 16),
+        )
         .expect("注册纹理");
     assert_eq!(surface.size(), (W, H), "开窗时按客户区配置");
 
     // 拉大整窗（outer 480x320；客户区随之变大 —— 与 256x128 不同即够）。
-    assert!(unsafe { SetWindowPos(window.hwnd(), ptr::null_mut(), 0, 0, 480, 320, SWP_FLAGS) } != 0);
+    assert!(
+        unsafe { SetWindowPos(window.hwnd(), ptr::null_mut(), 0, 0, 480, 320, SWP_FLAGS) } != 0
+    );
     let (cw, ch) = window.client_size();
     assert!((cw, ch) != (W, H), "客户区已变：{cw}x{ch}");
 

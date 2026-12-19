@@ -35,8 +35,7 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use nes_render_api::{
-    Affine2, Camera2DState, ControlState, FrameInfo, LabelState, RenderAssetKey, RenderServer,
-    Vec2,
+    Affine2, Camera2DState, ControlState, FrameInfo, LabelState, RenderAssetKey, RenderServer, Vec2,
 };
 use nes_render_wgpu::{
     BackendError, CommandConsumer, FontParams, FrameOutcome, GpuContext, RenderTarget, SpriteAtlas,
@@ -60,8 +59,7 @@ const COUNT: u32 = 95;
 /// 锁只约束本二进制内的并行）。
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -95,7 +93,11 @@ fn font_sheet(alt: bool) -> (FontParams, Vec<u8>) {
         if FIRST + i == b' ' as u32 {
             continue; // 空格无墨
         }
-        let color = if alt { alt_char_color(FIRST + i) } else { char_color(FIRST + i) };
+        let color = if alt {
+            alt_char_color(FIRST + i)
+        } else {
+            char_color(FIRST + i)
+        };
         let (cx, cy) = ((i % COLS) * CELL, (i / COLS) * CELL);
         for y in 0..CELL {
             for x in 0..CELL {
@@ -145,10 +147,7 @@ fn open_with_font() -> (MutexGuard<'static, ()>, Option<CommandConsumer>) {
 }
 
 /// 提交一帧并消费（单位相机：世界坐标 == 画布像素）。
-fn render_one(
-    consumer: &mut CommandConsumer,
-    server: &mut WgpuRenderServer,
-) -> FrameOutcome {
+fn render_one(consumer: &mut CommandConsumer, server: &mut WgpuRenderServer) -> FrameOutcome {
     let mut camera = Camera2DState::new(Vec2::new(256.0, 128.0));
     camera.transform = Affine2::translation(128.0, 64.0);
     server.set_camera(&camera);
@@ -157,7 +156,12 @@ fn render_one(
     consumer.consume(&commands).expect("消费一帧")
 }
 
-fn new_label(server: &mut WgpuRenderServer, text: &str, x: f32, y: f32) -> nes_render_api::ItemHandle {
+fn new_label(
+    server: &mut WgpuRenderServer,
+    text: &str,
+    x: f32,
+    y: f32,
+) -> nes_render_api::ItemHandle {
     let handle = server.create_item(RenderAssetKey::NIL);
     server.set_transform(handle, Affine2::translation(x, y));
     server.set_text(handle, &LabelState::new(text, 16.0));
@@ -218,7 +222,11 @@ fn t_text_02_space_advances_pen_only() {
     assert_eq!(image.pixel(0, 0), Some(char_color(b'A' as u32)));
     assert_eq!(image.pixel(16, 0), Some(CLEAR_RGBA), "空格区无字形");
     assert_eq!(image.pixel(31, 15), Some(CLEAR_RGBA));
-    assert_eq!(image.pixel(32, 0), Some(char_color(b'B' as u32)), "B 越过空格");
+    assert_eq!(
+        image.pixel(32, 0),
+        Some(char_color(b'B' as u32)),
+        "B 越过空格"
+    );
 }
 
 /// T-Text-03：表外字符（CJK 与 Latin-1 补充）只推进笔位。
@@ -235,7 +243,11 @@ fn t_text_03_out_of_table_advances_pen_only() {
     let image = &outcome.image;
     assert_eq!(image.pixel(16, 0), Some(CLEAR_RGBA), "€ 无字形");
     assert_eq!(image.pixel(32, 0), Some(CLEAR_RGBA), "中 无字形");
-    assert_eq!(image.pixel(48, 0), Some(char_color(b'B' as u32)), "B 落在第 4 笔位");
+    assert_eq!(
+        image.pixel(48, 0),
+        Some(char_color(b'B' as u32)),
+        "B 落在第 4 笔位"
+    );
 }
 
 /// T-Text-04：`\n` 换行 = 行高 x 行号。
@@ -250,8 +262,16 @@ fn t_text_04_newline_lines() {
     let outcome = render_one(&mut consumer, &mut server);
     let image = &outcome.image;
     assert_eq!(image.pixel(0, 0), Some(char_color(b'A' as u32)));
-    assert_eq!(image.pixel(0, 16), Some(char_color(b'B' as u32)), "第二行 y=16");
-    assert_eq!(image.pixel(0, 15), Some(char_color(b'A' as u32)), "首行字格底");
+    assert_eq!(
+        image.pixel(0, 16),
+        Some(char_color(b'B' as u32)),
+        "第二行 y=16"
+    );
+    assert_eq!(
+        image.pixel(0, 15),
+        Some(char_color(b'A' as u32)),
+        "首行字格底"
+    );
 }
 
 /// T-Text-05：连续 `\n` —— 空行占位（行号推进），无字形。
@@ -267,7 +287,11 @@ fn t_text_05_consecutive_newlines() {
     assert_eq!(outcome.stats.glyphs, 2);
     let image = &outcome.image;
     assert_eq!(image.pixel(0, 16), Some(CLEAR_RGBA), "空行（第二行）无字形");
-    assert_eq!(image.pixel(0, 32), Some(char_color(b'B' as u32)), "B 落在第三行 y=32");
+    assert_eq!(
+        image.pixel(0, 32),
+        Some(char_color(b'B' as u32)),
+        "B 落在第三行 y=32"
+    );
 }
 
 /// T-Text-06：空字符串零字形；`SetText` 清空已显示文本。
@@ -292,7 +316,11 @@ fn t_text_06_empty_text_clears() {
     server.set_text(label, &LabelState::new("", 16.0));
     let cleared = render_one(&mut consumer, &mut server);
     assert_eq!(cleared.stats.glyphs, 0);
-    assert_eq!(cleared.image.pixel(0, 0), Some(CLEAR_RGBA), "清空后背景恢复");
+    assert_eq!(
+        cleared.image.pixel(0, 0),
+        Some(CLEAR_RGBA),
+        "清空后背景恢复"
+    );
 }
 
 // ------------------------------------------------------------ T-Text-07..09
@@ -312,7 +340,11 @@ fn t_text_07_nil_font_uses_default() {
     server.set_text(label, &state);
     let outcome = render_one(&mut consumer, &mut server);
     assert_eq!(outcome.stats.glyphs, 1);
-    assert_eq!(outcome.image.pixel(0, 0), Some(char_color(b'A' as u32)), "默认字体色");
+    assert_eq!(
+        outcome.image.pixel(0, 0),
+        Some(char_color(b'A' as u32)),
+        "默认字体色"
+    );
 }
 
 /// T-Text-08：自定义 `font` 键走对应字体；未登记键退回默认字体。
@@ -345,9 +377,17 @@ fn t_text_08_custom_font_key_and_fallback() {
 
     let outcome = render_one(&mut consumer, &mut server);
     let image = &outcome.image;
-    assert_eq!(image.pixel(0, 0), Some(alt_char_color(b'A' as u32)), "自定义字体生效（反相色）");
+    assert_eq!(
+        image.pixel(0, 0),
+        Some(alt_char_color(b'A' as u32)),
+        "自定义字体生效（反相色）"
+    );
     assert_eq!(image.pixel(16, 0), Some(alt_char_color(b'B' as u32)));
-    assert_eq!(image.pixel(0, 64), Some(char_color(b'A' as u32)), "未登记键退回默认（正相色）");
+    assert_eq!(
+        image.pixel(0, 64),
+        Some(char_color(b'A' as u32)),
+        "未登记键退回默认（正相色）"
+    );
     assert_eq!(image.pixel(16, 64), Some(char_color(b'B' as u32)));
 
     // NIL 键的自定义字体登记被拒（NIL 保留给默认语义）。
@@ -395,8 +435,16 @@ fn t_text_10_text_and_sprite_same_frame() {
     assert_eq!(outcome.stats.glyphs, 2);
     let image = &outcome.image;
     assert_eq!(image.pixel(10, 10), Some(BODY_RGBA), "精灵照常");
-    assert_eq!(image.pixel(3, 3), Some(EYE_RGBA), "精灵眼睛照常（精灵在原点，眼睛局部 (3,3)）");
-    assert_eq!(image.pixel(48, 0), Some(char_color(b'A' as u32)), "文本照常");
+    assert_eq!(
+        image.pixel(3, 3),
+        Some(EYE_RGBA),
+        "精灵眼睛照常（精灵在原点，眼睛局部 (3,3)）"
+    );
+    assert_eq!(
+        image.pixel(48, 0),
+        Some(char_color(b'A' as u32)),
+        "文本照常"
+    );
     assert_eq!(image.pixel(64, 0), Some(char_color(b'B' as u32)));
     assert_eq!(image.pixel(40, 0), Some(CLEAR_RGBA), "两区之间是背景");
 }
@@ -417,7 +465,10 @@ fn t_text_11_text_control_sprite_same_pipeline() {
     server.set_z(sprite, 0, 0);
     let control = server.create_item(RenderAssetKey::NIL);
     server.set_z(control, 1, 0);
-    server.set_rect(control, &ControlState::new([0.0; 4], [8.0, 8.0, 48.0, 48.0]));
+    server.set_rect(
+        control,
+        &ControlState::new([0.0; 4], [8.0, 8.0, 48.0, 48.0]),
+    );
     let text = server.create_item(RenderAssetKey::NIL);
     server.set_z(text, 2, 0);
     server.set_transform(text, Affine2::translation(72.0, 8.0));
@@ -447,7 +498,11 @@ fn t_text_11_text_control_sprite_same_pipeline() {
     server.set_transform(text, Affine2::translation(16.0, 16.0)); // 文本移到精灵正下方同位
     let covered = render_one(&mut consumer, &mut server);
     let image = &covered.image;
-    assert_eq!(image.pixel(17, 17), Some(BODY_RGBA), "z 高的精灵盖住文本字格");
+    assert_eq!(
+        image.pixel(17, 17),
+        Some(BODY_RGBA),
+        "z 高的精灵盖住文本字格"
+    );
     assert_ne!(image.pixel(17, 17), Some(char_color(b'O' as u32)));
     // 反转：文本 z 提到 4，实心字格盖住精灵。
     server.set_z(text, 4, 0);
@@ -473,16 +528,35 @@ fn t_text_12_world_transform_origin_and_scale() {
     new_label(&mut server, "A", 20.0, 10.0);
     // 缩放 x2：整段文本（含字距）翻倍 —— "AB" 占 64px 宽。
     let scaled = server.create_item(RenderAssetKey::NIL);
-    server.set_transform(scaled, Affine2::translation(0.0, 40.0).mul(&Affine2::scale(2.0, 2.0)));
+    server.set_transform(
+        scaled,
+        Affine2::translation(0.0, 40.0).mul(&Affine2::scale(2.0, 2.0)),
+    );
     server.set_text(scaled, &LabelState::new("AB", 16.0));
 
     let outcome = render_one(&mut consumer, &mut server);
     let image = &outcome.image;
-    assert_eq!(image.pixel(20, 10), Some(char_color(b'A' as u32)), "笔起点精确落位");
+    assert_eq!(
+        image.pixel(20, 10),
+        Some(char_color(b'A' as u32)),
+        "笔起点精确落位"
+    );
     assert_eq!(image.pixel(19, 9), Some(CLEAR_RGBA), "原点外是背景");
-    assert_eq!(image.pixel(5, 45), Some(char_color(b'A' as u32)), "缩放后 A 格（0..31）");
-    assert_eq!(image.pixel(35, 45), Some(char_color(b'B' as u32)), "缩放后 B 格（32..63，字距也翻倍）");
-    assert_eq!(image.pixel(63, 71), Some(char_color(b'B' as u32)), "B 格右下");
+    assert_eq!(
+        image.pixel(5, 45),
+        Some(char_color(b'A' as u32)),
+        "缩放后 A 格（0..31）"
+    );
+    assert_eq!(
+        image.pixel(35, 45),
+        Some(char_color(b'B' as u32)),
+        "缩放后 B 格（32..63，字距也翻倍）"
+    );
+    assert_eq!(
+        image.pixel(63, 71),
+        Some(char_color(b'B' as u32)),
+        "B 格右下"
+    );
     assert_eq!(image.pixel(64, 72), Some(CLEAR_RGBA), "缩放段外是背景");
 }
 
@@ -513,7 +587,10 @@ fn t_text_13_line_spacing_stack() {
         );
         // 上一行字格底与下一行顶之间的间隙（spacing>0 时）是背景。
         if *spacing > 0.0 {
-            assert_eq!(image.pixel(0, base + 16 + *spacing as u32 - 1), Some(CLEAR_RGBA));
+            assert_eq!(
+                image.pixel(0, base + 16 + *spacing as u32 - 1),
+                Some(CLEAR_RGBA)
+            );
         }
     }
 }
@@ -528,33 +605,62 @@ fn t_text_14_font_anomalies_and_registry_growth() {
     let (params, sheet) = font_sheet(false);
 
     // 坏参数三连：零字格 / 表容不下 / 非正字距。
-    assert!(matches!(
-        consumer.set_custom_font(RenderAssetKey::from_parts(901, 1), FontParams { cell_w: 0, ..params }, &sheet),
-        Err(BackendError::ConfigMismatch(_))
-    ), "零字格拒绝");
-    assert!(matches!(
-        consumer.set_custom_font(
-            RenderAssetKey::from_parts(902, 1),
-            FontParams { width: 16, height: 16, ..params },
-            &sheet
+    assert!(
+        matches!(
+            consumer.set_custom_font(
+                RenderAssetKey::from_parts(901, 1),
+                FontParams {
+                    cell_w: 0,
+                    ..params
+                },
+                &sheet
+            ),
+            Err(BackendError::ConfigMismatch(_))
         ),
-        Err(BackendError::ConfigMismatch(_))
-    ), "表容不下拒绝");
-    assert!(matches!(
-        consumer.set_custom_font(
-            RenderAssetKey::from_parts(903, 1),
-            FontParams { advance: f32::NAN, ..params },
-            &sheet
+        "零字格拒绝"
+    );
+    assert!(
+        matches!(
+            consumer.set_custom_font(
+                RenderAssetKey::from_parts(902, 1),
+                FontParams {
+                    width: 16,
+                    height: 16,
+                    ..params
+                },
+                &sheet
+            ),
+            Err(BackendError::ConfigMismatch(_))
         ),
-        Err(BackendError::ConfigMismatch(_))
-    ), "非有限字距拒绝");
-    assert_eq!(consumer.registry().len(), 1, "被拒的登记不留痕（只剩默认字体）");
+        "表容不下拒绝"
+    );
+    assert!(
+        matches!(
+            consumer.set_custom_font(
+                RenderAssetKey::from_parts(903, 1),
+                FontParams {
+                    advance: f32::NAN,
+                    ..params
+                },
+                &sheet
+            ),
+            Err(BackendError::ConfigMismatch(_))
+        ),
+        "非有限字距拒绝"
+    );
+    assert_eq!(
+        consumer.registry().len(),
+        1,
+        "被拒的登记不留痕（只剩默认字体）"
+    );
 
     // 注册表扩容（初始 4 瓦片：字体 1 + 再传 5 张纯色 -> 扩到 16）后，字体仍正确。
     for i in 0..5u32 {
         let key = RenderAssetKey::from_parts(16 * (i + 10), 1);
         let tex = vec![100u8 + i as u8; 16 * 16 * 4];
-        consumer.register_texture(key, 16, 16, &tex).expect("注册纯色纹理");
+        consumer
+            .register_texture(key, 16, 16, &tex)
+            .expect("注册纯色纹理");
     }
     assert!(consumer.registry().len() > 4, "已触发扩容");
 
@@ -562,7 +668,11 @@ fn t_text_14_font_anomalies_and_registry_growth() {
     new_label(&mut server, "AB", 0.0, 0.0);
     let outcome = render_one(&mut consumer, &mut server);
     let image = &outcome.image;
-    assert_eq!(image.pixel(0, 0), Some(char_color(b'A' as u32)), "扩容后字体字格仍正确");
+    assert_eq!(
+        image.pixel(0, 0),
+        Some(char_color(b'A' as u32)),
+        "扩容后字体字格仍正确"
+    );
     assert_eq!(image.pixel(16, 0), Some(char_color(b'B' as u32)));
     assert_eq!(outcome.stats.driver_errors, 0);
 }
@@ -619,7 +729,9 @@ fn t_text_09_padded_sheet_glyph_height() {
         advance: CELL as f32,
         line_height: CELL as f32,
     };
-    consumer.set_default_font(params, &rgba).expect("设置默认字体");
+    consumer
+        .set_default_font(params, &rgba)
+        .expect("设置默认字体");
 
     let mut server = WgpuRenderServer::new();
     let label = new_label(&mut server, "AJ", 20.0, 40.0);
@@ -639,7 +751,13 @@ fn t_text_09_padded_sheet_glyph_height() {
     }
     let height = maxy.saturating_sub(miny) + 1;
     assert!(ink > 0, "应有墨迹");
-    assert!(height >= 6, "留白表字形墨高 {height}px（压扁回归：旧算法 ~3px）");
-    assert_eq!(miny, 42, "墨迹起点 = 字格顶 + 2px（旧算法起点在格顶即被压扁）");
+    assert!(
+        height >= 6,
+        "留白表字形墨高 {height}px（压扁回归：旧算法 ~3px）"
+    );
+    assert_eq!(
+        miny, 42,
+        "墨迹起点 = 字格顶 + 2px（旧算法起点在格顶即被压扁）"
+    );
     drop(guard);
 }

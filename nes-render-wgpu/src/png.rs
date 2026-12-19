@@ -213,8 +213,8 @@ mod tests {
         let mut kinds: Vec<Vec<u8>> = Vec::new();
         let mut pos = 8usize;
         while pos < png.len() {
-            let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]])
-                as usize;
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
             let end = pos + 12 + len;
             assert!(end <= png.len(), "块长度不得越过文件末尾");
             let stored =
@@ -242,7 +242,10 @@ mod tests {
         );
         assert_eq!(
             encode_rgba8(0, 4, &[]).expect_err("零宽必须报错"),
-            BackendError::InvalidImageSize { width: 0, height: 4 }
+            BackendError::InvalidImageSize {
+                width: 0,
+                height: 4
+            }
         );
     }
 }

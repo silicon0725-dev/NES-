@@ -4,9 +4,7 @@
 //! **集成后的契约面** —— `set_ttf_default` 装载后 `font == NIL` 的文本改走
 //! 真字体动态字形图集排版，且 TTF 未装载时基线逐位不变。
 //!
-//! 跳过纪律（与既有 GPU 用例一致）：无 wgpu-native 动态库 skip；无系统字体
-//! （`C:/Windows/Fonts/simhei.ttf`）skip —— 契约在"库 + 字体"都在场的机器上
-//! 验证，两处前提缺失都不伪造失败。
+//! 跳过纪律（与既有 GPU 用例一致）：无 wgpu-native 动态库或没有受支持的系统字体时 skip。
 //!
 //! 测试字面量全 ASCII（CJK 用 `\u{4E2D}` 转义），注释中文。
 //!
@@ -17,10 +15,13 @@
 //! | T-GT-03 | 光标：caret Some(1)（"Ag"）的竖条出现在 x = advance('A') 处（容差 2px），高度贯穿整行 |
 //! | T-GT-04 | **基线不变**：未装载 TTF 的位图默认字体路径输出与主分支逐位相同；TTF 已装载时显式 font 键仍走位图 |
 //! | T-GT-05 | CJK 上屏：'中'（`\u{4E2D}`）字形像素存在（非零覆盖） |
+//! | T-GT-06 | 字形页触发扩容时，排在文字前的精灵首帧仍采到原纹理 |
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use nes_render_api::{Affine2, Camera2DState, FrameInfo, LabelState, RenderAssetKey, RenderServer, Vec2};
+use nes_render_api::{
+    Affine2, Camera2DState, FrameInfo, LabelState, RenderAssetKey, RenderServer, Vec2,
+};
 use nes_render_wgpu::ttf::TtfFont;
 use nes_render_wgpu::{
     BackendError, CommandConsumer, FontParams, FrameOutcome, GpuContext, RenderTarget, SpriteAtlas,
@@ -39,7 +40,9 @@ const H: u32 = 128;
 /// GPU 串行锁（与 criterion_text_contract 同款）。
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn frame(index: u64) -> FrameInfo {
@@ -48,7 +51,14 @@ fn frame(index: u64) -> FrameInfo {
 
 /// 读系统黑体（本机 Windows 自带；缺失返回 None 由调用方 skip）。
 fn simhei() -> Option<Vec<u8>> {
-    std::fs::read(std::path::Path::new("C:/Windows/Fonts/simhei.ttf")).ok()
+    [
+        "C:/Windows/Fonts/simhei.ttf",
+        "/usr/share/fonts/truetype/arphic/ukai.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    .into_iter()
+    .find_map(|path| std::fs::read(path).ok())
 }
 
 /// 独立解析一份 simhei（测试内自算期望值用，与消费器内部状态无关）。
@@ -63,7 +73,7 @@ fn simhei_font() -> Option<TtfFont> {
 fn open_ttf_consumer() -> (MutexGuard<'static, ()>, Option<CommandConsumer>) {
     let guard = gpu_lock();
     let Some(data) = simhei() else {
-        eprintln!("[skip] C:/Windows/Fonts/simhei.ttf not found");
+        eprintln!("[skip] no compatible CJK TrueType font found");
         return (guard, None);
     };
     let ctx = match GpuContext::open() {
@@ -160,8 +170,50 @@ fn t_gt_01_ttf_text_deterministic() {
     // 第二帧（稳态快照，无生命周期命令）：输出与首帧逐位相同。
     let second = render_one(consumer, &mut server);
     assert_eq!(second.stats.glyphs, 3);
-    assert_eq!(second.image.rgba, first.image.rgba, "同场景两帧必须逐位相同");
+    assert_eq!(
+        second.image.rgba, first.image.rgba,
+        "同场景两帧必须逐位相同"
+    );
     assert_eq!(second.stats.driver_errors, 0);
+}
+
+#[test]
+fn t_gt_07_parsed_font_matches_byte_loaded_pixels() {
+    let (_guard, mut consumer) = open_ttf_consumer();
+    let Some(consumer) = consumer.as_mut() else {
+        return;
+    };
+    let mut server = WgpuRenderServer::new();
+    new_label(&mut server, "Ag 中衣喂舞站捕", 16.0, 8.0, 8.0);
+    new_label(&mut server, "Wg 中", 32.0, 8.0, 48.0);
+    let expected = render_one(consumer, &mut server);
+    for take_ownership in [false, true] {
+        let bytes = simhei().expect("font available for byte-loaded consumer");
+        let font = if take_ownership {
+            TtfFont::parse_owned(bytes).expect("owned font")
+        } else {
+            TtfFont::parse(&bytes).expect("borrowed font")
+        };
+        let ctx = GpuContext::open().expect("GPU already available");
+        let target = RenderTarget::with_size(&ctx, W, H).expect("target");
+        let atlas = SpriteAtlas::new(&ctx).expect("atlas");
+        let mut parsed = CommandConsumer::new(ctx, target, atlas).expect("consumer");
+        parsed.set_parsed_ttf_default(font.clone());
+        drop(font);
+        let mut server = WgpuRenderServer::new();
+        new_label(&mut server, "Ag 中衣喂舞站捕", 16.0, 8.0, 8.0);
+        new_label(&mut server, "Wg 中", 32.0, 8.0, 48.0);
+        let actual = render_one(&mut parsed, &mut server);
+        assert_eq!(expected.stats.driver_errors, 0);
+        assert_eq!(actual.stats.driver_errors, 0);
+        assert_eq!(actual.stats.glyphs, expected.stats.glyphs);
+        assert!(actual.stats.glyphs > 0);
+        assert_eq!(actual.image.rgba, expected.image.rgba);
+        assert_eq!(
+            render_one(&mut parsed, &mut server).image.rgba,
+            actual.image.rgba
+        );
+    }
 }
 
 // ------------------------------------------------------------ T-GT-02
@@ -183,7 +235,10 @@ fn t_gt_02_font_size_scales_glyphs() {
     let ink16 = ink_pixels(&outcome.image, 0, 64);
     let ink32 = ink_pixels(&outcome.image, 64, 128);
     assert!(ink16 > 0 && ink32 > 0, "两档都必须有墨迹");
-    assert!(ink32 > ink16 * 2, "32px 的覆盖（{ink32}）应显著大于 16px（{ink16}）");
+    assert!(
+        ink32 > ink16 * 2,
+        "32px 的覆盖（{ink32}）应显著大于 16px（{ink16}）"
+    );
     let (min16, max16) = ink_x_span(&outcome.image, 0, 64).expect("16px 墨迹跨度");
     let (min32, max32) = ink_x_span(&outcome.image, 64, 128).expect("32px 墨迹跨度");
     assert!(
@@ -334,7 +389,9 @@ fn t_gt_04_bitmap_baseline_unchanged() {
     let atlas = SpriteAtlas::new(&ctx).expect("atlas");
     let mut consumer = CommandConsumer::new(ctx, target, atlas).expect("consumer");
     let (params, sheet) = font_sheet();
-    consumer.set_default_font(params, &sheet).expect("bitmap default font");
+    consumer
+        .set_default_font(params, &sheet)
+        .expect("bitmap default font");
     assert!(!consumer.registry().is_empty());
 
     let mut server = WgpuRenderServer::new();
@@ -361,7 +418,9 @@ fn t_gt_04_bitmap_baseline_unchanged() {
         return;
     };
     let (params, sheet) = font_sheet();
-    consumer.set_default_font(params, &sheet).expect("bitmap default font");
+    consumer
+        .set_default_font(params, &sheet)
+        .expect("bitmap default font");
     let mut server = WgpuRenderServer::new();
     let explicit = server.create_item(RenderAssetKey::NIL);
     server.set_transform(explicit, Affine2::translation(0.0, 0.0));
@@ -370,8 +429,16 @@ fn t_gt_04_bitmap_baseline_unchanged() {
     state.font = RenderAssetKey::from_parts(4242, 1); // 未登记键
     server.set_text(explicit, &state);
     let outcome = render_one(consumer, &mut server);
-    assert_eq!(outcome.image.pixel(0, 0), Some(cell_color(b'A' as u32)), "未登记键退回位图默认");
-    assert_eq!(outcome.image.pixel(16, 0), Some(cell_color(b'B' as u32)), "16px 等宽步进不变");
+    assert_eq!(
+        outcome.image.pixel(0, 0),
+        Some(cell_color(b'A' as u32)),
+        "未登记键退回位图默认"
+    );
+    assert_eq!(
+        outcome.image.pixel(16, 0),
+        Some(cell_color(b'B' as u32)),
+        "16px 等宽步进不变"
+    );
 }
 
 // ------------------------------------------------------------ T-GT-05
@@ -393,5 +460,49 @@ fn t_gt_05_cjk_glyph_on_screen() {
     let ink = ink_pixels(&outcome.image, 0, 128);
     assert!(ink > 32, "'中' 必须有实质墨迹（实测 {ink}px）");
     let (min_x, max_x) = ink_x_span(&outcome.image, 0, 128).expect("有墨迹必有跨度");
-    assert!(max_x - min_x >= 8, "'中' 是方块字：横向跨度应可观（{min_x}..{max_x}）");
+    assert!(
+        max_x - min_x >= 8,
+        "'中' 是方块字：横向跨度应可观（{min_x}..{max_x}）"
+    );
+}
+
+#[test]
+fn t_gt_06_ttf_atlas_growth_preserves_earlier_sprite_uvs() {
+    let (_guard, mut consumer) = open_ttf_consumer();
+    let Some(consumer) = consumer.as_mut() else {
+        return;
+    };
+    let colors = [
+        [230, 20, 20, 255],
+        [20, 220, 20, 255],
+        [20, 20, 230, 255],
+        [220, 220, 20, 255],
+    ];
+    let key = |i| RenderAssetKey::from_parts(7100 + i, 1);
+    for (i, color) in colors.iter().enumerate() {
+        consumer
+            .register_texture(key(i as u32), 256, 256, &color.repeat(256 * 256))
+            .unwrap();
+    }
+    let mut server = WgpuRenderServer::new();
+    let sprite = server.create_item(key(0));
+    server.set_transform(sprite, Affine2::translation(32.0, 32.0));
+    server.set_z(sprite, 0, 0);
+    let label = new_label(&mut server, "A", 24.0, 64.0, 32.0);
+    server.set_z(label, 1, 0);
+    server.set_clip(label, Some(nes_render_api::Rect::new(0.0, 0.0, 0.0, 0.0)));
+    let clipped = render_one(consumer, &mut server);
+    assert_eq!(clipped.stats.glyphs, 0);
+    assert_eq!(consumer.registry().len(), 4, "全裁文字不应分配字形页");
+
+    // 第五个瓦片触发扩容，旧 UV 会在 (44, 36) 采到绿色而非红色。
+    server.set_clip(label, None);
+    let first = render_one(consumer, &mut server);
+    assert_eq!(first.stats.glyphs, 1);
+    assert_eq!(consumer.registry().len(), 5);
+    assert_eq!(first.image.pixel(44, 36), Some(colors[0]));
+    let second = render_one(consumer, &mut server);
+    assert_eq!(second.image.pixel(44, 36), Some(colors[0]));
+    assert!(second.image.rgba == first.image.rgba);
+    assert_eq!(first.stats.driver_errors + second.stats.driver_errors, 0);
 }

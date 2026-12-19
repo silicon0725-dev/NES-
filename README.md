@@ -1,10 +1,21 @@
 # NES 2.0
 
-零第三方依赖的 2D 引擎内核（Rust），以**契约测试**为第一公民。
-渲染走 wgpu-native 的手写 C-ABI FFI（`#[repr(C)]` + `LoadLibraryW` 运行时
-符号解析，DLL 厂商包在 `wgpu-win/`），场景层是数据导向的枚举分发节点树。
+NES 是用 Rust 编写的 2D 引擎，以场景树、渲染命令和契约测试为核心。渲染后端通过手写 C ABI 动态加载 wgpu-native。引擎核心不依赖第三方 crate，媒体解码与 JavaScript 扩展通过独立适配层接入。
 
-## Crate 地图（单向依赖链，守卫 G1~G11 钉死）
+## 在 Linux 上运行 YouZiPet
+
+[YouZiPet Linux](youzipet-linux/README.md) 直接使用 NES 渲染接口，无需 Godot。需要带合成器的 X11 或 XWayland、Rust/Cargo、X11/Xrender/Xext 开发库、Python 3、Pillow 和 wgpu-native 29.0.1.1。
+
+在 NES 仓库根目录执行，替换动态库和 [YouziPet](https://github.com/silicon0725-dev/YouziPet) 本地目录的绝对路径：
+
+```bash
+cargo build --release --locked --manifest-path youzipet-linux/Cargo.toml
+NES_RENDER_WGPU_LIB=/absolute/path/libwgpu_native.so python3 youzipet-linux/launch.py /absolute/path/YouziPet
+```
+
+素材目录应包含 `data/character_catalog.json` 和 `assets/parts/`。NES 不附带角色素材，请遵守原作者的授权要求。换装、托盘、省电与面捕配置见[使用说明](youzipet-linux/README.md)，功能差异见[移植进度](youzipet-linux/PORTING-STATUS.md)。
+
+## Crate 地图（G1–G15）
 
 ```text
 nes-asset ──▶ nes-scene ──▶ nes-render-extract ──▶ nes-render-api ──▶ nes-render-wgpu
@@ -18,27 +29,25 @@ nes-asset ──▶ nes-scene ──▶ nes-render-extract ──▶ nes-render-
 | `nes-scene` | 场景树（延迟结构变更 + 命令缓冲）、schema 属性、tick 生命周期（enter/ready/process、暂停/时间缩放）、RON 序列化（含子场景嵌套与实例级覆盖） |
 | `nes-render-extract` | 语义 -> 渲染物的唯一翻译点（每帧提取，方案 D） |
 | `nes-render-api` | 渲染命令契约（RenderServer trait、DrawKey 全序、I1~I10 不变量） |
-| `nes-render-wgpu` | wgpu-native 后端：图集/注册表/精灵管线/文本/控件 + Win32 窗口与 Surface（手写 FFI） |
+| `nes-render-wgpu` | wgpu-native 后端：图集/注册表/精灵管线/文本/控件 + Win32 / X11 窗口与 Surface（手写 FFI） |
 | `nes-runtime` | 组装层：场景树 + 磁盘资产驱动整条帧循环（离屏与窗口共用一条绘制路径） |
+| `nes-audio` | 离线混音与 WAV 解码；实时设备使用 Windows waveOut，其他平台打开设备返回 `NoDevice` |
+| `nes-media` | 图像、音频与视频解码 |
+| `nes-extension-api` / `nes-extension-js` | 扩展契约与 QuickJS 后端 |
 
 ## 验证
 
 ```bash
-# 依赖方向守卫（11 条规则）
-python check_dependency_direction.py
-
-# 六 crate 测试（GPU 用例在无 DLL 环境自动跳过）
-cd nes-asset  && cargo test   # 34
-cd nes-scene  && cargo test   # 202
-cd nes-render-extract && cargo test  # 42
-cd nes-render-api    && cargo test  # 44
-cd nes-render-wgpu   && cargo test  # 89
-cd nes-runtime && cargo test        # 54
-
-cargo clippy --all-targets   # 各 crate 零警告
+# 从仓库根目录运行，各 crate 有独立工作区
+python3 check_dependency_direction.py
+for crate in nes-asset nes-scene nes-render-api nes-render-extract nes-render-wgpu nes-audio nes-media nes-extension-api nes-extension-js nes-runtime; do
+    cargo test --locked --manifest-path "$crate/Cargo.toml" || exit 1
+done
 ```
 
-## 演示
+GPU 测试需要匹配的动态库。Linux 桌宠可另行执行 `cargo test --locked --manifest-path youzipet-linux/Cargo.toml`。场景树的[结构回归测试](nes-scene/tests/tree_mutations.rs)覆盖重复挂载、按索引插入和退出回调。
+
+## 演示（Windows）
 
 ```bash
 cd nes-runtime
@@ -48,7 +57,7 @@ cargo run --example first_game        # 首个真实游戏 Dodge（方向键走�
 cargo run --example dungeon_game      # 移植压力测试 Mini Dungeon（走位+射击+拾取+门）
 cargo run --example editor_shell      # Editor Shell（S9-3b：层级/检查器/视口/选择/undo）
 cargo build -p nes-runtime --release --bin nes   # headless CLI
-./nes-runtime/target/release/nes.exe --headless scene.ron --frames 300   # 逐帧状态哈希（确定性）
+./target/release/nes.exe --headless scene.ron --frames 300   # 逐帧状态哈希（确定性）
 cargo run --example scene_disk         # 磁盘场景 -> 渲染 -> 回存
 cargo run --example subscene_reload    # 子场景热重载（改文件 -> 整树重载）
 ```

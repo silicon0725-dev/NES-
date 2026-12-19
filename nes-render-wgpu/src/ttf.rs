@@ -158,11 +158,11 @@ struct ContourPoint {
 
 /// TrueType 字体 / 字体集合（TTC）的第一个字体的子集解析结果。
 ///
-/// 内部用 `Arc<[u8]>` **拥有**整份字体数据：`parse` 时一次拷贝，
-/// 之后所有表内读数都指向自己，[`TtfFont`] 可随意 `Clone` / 跨线程共享。
+/// 内部用 `Arc<Vec<u8>>` 拥有字体缓冲区。`parse` 复制一次，
+/// `parse_owned` 接管已有缓冲区。表内读数使用这份数据，克隆字体可跨线程共享。
 #[derive(Clone)]
 pub struct TtfFont {
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
     /// `head.unitsPerEm`。
     units_per_em: u16,
     /// `head.indexToLocFormat`（0 = short，1 = long）。
@@ -241,10 +241,18 @@ struct TableRecord {
 impl TtfFont {
     /// 解析一份 TrueType 字体数据（`.ttf` 或 `.ttc`）。
     ///
-    /// 数据被**拷贝**进内部的 `Arc<[u8]>`（[`TtfFont`] 拥有数据、可 Clone）。
-    /// TTC 集合只取第一个字体；必需表缺失、魔数不对、表内越界一律报错，
-    /// 不做任何静默兜底。
+    /// 数据被拷贝一次并由字体拥有，克隆字体共享同一份字节。
+    /// 已有 `Vec<u8>` 的调用方可以使用 [`Self::parse_owned`] 移交缓冲区。
+    /// TTC 集合只取第一个字体，必需表缺失、魔数不对、表内越界均报错。
     pub fn parse(data: &[u8]) -> Result<Self, TtfError> {
+        Self::parse_owned(data.to_vec())
+    }
+
+    /// 解析并接管字体缓冲区，保留其分配与容量，不复制字体字节。
+    ///
+    /// 校验规则与 [`Self::parse`] 相同，克隆字体会共享缓冲区。
+    pub fn parse_owned(bytes: Vec<u8>) -> Result<Self, TtfError> {
+        let data = bytes.as_slice();
         // ---- sfnt 头：单字体或 TTC 集合，定位第一个字体的表目录 ----
         if data.len() < 12 {
             return Err(TtfError::BadOffset { pos: data.len() });
@@ -262,7 +270,9 @@ impl TtfFont {
         } else if version == u32::from_be_bytes(*b"OTTO") {
             return Err(TtfError::Unsupported("OTTO/CFF 轮廓（本子集只认 glyf）"));
         } else if version == u32::from_be_bytes(*b"true") {
-            return Err(TtfError::Unsupported("Apple 'true' 头（本子集只认 0x00010000）"));
+            return Err(TtfError::Unsupported(
+                "Apple 'true' 头（本子集只认 0x00010000）",
+            ));
         } else {
             return Err(TtfError::BadMagic);
         };
@@ -270,9 +280,7 @@ impl TtfFont {
         // ---- 表目录 ----
         let num_tables = u16_at(data, dir_base + 4)?;
         if num_tables == 0 || num_tables > 4096 {
-            return Err(TtfError::BadOffset {
-                pos: dir_base + 4,
-            });
+            return Err(TtfError::BadOffset { pos: dir_base + 4 });
         }
         let mut records = Vec::with_capacity(usize::from(num_tables));
         for i in 0..usize::from(num_tables) {
@@ -281,10 +289,17 @@ impl TtfFont {
             tag.copy_from_slice(data.get(pos..pos + 4).ok_or(TtfError::BadOffset { pos })?);
             let offset = u32_at(data, pos + 8)? as usize;
             let length = u32_at(data, pos + 12)? as usize;
-            if offset.checked_add(length).map_or(true, |end| end > data.len()) {
+            if offset
+                .checked_add(length)
+                .map_or(true, |end| end > data.len())
+            {
                 return Err(TtfError::BadOffset { pos });
             }
-            records.push(TableRecord { tag, offset, length });
+            records.push(TableRecord {
+                tag,
+                offset,
+                length,
+            });
         }
 
         let table = |name: [u8; 4]| -> Result<TableRecord, TtfError> {
@@ -293,9 +308,7 @@ impl TtfFont {
                 .copied()
                 .find(|r| r.tag == name)
                 .ok_or_else(|| {
-                    TtfError::MissingTable(
-                        std::str::from_utf8(&name).unwrap_or("????").to_string(),
-                    )
+                    TtfError::MissingTable(std::str::from_utf8(&name).unwrap_or("????").to_string())
                 })
         };
 
@@ -357,7 +370,7 @@ impl TtfFont {
         let cmap_segs = parse_cmap_format4(data, table(*b"cmap")?)?;
 
         Ok(Self {
-            data: Arc::from(data.to_vec().into_boxed_slice()),
+            data: Arc::new(bytes),
             units_per_em,
             index_to_loc_format,
             head_bbox,
@@ -521,24 +534,43 @@ impl TtfFont {
         // 4*255/16=63（S12-10 实测抓到的缺陷）。
         let mut acc = vec![0u32; width as usize * height as usize];
         let mut crossings: Vec<(f32, i32)> = Vec::new();
+        // Transform each edge once. Conservative subrow buckets use expanded bounds;
+        // the original half-open crossing predicate below remains authoritative.
+        let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let mut active_edges = vec![Vec::<usize>::new(); sh];
+        for line in &polylines {
+            let n = line.len();
+            for i in 0..n {
+                let (x1, y1) = line[i];
+                let (x2, y2) = line[(i + 1) % n];
+                let edge = (
+                    x1 * scale - rx0,
+                    -y1 * scale - ry0,
+                    x2 * scale - rx0,
+                    -y2 * scale - ry0,
+                );
+                let edge_id = edges.len();
+                edges.push(edge);
+                let min_y = edge.1.min(edge.3);
+                let max_y = edge.1.max(edge.3);
+                let first = ((min_y * 4.0).floor() as isize - 2).max(0) as usize;
+                let end = ((max_y * 4.0).ceil() as isize + 2).clamp(0, sh as isize) as usize;
+                for row in first.min(sh)..end {
+                    active_edges[row].push(edge_id);
+                }
+            }
+        }
         for sub_row in 0..sh {
             let sy = (sub_row as f32 + 0.5) / 4.0;
             crossings.clear();
-            for line in &polylines {
-                // 折线闭合成环：最后一点隐式连回第一点。
-                let n = line.len();
-                for i in 0..n {
-                    let (x1, y1) = line[i];
-                    let (x2, y2) = line[(i + 1) % n];
-                    let (sx1, sy1) = (x1 * scale - rx0, -y1 * scale - ry0);
-                    let (sx2, sy2) = (x2 * scale - rx0, -y2 * scale - ry0);
-                    // 半开区间 [min, max)：顶点处恰好一次计数。
-                    if (sy1 <= sy) != (sy2 <= sy) {
-                        let t = (sy - sy1) / (sy2 - sy1);
-                        let x = sx1 + t * (sx2 - sx1);
-                        let dir = if sy2 > sy1 { 1 } else { -1 };
-                        crossings.push((x, dir));
-                    }
+            for &edge_id in &active_edges[sub_row] {
+                let (sx1, sy1, sx2, sy2) = edges[edge_id];
+                // 半开区间 [min, max)：顶点处恰好一次计数。
+                if (sy1 <= sy) != (sy2 <= sy) {
+                    let t = (sy - sy1) / (sy2 - sy1);
+                    let x = sx1 + t * (sx2 - sx1);
+                    let dir = if sy2 > sy1 { 1 } else { -1 };
+                    crossings.push((x, dir));
                 }
             }
             if crossings.is_empty() {
@@ -595,22 +627,31 @@ impl TtfFont {
     /// `hmtx` advance（font unit）。超界字形重复最后一个 advance。
     fn hmtx_advance(&self, gid: u16) -> Result<f32, TtfError> {
         if gid >= self.num_glyphs {
-            return Err(TtfError::BadOffset { pos: usize::from(gid) });
+            return Err(TtfError::BadOffset {
+                pos: usize::from(gid),
+            });
         }
         let idx = gid.min(self.num_h_metrics - 1);
-        Ok(f32::from(u16_at(&self.data, self.hmtx.0 + usize::from(idx) * 4)?))
+        Ok(f32::from(u16_at(
+            &self.data,
+            self.hmtx.0 + usize::from(idx) * 4,
+        )?))
     }
 
     /// `hmtx` lsb（font unit）。超界字形读 lsb 数组。
     fn hmtx_lsb(&self, gid: u16) -> Result<f32, TtfError> {
         if gid >= self.num_glyphs {
-            return Err(TtfError::BadOffset { pos: usize::from(gid) });
+            return Err(TtfError::BadOffset {
+                pos: usize::from(gid),
+            });
         }
         let g = usize::from(gid);
         if g < usize::from(self.num_h_metrics) {
             Ok(f32::from(i16_at(&self.data, self.hmtx.0 + g * 4 + 2)?))
         } else {
-            let pos = self.hmtx.0 + usize::from(self.num_h_metrics) * 4 + (g - usize::from(self.num_h_metrics)) * 2;
+            let pos = self.hmtx.0
+                + usize::from(self.num_h_metrics) * 4
+                + (g - usize::from(self.num_h_metrics)) * 2;
             if pos + 2 > self.hmtx.1 {
                 return Err(TtfError::BadOffset { pos });
             }
@@ -621,7 +662,9 @@ impl TtfFont {
     /// `loca` 定位的字形字节区间（已钳到 `glyf` 表内；空字形返回空区间）。
     fn glyph_range(&self, gid: u16) -> Result<std::ops::Range<usize>, TtfError> {
         if gid >= self.num_glyphs {
-            return Err(TtfError::BadOffset { pos: usize::from(gid) });
+            return Err(TtfError::BadOffset {
+                pos: usize::from(gid),
+            });
         }
         let g = usize::from(gid);
         let entry = if self.index_to_loc_format == 0 { 2 } else { 4 };
@@ -712,7 +755,11 @@ impl TtfFont {
                 // X_SHORT：1 字节增量，X_SAME_OR_POSITIVE（0x10）裁决符号 ——
                 // 清位即**负值**（-d，不是 d-256：那是把"无符号字节当补码"
                 // 的错误换算，SimHei 实测抓到 —— 见 S12-11 集成报告）。
-                x += if flag & 0x10 != 0 { d as i32 } else { -(d as i32) };
+                x += if flag & 0x10 != 0 {
+                    d as i32
+                } else {
+                    -(d as i32)
+                };
             } else if flag & 0x10 == 0 {
                 x += i32::from(i16_at(data, p)?);
                 p += 2;
@@ -726,7 +773,11 @@ impl TtfFont {
                 let d = u32::from(u8_at(data, p)?);
                 p += 1;
                 // Y_SHORT：同 x 口径（Y_SAME_OR_POSITIVE = 0x20 清位即负值）。
-                y += if flag & 0x20 != 0 { d as i32 } else { -(d as i32) };
+                y += if flag & 0x20 != 0 {
+                    d as i32
+                } else {
+                    -(d as i32)
+                };
             } else if flag & 0x20 == 0 {
                 y += i32::from(i16_at(data, p)?);
                 p += 2;
@@ -748,8 +799,16 @@ impl TtfFont {
                     return Err(TtfError::BadOffset { pos: p });
                 }
                 points.push(ContourPoint {
-                    x: if xs[idx] == i32::MAX { f32::MAX } else { xs[idx] as f32 },
-                    y: if ys[idx] == i32::MAX { f32::MAX } else { ys[idx] as f32 },
+                    x: if xs[idx] == i32::MAX {
+                        f32::MAX
+                    } else {
+                        xs[idx] as f32
+                    },
+                    y: if ys[idx] == i32::MAX {
+                        f32::MAX
+                    } else {
+                        ys[idx] as f32
+                    },
                     on_curve: flags[idx] & 0x01 != 0,
                 });
                 idx += 1;
@@ -858,19 +917,20 @@ fn parse_cmap_format4(data: &[u8], cmap: TableRecord) -> Result<Vec<CmapSegment>
         let platform = u16_at(data, pos)?;
         let encoding = u16_at(data, pos + 2)?;
         let offset = u32_at(data, pos + 4)? as usize;
-        if base.checked_add(offset).map_or(true, |abs| abs >= data.len()) {
+        if base
+            .checked_add(offset)
+            .map_or(true, |abs| abs >= data.len())
+        {
             return Err(TtfError::BadOffset { pos });
         }
         candidates.push((platform, encoding, base + offset));
     }
-    candidates.sort_by_key(|&(platform, encoding, _)| {
-        match (platform, encoding) {
-            (3, 1) => 0,
-            (3, 0) => 1,
-            (0, _) => 2,
-            (3, _) => 3,
-            _ => 4,
-        }
+    candidates.sort_by_key(|&(platform, encoding, _)| match (platform, encoding) {
+        (3, 1) => 0,
+        (3, 0) => 1,
+        (0, _) => 2,
+        (3, _) => 3,
+        _ => 4,
     });
 
     for &(_, _, sub) in &candidates {
@@ -903,7 +963,9 @@ fn parse_cmap_format4(data: &[u8], cmap: TableRecord) -> Result<Vec<CmapSegment>
                 range_base: range_base + i * 2,
             };
             if seg.start > seg.end {
-                return Err(TtfError::BadOffset { pos: start_base + i * 2 });
+                return Err(TtfError::BadOffset {
+                    pos: start_base + i * 2,
+                });
             }
             segs.push(seg);
         }
@@ -946,7 +1008,11 @@ fn flatten_contour(points: &[ContourPoint]) -> Vec<(f32, f32)> {
 
     // 旋转到以一个 on-curve 点开头。
     let k = points.iter().position(|p| p.on_curve).unwrap_or(0);
-    let pts: Vec<ContourPoint> = points[k..].iter().chain(points[..k].iter()).copied().collect();
+    let pts: Vec<ContourPoint> = points[k..]
+        .iter()
+        .chain(points[..k].iter())
+        .copied()
+        .collect();
 
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(n * 2);
     let mut prev = (pts[0].x, pts[0].y);
@@ -1136,7 +1202,7 @@ mod tests {
         glyph3.extend_from_slice(&30i16.to_be_bytes()); // yMax
         glyph3.extend_from_slice(&3u16.to_be_bytes()); // endPts = [3]
         glyph3.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
-        // flags：on+x短+/y短+ | on+x短-/y同 | on+x同/y短- | on+x短+/y同
+                                                       // flags：on+x短+/y短+ | on+x短-/y同 | on+x同/y短- | on+x短+/y同
         glyph3.extend_from_slice(&[0x37, 0x23, 0x15, 0x33]);
         for d in [30i16, -60, 60] {
             glyph3.extend_from_slice(&(d.unsigned_abs() as u8).to_be_bytes()); // x 1 字节
@@ -1243,7 +1309,7 @@ mod tests {
         assert_eq!(m.descent, -2.0);
         assert_eq!(m.line_height, 10.0);
         assert_eq!(font.advance(1, 10.0).expect("advance"), 5.0); // 500 * 10/1000
-        // 超出 numberOfHMetrics 的兜底路径由真实字体测试覆盖，这里验证越界报错。
+                                                                  // 超出 numberOfHMetrics 的兜底路径由真实字体测试覆盖，这里验证越界报错。
         assert_eq!(
             font.advance(9, 10.0),
             Err(TtfError::BadOffset { pos: 9 }),
@@ -1296,6 +1362,182 @@ mod tests {
         assert!(bm.advance > 0.0, "空字形也必须推进笔位");
     }
 
+    // Deliberately slow pre-optimization rasterizer retained as an exact oracle.
+    fn old_reference(font: &TtfFont, gid: u16, px: f32) -> GlyphBitmap {
+        let scale = font.scale(px).unwrap();
+        let advance = font.hmtx_advance(gid).unwrap() * scale;
+        let contours = font.glyph_contours(gid, 0).unwrap();
+        let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for contour in &contours {
+            let line = flatten_contour(contour);
+            if line.len() < 2 {
+                continue;
+            }
+            for &(x, y) in &line {
+                let (rx, ry) = (x * scale, -y * scale);
+                min_x = min_x.min(rx);
+                min_y = min_y.min(ry);
+                max_x = max_x.max(rx);
+                max_y = max_y.max(ry);
+            }
+            polylines.push(line);
+        }
+        if polylines.is_empty() {
+            return GlyphBitmap {
+                width: 0,
+                height: 0,
+                coverage: Vec::new(),
+                bearing_x: (font.hmtx_lsb(gid).unwrap() * scale).round() as i32,
+                bearing_y: 0,
+                advance,
+            };
+        }
+        let rx0 = min_x.floor();
+        let ry0 = min_y.floor();
+        let width = (max_x.ceil() - rx0).max(1.0) as u32;
+        let height = (max_y.ceil() - ry0).max(1.0) as u32;
+        let mut acc = vec![0u32; width as usize * height as usize];
+        let mut crossings: Vec<(f32, i32)> = Vec::new();
+        for sub_row in 0..height as usize * 4 {
+            let sy = (sub_row as f32 + 0.5) / 4.0;
+            crossings.clear();
+            for line in &polylines {
+                for i in 0..line.len() {
+                    let (x1, y1) = line[i];
+                    let (x2, y2) = line[(i + 1) % line.len()];
+                    let (sx1, sy1) = (x1 * scale - rx0, -y1 * scale - ry0);
+                    let (sx2, sy2) = (x2 * scale - rx0, -y2 * scale - ry0);
+                    if (sy1 <= sy) != (sy2 <= sy) {
+                        let t = (sy - sy1) / (sy2 - sy1);
+                        crossings.push((sx1 + t * (sx2 - sx1), if sy2 > sy1 { 1 } else { -1 }));
+                    }
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut wind, mut ptr) = (0i32, 0usize);
+            for col in 0..width {
+                let mut inside = 0u32;
+                for sub in 0..4u32 {
+                    let sx = col as f32 + (sub as f32 + 0.5) / 4.0;
+                    while ptr < crossings.len() && crossings[ptr].0 < sx {
+                        wind += crossings[ptr].1;
+                        ptr += 1;
+                    }
+                    if wind != 0 {
+                        inside += 1;
+                    }
+                }
+                acc[sub_row / 4 * width as usize + col as usize] += inside;
+            }
+        }
+        GlyphBitmap {
+            width,
+            height,
+            coverage: acc
+                .iter()
+                .map(|&n| ((n.min(16) * 255) / 16) as u8)
+                .collect(),
+            bearing_x: rx0 as i32,
+            bearing_y: -(ry0 as i32),
+            advance,
+        }
+    }
+
+    #[test]
+    fn optimized_raster_matches_old_reference_exactly() {
+        let synthetic = TtfFont::parse(&build_minimal_font()).unwrap();
+        for gid in 0..synthetic.num_glyphs() {
+            for px in [7.0, 16.0, 31.5] {
+                assert_eq!(
+                    synthetic.rasterize(gid, px).unwrap(),
+                    old_reference(&synthetic, gid, px),
+                    "synthetic gid={gid} px={px}"
+                );
+            }
+        }
+        let path = "/usr/share/fonts/truetype/arphic/ukai.ttc";
+        if let Ok(bytes) = std::fs::read(path) {
+            let font = TtfFont::parse(&bytes).expect("ukai.ttc parses");
+            let cases: Vec<_> = ['A', 'g', 'W', '中', '文', '字', '体', '你', '好']
+                .into_iter()
+                .filter_map(|ch| font.glyph_index(ch).map(|gid| (ch, gid)))
+                .flat_map(|(ch, gid)| [10.0, 16.0, 24.0, 32.0].map(move |px| (ch, gid, px)))
+                .collect();
+            let buttons: Vec<_> = ['中', '文', '字', '体', '你', '好']
+                .into_iter()
+                .filter_map(|ch| font.glyph_index(ch).map(|gid| (ch, gid)))
+                .collect();
+            let start_old = std::time::Instant::now();
+            for _ in 0..20 {
+                for &(_, gid) in &buttons {
+                    std::hint::black_box(old_reference(&font, gid, 16.0));
+                }
+            }
+            let old_buttons = start_old.elapsed();
+            let start_new = std::time::Instant::now();
+            for _ in 0..20 {
+                for &(_, gid) in &buttons {
+                    std::hint::black_box(font.rasterize(gid, 16.0).unwrap());
+                }
+            }
+            let new_buttons = start_new.elapsed();
+            eprintln!("ukai six-CJK release timing (16px, x20): old={old_buttons:?}; optimized={new_buttons:?}");
+            for &(ch, gid, px) in &cases {
+                assert_eq!(
+                    font.rasterize(gid, px).unwrap(),
+                    old_reference(&font, gid, px),
+                    "ukai glyph={ch:?} gid={gid} px={px}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn owned_parse_reuses_allocation_and_survives_original_drop() {
+        let mut bytes = build_minimal_font();
+        bytes.reserve(4096);
+        let pointer = bytes.as_ptr();
+        let capacity = bytes.capacity();
+        let reference = TtfFont::parse(&bytes).unwrap();
+        assert_ne!(reference.data.as_ptr(), pointer);
+        let owned = TtfFont::parse_owned(bytes).unwrap();
+        assert_eq!(owned.data.as_ptr(), pointer);
+        assert_eq!(owned.data.capacity(), capacity);
+        let clone = owned.clone();
+        assert!(Arc::ptr_eq(&owned.data, &clone.data));
+        drop(owned);
+        for gid in 0..reference.num_glyphs() {
+            for px in [7.0, 16.0, 31.5] {
+                assert_eq!(clone.advance(gid, px), reference.advance(gid, px));
+                assert_eq!(clone.rasterize(gid, px), reference.rasterize(gid, px));
+            }
+        }
+    }
+
+    #[test]
+    fn owned_and_borrowed_parse_reject_the_same_invalid_data() {
+        let valid = build_minimal_font();
+        let mut cases = vec![Vec::new(), vec![0; 12]];
+        for end in 0..valid.len() {
+            cases.push(valid[..end].to_vec());
+        }
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = 0xAB;
+        cases.push(bad_magic);
+        let mut missing_head = valid;
+        missing_head[12 + 2 * 16..12 + 2 * 16 + 4].copy_from_slice(b"xxxx");
+        cases.push(missing_head);
+        for bytes in cases {
+            let expected = TtfFont::parse(&bytes).err().expect("invalid fixture");
+            assert_eq!(TtfFont::parse_owned(bytes).err(), Some(expected));
+        }
+    }
+
     #[test]
     fn bad_magic_and_missing_table() {
         let mut font = build_minimal_font();
@@ -1304,12 +1546,9 @@ mod tests {
             Err(TtfError::BadOffset { .. })
         ));
         font[0] = 0xAB;
-        assert!(matches!(
-            TtfFont::parse(&font),
-            Err(TtfError::BadMagic)
-        ));
+        assert!(matches!(TtfFont::parse(&font), Err(TtfError::BadMagic)));
         font[0] = 0x00; // 恢复 sfnt 魔数，进入 MissingTable 分支
-        // 表目录从 12 字节起，'head' 是升序第 3 条：篡改标签 -> MissingTable。
+                        // 表目录从 12 字节起，'head' 是升序第 3 条：篡改标签 -> MissingTable。
         let head_tag = 12 + 2 * 16;
         font[head_tag..head_tag + 4].copy_from_slice(b"xxxx");
         assert!(matches!(

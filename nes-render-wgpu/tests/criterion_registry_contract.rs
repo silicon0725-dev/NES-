@@ -29,8 +29,7 @@ const ORANGE: [u8; 4] = [255, 128, 0, 255];
 
 fn gpu_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK
-        .get_or_init(|| Mutex::new(()))
+    LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -65,7 +64,12 @@ fn flush(consumer: &mut CommandConsumer, server: &mut WgpuRenderServer) -> Frame
     consumer.consume(&commands).expect("消费一帧")
 }
 
-fn sprite_at(server: &mut WgpuRenderServer, slot: u32, x: f32, y: f32) -> nes_render_api::ItemHandle {
+fn sprite_at(
+    server: &mut WgpuRenderServer,
+    slot: u32,
+    x: f32,
+    y: f32,
+) -> nes_render_api::ItemHandle {
     let handle = server.create_item(RenderAssetKey::from_parts(slot, 1));
     server.set_transform(handle, Affine2::translation(x, y));
     handle
@@ -134,10 +138,20 @@ fn t_reg_01_key_isolation() {
     let (_guard, consumer) = open_canvas();
     let Some(mut consumer) = consumer else { return };
     consumer
-        .register_texture(RenderAssetKey::from_parts(16, 1), 16, 16, &solid(16, 16, CYAN))
+        .register_texture(
+            RenderAssetKey::from_parts(16, 1),
+            16,
+            16,
+            &solid(16, 16, CYAN),
+        )
         .expect("注册青");
     consumer
-        .register_texture(RenderAssetKey::from_parts(32, 1), 16, 16, &solid(16, 16, ORANGE))
+        .register_texture(
+            RenderAssetKey::from_parts(32, 1),
+            16,
+            16,
+            &solid(16, 16, ORANGE),
+        )
         .expect("注册橙");
     let mut server = WgpuRenderServer::new();
     sprite_at(&mut server, 16, 0.0, 0.0);
@@ -187,7 +201,9 @@ fn t_reg_03_overwrite_resizes() {
         wide.extend_from_slice(&[[255u8, 0, 0, 255]; 16].concat());
         wide.extend_from_slice(&[[0u8, 0, 255, 255]; 16].concat());
     }
-    consumer.register_texture(key, 32, 8, &wide).expect("覆写 32x8");
+    consumer
+        .register_texture(key, 32, 8, &wide)
+        .expect("覆写 32x8");
 
     let mut server = WgpuRenderServer::new();
     sprite_at(&mut server, 16, 0.0, 0.0);
@@ -273,10 +289,13 @@ fn t_reg_05_double_growth() {
 fn t_reg_06_nil_key_rejected() {
     let (_guard, consumer) = open_canvas();
     let Some(mut consumer) = consumer else { return };
-    assert!(matches!(
-        consumer.register_texture(RenderAssetKey::NIL, 16, 16, &solid(16, 16, CYAN)),
-        Err(BackendError::ConfigMismatch(_))
-    ), "NIL 键拒绝");
+    assert!(
+        matches!(
+            consumer.register_texture(RenderAssetKey::NIL, 16, 16, &solid(16, 16, CYAN)),
+            Err(BackendError::ConfigMismatch(_))
+        ),
+        "NIL 键拒绝"
+    );
     assert!(consumer.registry().is_empty(), "被拒注册不留痕");
     assert_eq!(consumer.registry().layer_of(RenderAssetKey::NIL), None);
 }
@@ -288,11 +307,18 @@ fn t_reg_07_font_and_textures_coexist() {
     let (_guard, consumer) = open_canvas();
     let Some(mut consumer) = consumer else { return };
     let (params, sheet) = font_sheet();
-    consumer.set_default_font(params, &sheet).expect("字体（瓦片 0）");
+    consumer
+        .set_default_font(params, &sheet)
+        .expect("字体（瓦片 0）");
     for i in 0..5u32 {
         let key = RenderAssetKey::from_parts(16 * (i + 10), 1);
         consumer
-            .register_texture(key, 16, 16, &solid(16, 16, [i as u8 * 40, 255 - i as u8 * 40, 128, 255]))
+            .register_texture(
+                key,
+                16,
+                16,
+                &solid(16, 16, [i as u8 * 40, 255 - i as u8 * 40, 128, 255]),
+            )
             .expect("注册精灵纹理");
     }
     assert_eq!(consumer.registry().len(), 6, "字体 + 5 张 -> 已扩容");
@@ -304,7 +330,11 @@ fn t_reg_07_font_and_textures_coexist() {
     sprite_at(&mut server, 160, 48.0, 0.0);
     let outcome = flush(&mut consumer, &mut server);
     let image = &outcome.image;
-    assert_eq!(image.pixel(0, 0), Some(char_color(b'A' as u32)), "字形不受精灵纹理干扰");
+    assert_eq!(
+        image.pixel(0, 0),
+        Some(char_color(b'A' as u32)),
+        "字形不受精灵纹理干扰"
+    );
     assert_eq!(image.pixel(16, 0), Some(char_color(b'B' as u32)));
     assert_eq!(
         image.pixel(52, 4),
@@ -320,7 +350,12 @@ fn t_reg_08_unregistered_falls_back_to_atlas() {
     let Some(mut consumer) = consumer else { return };
     // 只注册键 32；键 16 从未注册 -> 走内建格 0（红 + 眼）。
     consumer
-        .register_texture(RenderAssetKey::from_parts(32, 1), 16, 16, &solid(16, 16, CYAN))
+        .register_texture(
+            RenderAssetKey::from_parts(32, 1),
+            16,
+            16,
+            &solid(16, 16, CYAN),
+        )
         .expect("注册键 32");
     let mut server = WgpuRenderServer::new();
     sprite_at(&mut server, 16, 0.0, 0.0);
@@ -328,7 +363,81 @@ fn t_reg_08_unregistered_falls_back_to_atlas() {
     let outcome = flush(&mut consumer, &mut server);
     assert_eq!(outcome.stats.from_registry, 1, "只有键 32 走注册表");
     let image = &outcome.image;
-    assert_eq!(image.pixel(3, 3), Some(EYE_RGBA), "未注册键 -> 内建图案格（眼睛在局部 (3,3)）");
+    assert_eq!(
+        image.pixel(3, 3),
+        Some(EYE_RGBA),
+        "未注册键 -> 内建图案格（眼睛在局部 (3,3)）"
+    );
     assert_eq!(image.pixel(10, 10), Some(BODY_RGBA));
     assert_eq!(image.pixel(37, 5), Some(CYAN), "已注册键照常");
+}
+
+#[test]
+fn t_reg_09_reserved_capacity_matches_default_pixels_and_still_grows() {
+    let (_guard, consumer) = open_canvas();
+    let Some(mut baseline) = consumer else { return };
+    let ctx = GpuContext::open().expect("GPU context");
+    let target = RenderTarget::with_size(&ctx, 256, 128).unwrap();
+    let atlas = SpriteAtlas::new(&ctx).unwrap();
+    let mut reserved = CommandConsumer::new_with_texture_capacity(ctx, target, atlas, 18).unwrap();
+    assert_eq!(baseline.registry().capacity(), 4);
+    assert_eq!(reserved.registry().capacity(), 64);
+    let mut server = WgpuRenderServer::new();
+    let compare =
+        |left: &mut CommandConsumer, right: &mut CommandConsumer, server: &mut WgpuRenderServer| {
+            let mut camera = Camera2DState::new(Vec2::new(256.0, 128.0));
+            camera.transform = Affine2::translation(128.0, 64.0);
+            server.set_camera(&camera);
+            // Submit once so both consumers receive identical lifecycle commands.
+            let mut commands = Vec::new();
+            server.submit_into(&frame(0), &mut commands);
+            let a = left.consume(&commands).unwrap().image;
+            let b = right.consume(&commands).unwrap().image;
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            let mismatch = a
+                .rgba
+                .chunks_exact(4)
+                .zip(b.rgba.chunks_exact(4))
+                .position(|(left, right)| left != right);
+            assert_eq!(mismatch, None, "reserved and default paths differ");
+            assert_eq!(left.ctx().errors_len(), 0);
+            assert_eq!(right.ctx().errors_len(), 0);
+        };
+    // Include font texture registration in the hint, then cross its boundary.
+    let (params, sheet) = font_sheet();
+    baseline.set_default_font(params, &sheet).unwrap();
+    reserved.set_default_font(params, &sheet).unwrap();
+    for index in 0..65u32 {
+        let key = RenderAssetKey::from_parts(200 + index, 1);
+        let color = [index as u8 * 3, 255 - index as u8 * 2, 37, 255];
+        let bytes = solid(13, 7, color);
+        let left = baseline.register_texture(key, 13, 7, &bytes).unwrap();
+        let right = reserved.register_texture(key, 13, 7, &bytes).unwrap();
+        assert_eq!(left, right);
+        sprite_at(
+            &mut server,
+            200 + index,
+            (index % 16 * 16) as f32,
+            (index / 16 * 16) as f32,
+        );
+        if matches!(index, 2 | 3 | 16 | 62 | 64) {
+            compare(&mut baseline, &mut reserved, &mut server);
+            if index <= 62 {
+                assert_eq!(reserved.registry().capacity(), 64);
+            }
+        }
+    }
+    assert_eq!(reserved.registry().capacity(), 256);
+    // Malformed candidates leave the previous texture and tile untouched.
+    let key = RenderAssetKey::from_parts(200, 1);
+    let tile = reserved.registry().layer_of(key);
+    assert!(reserved.register_texture(key, 13, 7, &[0; 4]).is_err());
+    assert_eq!(reserved.registry().layer_of(key), tile);
+    compare(&mut baseline, &mut reserved, &mut server);
+    let bytes = solid(8, 11, ORANGE);
+    assert_eq!(
+        baseline.register_texture(key, 8, 11, &bytes).unwrap(),
+        reserved.register_texture(key, 8, 11, &bytes).unwrap()
+    );
+    compare(&mut baseline, &mut reserved, &mut server);
 }

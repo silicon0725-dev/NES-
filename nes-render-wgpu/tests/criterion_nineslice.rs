@@ -241,14 +241,7 @@ fn nine_control_on(
     state.fill = fill;
     server.set_rect(h, &state);
     server.set_nine_slice(
-        h,
-        key,
-        margins[0],
-        margins[1],
-        margins[2],
-        margins[3],
-        modulate,
-        tiling,
+        h, key, margins[0], margins[1], margins[2], margins[3], modulate, tiling,
     );
     h
 }
@@ -270,9 +263,21 @@ fn t_9s_01_corners_1to1_edges_stretch() {
     // 四角 1:1：目标 (16..32) 方块逐像素 = 源角块（探针离边界 >= 3px，
     // 邻片过渡不掺样）。目标角块 16px，探针取角内 4.5px 处。
     assert_eq!(image.pixel(20, 20), Some(RED), "左上角 = 源 (4,4)");
-    assert_eq!(image.pixel(17, 17), Some(RED), "左上角贴角点 (1,1) = 源 (1,1)");
-    assert_eq!(image.pixel(100, 20), Some(GREEN), "右上角 = 源右角（水平翻位）");
-    assert_eq!(image.pixel(20, 100), Some(BLUE), "左下角 = 源下角（垂直翻位）");
+    assert_eq!(
+        image.pixel(17, 17),
+        Some(RED),
+        "左上角贴角点 (1,1) = 源 (1,1)"
+    );
+    assert_eq!(
+        image.pixel(100, 20),
+        Some(GREEN),
+        "右上角 = 源右角（水平翻位）"
+    );
+    assert_eq!(
+        image.pixel(20, 100),
+        Some(BLUE),
+        "左下角 = 源下角（垂直翻位）"
+    );
     assert_eq!(image.pixel(100, 100), Some(YELLOW), "右下角 = 源右下角");
 
     // 中心双向拉伸：源中心纯色，任意采样点都同色。
@@ -281,10 +286,26 @@ fn t_9s_01_corners_1to1_edges_stretch() {
     // 上边条（目标 32..96 x 16..32 <- 源 16..32 x 0..16，水平 4x 拉伸、
     // 垂直 1:1）：中点映射源中点列（texel 24 = 白/品红分界右侧），四分
     // 位映射源左半（品红）；同行两探针 = 垂直不拉伸。
-    assert_eq!(image.pixel(64, 20), Some(WHITE), "上边中点 = 源上边条中点列色");
-    assert_eq!(image.pixel(64, 28), Some(WHITE), "上边中点下移 8px 同色（垂直 1:1）");
-    assert_eq!(image.pixel(40, 20), Some(MAGENTA), "上边四分位 = 源左半条色");
-    assert_eq!(image.pixel(88, 20), Some(WHITE), "上边四分之三 = 源右半条色");
+    assert_eq!(
+        image.pixel(64, 20),
+        Some(WHITE),
+        "上边中点 = 源上边条中点列色"
+    );
+    assert_eq!(
+        image.pixel(64, 28),
+        Some(WHITE),
+        "上边中点下移 8px 同色（垂直 1:1）"
+    );
+    assert_eq!(
+        image.pixel(40, 20),
+        Some(MAGENTA),
+        "上边四分位 = 源左半条色"
+    );
+    assert_eq!(
+        image.pixel(88, 20),
+        Some(WHITE),
+        "上边四分之三 = 源右半条色"
+    );
 
     // 左边条（目标 16..32 x 32..96 <- 源 0..16 x 16..32，垂直 4x 拉伸）：
     // 探针行映射源行（上半暗灰 / 下半亮灰）。
@@ -314,8 +335,16 @@ fn t_9s_02_margin_clamp_degenerate() {
 
     // 四角完整：TR/BR 角锚纹理右缘 —— 采到的仍是角色（条纹不进角）。
     assert_eq!(image.pixel(20, 20), Some(RED), "左上角 15x15 内");
-    assert_eq!(image.pixel(40, 20), Some(GREEN), "右上角锚纹理真角（右缘回退切割）");
-    assert_eq!(image.pixel(20, 40), Some(BLUE), "左下角锚纹理真角（下缘回退切割）");
+    assert_eq!(
+        image.pixel(40, 20),
+        Some(GREEN),
+        "右上角锚纹理真角（右缘回退切割）"
+    );
+    assert_eq!(
+        image.pixel(20, 40),
+        Some(BLUE),
+        "左下角锚纹理真角（下缘回退切割）"
+    );
     assert_eq!(image.pixel(40, 40), Some(YELLOW), "右下角锚双缘");
     // 钳制边界衔接：15 分界两侧角块相邻无缝（x=30 仍红、x=31 已绿）。
     assert_eq!(image.pixel(30, 20), Some(RED));
@@ -349,8 +378,16 @@ fn t_9s_03_no_record_is_bit_identical_legacy() {
     let image = &outcome.image;
     // E-1 既有事实：1px 平直边框 + 内部填充。
     assert_eq!(image.pixel(16, 16), Some([0, 255, 0, 255]), "边框像素照旧");
-    assert_eq!(image.pixel(17, 17), Some([200, 10, 10, 255]), "内部填充照旧");
-    assert_eq!(image.pixel(64, 64), Some([200, 10, 10, 255]), "中心填充照旧");
+    assert_eq!(
+        image.pixel(17, 17),
+        Some([200, 10, 10, 255]),
+        "内部填充照旧"
+    );
+    assert_eq!(
+        image.pixel(64, 64),
+        Some([200, 10, 10, 255]),
+        "中心填充照旧"
+    );
 }
 
 /// T-9S-04：同键覆写 / NIL 清除 —— 改边距即改像素（后写者生效）；NIL
@@ -445,15 +482,26 @@ fn t_ns_m_01_modulate_tints_panel_by_fill() {
     nine_control_on(&mut server, gray_key(), 96.0, [16.0; 4], RED, true, false);
     let outcome = flush(&mut consumer, &mut server);
     assert_eq!(outcome.stats.controls, 1);
-    assert_eq!(outcome.stats.drawn, 9, "modulate does not change piece count");
+    assert_eq!(
+        outcome.stats.drawn, 9,
+        "modulate does not change piece count"
+    );
     let modulated: [u8; 4] = [200, 0, 0, 255];
     assert_eq!(
         outcome.image.pixel(64, 64),
         Some(modulated),
         "center = gray x red (200/255 x [1,0,0,1])"
     );
-    assert_eq!(outcome.image.pixel(20, 20), Some(modulated), "corner tinted too");
-    assert_eq!(outcome.image.pixel(64, 20), Some(modulated), "top edge tinted too");
+    assert_eq!(
+        outcome.image.pixel(20, 20),
+        Some(modulated),
+        "corner tinted too"
+    );
+    assert_eq!(
+        outcome.image.pixel(64, 20),
+        Some(modulated),
+        "top edge tinted too"
+    );
 
     // modulate = false 对照：中性白 tint = 纹理原色（纯灰），fill 不参与。
     let mut server = WgpuRenderServer::new();
@@ -483,31 +531,74 @@ fn t_ns_t_01_tiling_keeps_native_columns() {
     // 灰阶 = (k%16)*16（平铺单元 = 声明边距推导的源条原生长度
     // 48-16-16 = 16px）。
     let mut server = WgpuRenderServer::new();
-    nine_control_on(&mut server, ramp_key(), 96.0, [16.0; 4], [0; 4], false, true);
+    nine_control_on(
+        &mut server,
+        ramp_key(),
+        96.0,
+        [16.0; 4],
+        [0; 4],
+        false,
+        true,
+    );
     let outcome = flush(&mut consumer, &mut server);
     assert_eq!(outcome.stats.controls, 1);
     // 实例计数：角 4 + 上/下/左/右条各 4 + 中心 4x4 = 36（拉伸恒 9）。
-    assert_eq!(outcome.stats.drawn, 36, "tiling unfolds at native source size");
+    assert_eq!(
+        outcome.stats.drawn, 36,
+        "tiling unfolds at native source size"
+    );
     assert_eq!(outcome.stats.nines_truncated, 0, "cap not reached");
     let image = &outcome.image;
-    assert_eq!(image.pixel(32, 20), Some([0, 0, 0, 255]), "tile 1 col 0 -> ramp 0");
+    assert_eq!(
+        image.pixel(32, 20),
+        Some([0, 0, 0, 255]),
+        "tile 1 col 0 -> ramp 0"
+    );
     assert_eq!(image.pixel(33, 20), Some([16, 16, 16, 255]), "tile 1 col 1");
-    assert_eq!(image.pixel(47, 20), Some([240, 240, 240, 255]), "tile 1 col 15");
+    assert_eq!(
+        image.pixel(47, 20),
+        Some([240, 240, 240, 255]),
+        "tile 1 col 15"
+    );
     assert_eq!(
         image.pixel(48, 20),
         Some([0, 0, 0, 255]),
         "tile 2 restarts from strip head"
     );
-    assert_eq!(image.pixel(56, 20), Some([128, 128, 128, 255]), "tile 2 col 8");
+    assert_eq!(
+        image.pixel(56, 20),
+        Some([128, 128, 128, 255]),
+        "tile 2 col 8"
+    );
     assert_eq!(image.pixel(64, 20), Some([0, 0, 0, 255]), "tile 3 restarts");
-    assert_eq!(image.pixel(95, 20), Some([240, 240, 240, 255]), "tile 4 last col");
-    assert_eq!(image.pixel(96, 20), Some(GREEN), "corner stays 1:1 (not tiled)");
-    assert_eq!(image.pixel(64, 64), Some(CENTER), "center tiles keep source color");
+    assert_eq!(
+        image.pixel(95, 20),
+        Some([240, 240, 240, 255]),
+        "tile 4 last col"
+    );
+    assert_eq!(
+        image.pixel(96, 20),
+        Some(GREEN),
+        "corner stays 1:1 (not tiled)"
+    );
+    assert_eq!(
+        image.pixel(64, 64),
+        Some(CENTER),
+        "center tiles keep source color"
+    );
 
     // 拉伸对照：同点整条缩放后采样失真（源 16..32 被拉到 64px 长条里），
     // 平铺的原生列色不可复现 —— 这就是平铺开关存在的像素理由。
     let mut server = WgpuRenderServer::new();
-    nine_control_on(&mut server, ramp_key(), 96.0, [16.0; 4], [0; 4], false, false);
+    nine_control_on(
+        &mut server,
+        ramp_key(),
+        96.0,
+        [16.0; 4],
+        [0; 4],
+        false,
+        false,
+    );
     let stretched = flush(&mut consumer, &mut server);
     assert_eq!(stretched.stats.drawn, 9, "stretch mode stays nine pieces");
     assert_ne!(
@@ -520,9 +611,20 @@ fn t_ns_t_01_tiling_keeps_native_columns() {
     // 视觉序截断（左条 256 + 中心 256x256 = 65536 + 右条 256 + 下条 256）
     // —— 诊断计数逐片累加（大面板 x 小平铺单元的触发形态）。
     let mut server = WgpuRenderServer::new();
-    nine_control_on(&mut server, ramp_key(), 4128.0, [16.0; 4], [0; 4], false, true);
+    nine_control_on(
+        &mut server,
+        ramp_key(),
+        4128.0,
+        [16.0; 4],
+        [0; 4],
+        false,
+        true,
+    );
     let outcome = flush(&mut consumer, &mut server);
-    assert_eq!(outcome.stats.controls, 1, "off-target panel still a control entry");
+    assert_eq!(
+        outcome.stats.controls, 1,
+        "off-target panel still a control entry"
+    );
     assert_eq!(
         outcome.stats.drawn,
         4 + 256,
@@ -549,7 +651,10 @@ fn t_ns_t_02_modulate_and_tiling_combined() {
     nine_control_on(&mut server, ramp_key(), 96.0, [16.0; 4], RED, true, true);
     let outcome = flush(&mut consumer, &mut server);
     assert_eq!(outcome.stats.controls, 1);
-    assert_eq!(outcome.stats.drawn, 36, "piece count unchanged when combined");
+    assert_eq!(
+        outcome.stats.drawn, 36,
+        "piece count unchanged when combined"
+    );
     assert_eq!(outcome.stats.nines_truncated, 0);
     let image = &outcome.image;
     // 平铺片灰阶 128 x 红：R = 128x1 = 128、G/B = 128x0 = 0。
@@ -559,8 +664,20 @@ fn t_ns_t_02_modulate_and_tiling_combined() {
         "tiled piece carries the modulate tint"
     );
     // 中心片（源中心 [40,40,60]）x 红。
-    assert_eq!(image.pixel(64, 64), Some([40, 0, 0, 255]), "center tile tinted");
+    assert_eq!(
+        image.pixel(64, 64),
+        Some([40, 0, 0, 255]),
+        "center tile tinted"
+    );
     // 角同受染色：红角 x 红 fill = 原样；绿角 x 红 fill -> R 通道归零。
-    assert_eq!(image.pixel(20, 20), Some(RED), "red corner x red fill unchanged");
-    assert_eq!(image.pixel(100, 20), Some([0, 0, 0, 255]), "green corner x red fill");
+    assert_eq!(
+        image.pixel(20, 20),
+        Some(RED),
+        "red corner x red fill unchanged"
+    );
+    assert_eq!(
+        image.pixel(100, 20),
+        Some([0, 0, 0, 255]),
+        "green corner x red fill"
+    );
 }
