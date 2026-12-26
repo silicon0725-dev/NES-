@@ -11,12 +11,157 @@ from unittest.mock import patch
 
 from preview_youzipet import (appearance_payload, expression_layers, load_appearance,
                               main, manifest_role, outfit_layers, parse_appearance,
-                              save_appearance, tint_rgba, _hair_gradient_rgba,
+                              save_appearance, tint_rgba, linked_side_rgba, _hair_gradient_rgba,
                               _heterochromia_rgba, _item_color_index, _item_color_rgba, write_outfit_bundle)
 from PIL import Image
 
 
 class AppearanceTest(unittest.TestCase):
+    def test_tracked_mouth_overrides_only_one_state_and_keeps_pet_reactions(self):
+        ids = ['l56', 'l57', 'l58', 'l59', 'l60', 'p57_059', 'p57_060', 'p52_069', 'copy']
+        catalog = {'items': [dict(id=k, category='mouth', sprites=[k]) for k in ids],
+                   'sprites': [dict(id=k, itemId=k, order=10) for k in ids], 'palettes': []}
+        copy = catalog['items'][-1]
+        def roles(key, fang=False, live=True):
+            look = dict(selected={'mouth': key}, colors={}, fangEnabled=fang)
+            return {role: sprite['id'] for sprite, *_, role in expression_layers(
+                catalog, look, tracked_mouth=live)}
+        self.assertEqual(roles('l59', live=False), {'open_mouth': 'l56', 'wow_mouth': 'l57'})
+        for key, closed, opened in [('l59', 'l57', 'l59'), ('l60', 'p57_059', 'l60'),
+                                    ('p57_059', 'p57_059', 'p57_060'), ('copy', 'copy', 'l56')]:
+            self.assertEqual(roles(key), dict(open_mouth='l56', wow_mouth='l57',
+                                              tracked_closed=closed, tracked_open=opened))
+        copy['sourceTemplate'] = 'l59'
+        self.assertEqual(roles('copy')['tracked_open'], 'copy')
+        self.assertEqual(roles('copy')['tracked_closed'], 'l57')
+        copy['mouthOpen'] = 'p52_069'
+        self.assertEqual(roles('copy')['tracked_closed'], 'copy')
+        self.assertEqual(roles('copy')['tracked_open'], 'p52_069')
+        self.assertEqual(roles('l58', fang=True)['tracked_open'], 'p52_069')
+
+    def test_dominant_color_merges_alpha_and_respects_scan_order(self):
+        from preview_youzipet import dominant_opaque_color
+        a, b = (20, 30, 40), (50, 60, 70)
+        image = Image.new('RGBA', (5, 1))
+        self.assertIsNone(dominant_opaque_color(image))
+        image.putdata([a + (241,), b + (255,), b + (255,), a + (250,), a + (240,)])
+        self.assertEqual(dominant_opaque_color(image), b)
+        image.putpixel((4, 0), a + (255,))
+        self.assertEqual(dominant_opaque_color(image), a)
+        varied = Image.new('RGBA', (8194, 1))
+        varied.putdata([(i >> 8, i & 255, 0, 255) for i in range(8193)] + [(32, 0, 0, 241)])
+        self.assertEqual(dominant_opaque_color(varied), (32, 0, 0))
+
+    def test_two_editors_append_without_reassigning_saved_color_indexes(self):
+        from preview_youzipet import load_free_colors, register_free_color
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / 'appearance.json'
+            first, second = [{'color': ''}], [{'color': ''}]
+            self.assertEqual(register_free_color(first, saved, '#ab1234'), 1)
+            self.assertEqual(register_free_color(second, saved, '#cd5678'), 2)
+            self.assertEqual(register_free_color(first, saved, '#cd5678'), 2)
+            self.assertEqual(first, second)
+            restored = [{'color': ''}]
+            load_free_colors(restored, saved)
+            self.assertEqual(restored, first)
+            path = saved.with_name('wardrobe-colors.json')
+            for changed in ('["#ffffff"]', '[invalid'):
+                path.write_text(changed)
+                with self.assertRaises(OSError):
+                    register_free_color(first, saved, '#111111')
+                self.assertEqual(path.read_text(), changed)
+                self.assertEqual(first, second)
+
+    def test_free_rgb_registration_is_ordered_deduplicated_and_atomic(self):
+        from preview_youzipet import load_free_colors, register_free_color
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / 'appearance.json'
+            colors = saved.with_name('wardrobe-colors.json')
+            palette = [{'color': ''}, {'color': '#AABBCC'}]
+            for invalid in [None, 42, '#fff', '112233', '#123456 ', '#xx1234']:
+                self.assertEqual(register_free_color(palette, saved, invalid), 0)
+            self.assertEqual(register_free_color(palette, saved, '#aabbcc'), 1)
+            self.assertFalse(colors.exists())
+            colors.write_text(json.dumps(['#AABBCC', '#0102FF', None, '#0102ff', '#112233']))
+            load_free_colors(palette, saved)
+            load_free_colors(palette, saved)
+            self.assertEqual([p['color'] for p in palette], ['', '#AABBCC', '#0102ff', '#112233'])
+            before = colors.read_bytes()
+            with patch('pathlib.Path.replace', side_effect=OSError('full')):
+                with self.assertRaises(OSError):
+                    register_free_color(palette, saved, '#ffeedd')
+            self.assertEqual(len(palette), 4)
+            self.assertEqual(colors.read_bytes(), before)
+            self.assertEqual(register_free_color(palette, saved, '#FFEEDD'), 4)
+            self.assertEqual(json.loads(colors.read_text()), ['#0102ff', '#112233', '#ffeedd'])
+            self.assertFalse(saved.exists())
+
+    def test_linked_shading_reuses_pixels_without_mixing_source_color(self):
+        image = Image.new('RGBA', (8, 1))
+        samples = [(162, 162, 162, 127), (0, 0, 0, 255), (255, 255, 255, 1), (7, 8, 9, 0)]
+        image.putdata(samples * 2)
+        result = linked_side_rgba(image, (20, 150, 220))
+        expected = [(20, 150, 220, 127), (0, 12, 82, 255), (99, 229, 255, 1), (7, 8, 9, 0)]
+        self.assertEqual(result.tobytes(), bytes(v for pixel in expected * 2 for v in pixel))
+
+    def test_shading_cache_preserves_alpha_and_handles_more_than_4096_colors(self):
+        colors = [(n % 256, n // 256, 90, 255) for n in range(4100)]
+        colors.extend([colors[0], colors[-1], (0, 0, 90, 127), (0, 0, 90, 0)] * 2)
+        image = Image.new('RGBA', (len(colors), 1))
+        image.putdata(colors)
+        palettes = [{'color': ''}, {'color': '#8040ff'}]
+        for base in (40, 110):
+            result = _item_color_rgba(image, {'baseLum': base}, {'category': 'tail'}, 1, palettes)
+            expected = bytearray()
+            for r, g, b, a in colors:
+                d = (r * .2126 + g * .7152 + b * .0722 - base) * .85
+                for value, dye in zip((r, g, b), (128, 64, 255)):
+                    expected.append(max(0, min(255, round(value * .08 + (dye + d) * .92))) if a else value)
+                expected.append(a)
+            self.assertEqual(result.tobytes(), bytes(expected))
+        self.assertEqual(image.tobytes(), bytes(v for pixel in colors for v in pixel))
+
+    def test_legacy_wig_moves_to_headwear_with_dye_and_capacity_limit(self):
+        wig = 'p57_007'
+        for old, expected in [('hat', ['hat', wig]), (['a', 'b', 'c', 'd', 'e'], ['a', 'b', 'c', 'd', wig]),
+                              ([wig, 'hat'], [wig, 'hat'])]:
+            data = dict(selected=dict(back=wig, headwear=old), colors=dict(back=7, headwear=2))
+            look = parse_appearance(json.dumps(data).encode(), 'old')
+            self.assertEqual(look['selected'], dict(back='l05', headwear=expected))
+            self.assertEqual(look['itemColors'], {wig: 7})
+            self.assertEqual(parse_appearance(appearance_payload(look), 'old'), look)
+        data = dict(selected=dict(back=wig), colors=dict(back=7), itemColors={wig: 0, 'hat': 4})
+        self.assertEqual(parse_appearance(json.dumps(data).encode(), 'old')['itemColors'], data['itemColors'])
+        self.assertEqual(parse_appearance(b'{"selected":{"back":"p57_007"}}', 'old')['itemColors'], {wig: 0})
+
+    def test_manual_order_uses_adjusted_bow_as_anchor_for_unlisted_layers(self):
+        self.catalog['items'].append(dict(id='n062', category='topAcc', order=2, sprites=['bow']))
+        self.catalog['sprites'].append(dict(id='bow', itemId='n062', order=2))
+        look = dict(selected=dict(topAcc=['n062'], dress='dress'), colors={}, layerOrder=['n062'])
+        rows = outfit_layers(self.catalog, look) + expression_layers(self.catalog, look)
+        ranks = {row[0]['id']: row[3] for row in rows}
+        self.assertLess(ranks['dress'], ranks['bow'])
+        self.assertLess(ranks['smile'], ranks['bow'])
+
+    def test_saved_layer_order_overrides_items_and_expression_sheets(self):
+        data = {'selected': {'hat': 'hat', 'dress': 'dress'}, 'colors': {},
+                'layerOrder': ['dress', 'hat', 'hat', [], 'missing', 'l55']}
+        look = parse_appearance(json.dumps(data).encode(), 'test')
+        self.assertEqual(json.loads(appearance_payload(look))['layerOrder'],
+                         ['dress', 'hat', 'missing', 'l55'])
+        self.catalog['items'][1]['sprites'].append('trim')
+        self.catalog['sprites'].append({'id': 'trim', 'order': 5, 'itemId': 'hat'})
+        rows = outfit_layers(self.catalog, look) + expression_layers(self.catalog, look)
+        ranks = {row[0]['id']: row[3] for row in rows}
+        self.assertLess(ranks['body'], ranks['dress'])
+        self.assertLess(ranks['dress'], ranks['hat'])
+        self.assertLess(ranks['hat'], ranks['trim'])
+        self.assertLess(ranks['trim'], ranks['smile'])
+        self.assertLess(ranks['smile'], ranks['open'])
+        look['layerOrder'] = ['missing']
+        self.assertEqual(outfit_layers(self.catalog, look),
+                         outfit_layers(self.catalog, dict(look, layerOrder=[])))
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
@@ -41,6 +186,289 @@ class AppearanceTest(unittest.TestCase):
                          ('closed_eyes', 14, 'l54')]],
             'palettes': [{'color': ''}, {'color': '#ff6600'}],
         }
+
+    def test_android_eye_white_dye_overrides_only_stock_fixed_color(self):
+        from preview_youzipet import load_catalog
+        root = Path(self.scratch.name)
+        parts = root / 'assets/parts'
+        parts.mkdir(parents=True)
+        Image.new('RGBA', (8, 4), 'white').save(parts / 'white.png')
+        path = root / 'data/character_catalog.json'
+        path.parent.mkdir()
+        data = dict(skinIds=[], palettes=self.catalog['palettes'], items=[
+            dict(id='l51', category='eyes', sprites=[]),
+            dict(id='p52_062', category='eyeWhite', sprites=['white'], fixedColor=True),
+            dict(id='other', category='eyeWhite', sprites=['white'], fixedColor=True)],
+            sprites=[dict(id='white', itemId='p52_062', src='white.png', x=0, y=0, w=8, h=4)])
+        path.write_text(json.dumps(data))
+        catalog = load_catalog(root)
+        outfit = dict(selected={'eyes': 'l51', 'eyeWhite': 'p52_062'}, colors={})
+        write_outfit_bundle(root, catalog, outfit, root)
+        original = (root / '0.rgba').read_bytes()
+        outfit['colors']['eyeWhite'] = '#ff6600'
+        write_outfit_bundle(root, catalog, outfit, root)
+        dyed = (root / '0.rgba').read_bytes()
+        self.assertNotEqual(original[:4], dyed[:4])
+        self.assertEqual(original[3::4], dyed[3::4])
+        self.assertTrue(catalog['items'][2]['fixedColor'])
+        self.assertEqual(json.loads(path.read_text()), data)
+
+    def test_incomplete_fang_pack_falls_back_without_rewriting_save_or_catalog(self):
+        from preview_youzipet import load_catalog
+        root = Path(self.scratch.name)
+        parts = root / 'assets/parts'
+        parts.mkdir(parents=True)
+        path = root / 'data/character_catalog.json'
+        path.parent.mkdir()
+        ids = ['l56', 'p52_069']
+        data = dict(skinIds=[], palettes=[], groups=[dict(key='mouth', ids=ids)],
+                    items=[dict(id=k, category='mouth', sprites=[k]) for k in ids],
+                    sprites=[dict(id='l56', itemId='l56', src='open.png', x=0, y=0, w=8, h=4)])
+        image = Image.new('RGBA', (8, 4), 'red')
+        image.save(parts / 'open.png')
+        outfit = dict(selected={'mouth': 'l56'}, colors={}, fangEnabled=True)
+        for missing in ('record', 'image'):
+            with self.subTest(missing=missing):
+                path.write_text(json.dumps(data))
+                catalog = load_catalog(root)
+                self.assertEqual(catalog['groups'][0]['ids'], ['l56'])
+                self.assertEqual(outfit_layers(catalog, outfit)[0][0]['id'], 'l56')
+                self.assertEqual(expression_layers(catalog, outfit)[0][0]['id'], 'l56')
+                write_outfit_bundle(root, catalog, outfit, root)
+                self.assertTrue(outfit['fangEnabled'])
+                self.assertEqual(json.loads(path.read_text()), data)
+            if missing == 'record':
+                data['sprites'].append(dict(data['sprites'][0], id=ids[1], itemId=ids[1], src='fang.png'))
+        image.save(parts / 'fang.png')
+        restored = load_catalog(root)
+        self.assertEqual(outfit_layers(restored, outfit)[0][0]['id'], ids[1])
+        self.assertEqual(expression_layers(restored, outfit)[0][0]['id'], ids[1])
+
+    def test_bundle_reuses_mouth_pixels_without_merging_roles(self):
+        ids = ['l56', 'l58']
+        catalog = dict(skinIds=[], palettes=[], items=[dict(id=k, category='mouth', sprites=[k])
+                                                     for k in ids], sprites=[
+            dict(id=k, itemId=k, src=k+'.png', x=0, y=0, w=4, h=4) for k in ids])
+        loads = []
+        def load(path):
+            loads.append(path.stem)
+            return Image.new('RGBA', (4, 4), (100 * len(loads), 10, 20, 255))
+        root = self.path.parent
+        look = dict(selected={'mouth': 'l56'}, colors={})
+        for _ in range(2):
+            loads.clear()
+            write_outfit_bundle(root, catalog, look, root, load_rgba=load, tracked_mouth=True)
+            self.assertEqual(loads, ['l56', 'l58'])
+            records = (root / 'layers.txt').read_text().splitlines()
+            pixels = {int(row.split()[-1]): (root / f'{i}.rgba').read_bytes()
+                      for i, row in enumerate(records)}
+            self.assertEqual(set(pixels), {2, 4, 14, 15})
+            self.assertEqual(pixels[2], pixels[4])
+            self.assertEqual(pixels[2], pixels[15])
+            self.assertNotEqual(pixels[14], pixels[15])
+
+    def test_fang_replaces_only_open_mouth_and_preserves_white_teeth(self):
+        from preview_youzipet import tint_fang
+        ids = ['l56', 'l57', 'l58', 'p52_069']
+        catalog = dict(skinIds=[], palettes=[], sprites=[dict(id=k) for k in ids],
+                       items=[dict(id=k, category='mouth', sprites=[k]) for k in ids])
+        saved = parse_appearance(b'{"selected":{"mouth":"p52_069"}}', 'old')
+        self.assertEqual(saved['selected']['mouth'], 'l58')
+        self.assertTrue(saved['fangEnabled'])
+        self.assertEqual(parse_appearance(appearance_payload(saved), 'old'), saved)
+        self.assertEqual([(s['id'], role) for s, *_, role in expression_layers(catalog, saved)],
+                         [('p52_069', 'open_mouth'), ('l57', 'wow_mouth')])
+        for mouth, expected in zip(ids[:3], ['p52_069', 'l57', 'l58']):
+            saved['selected']['mouth'] = mouth
+            self.assertEqual(outfit_layers(catalog, saved)[0][0]['id'], expected)
+        catalog['items'].pop()
+        self.assertEqual(expression_layers(catalog, saved)[0][0]['id'], 'l56')
+        image = Image.new('RGBA', (2, 1), (231, 240, 250, 122))
+        image.putpixel((1, 0), (230, 240, 250, 123))
+        tinted = tint_fang(image, (1, 0, 0))
+        self.assertEqual(tinted.getpixel((0, 0)), (231, 240, 250, 122))
+        self.assertEqual(tinted.getpixel((1, 0)), (230, 0, 0, 123))
+
+    def test_fang_mask_checks_every_channel_independently_of_alpha(self):
+        from preview_youzipet import shade_category, FANG_ID
+        samples = [(r, g, b, a) for r in (230, 231, 255) for g in (230, 231, 255)
+                   for b in (230, 231, 255) for a in (0, 1, 128, 255)]
+        image = Image.new('RGBA', (len(samples), 1))
+        image.putdata(samples)
+        sprite = {'baseLum': 162}
+        mouth = {'category': 'mouth'}
+        plain = shade_category(image, sprite, mouth, (12, 34, 56))
+        fang = shade_category(image, sprite, dict(mouth, id=FANG_ID), (12, 34, 56))
+        for x, pixel in enumerate(samples):
+            expected = pixel if min(pixel[:3]) > 230 else plain.getpixel((x, 0))
+            self.assertEqual(fang.getpixel((x, 0)), expected)
+
+    def test_legacy_eye_accessory_migrates_once(self):
+        for prior, expected in [('a', ['a']), (['a', 'p57_064', 'b', 'c'], ['a', 'b'])]:
+            data = {'selected': {'eyes': 'p57_064', 'faceAcc': prior}}
+            loaded = parse_appearance(json.dumps(data).encode(), 'old')
+            self.assertEqual(loaded['selected'], {'eyes': 'l51', 'faceAcc': expected + ['p57_064']})
+            self.assertEqual(parse_appearance(appearance_payload(loaded), 'old'), loaded)
+
+    def test_bundle_eye_details_share_base_blink_role_but_not_glint(self):
+        root = Path(self.scratch.name)
+        parts = root / 'assets/parts'
+        parts.mkdir(parents=True)
+        Image.new('RGBA', (8, 2), 'white').save(parts / 'pair.png')
+        selected = {'eyes': 'l51', 'pupil': 'dot', 'eyeWhite': 'white', 'eyeHighlight': 'shine'}
+        catalog = dict(skinIds=[], palettes=[], items=[], sprites=[])
+        for category, key in selected.items():
+            catalog['items'].append(dict(id=key, category=category, sprites=[key]))
+            catalog['sprites'].append(dict(id=key, itemId=key, x=0, y=0, w=8, h=2,
+                                           src='pair.png', bone='head'))
+        write_outfit_bundle(root, catalog, {'selected': selected, 'colors': {}}, root)
+        rows = (root / 'layers.txt').read_text().splitlines()
+        self.assertEqual([row.split()[5:] for row in rows],
+                         [['1', '1', '1']] * 6 + [['1', '1', '12']] * 2)
+
+    def test_eye_details_follow_eye_type_without_losing_selection(self):
+        details = {'pupil': ['dot'], 'eyeWhite': 'white', 'eyeHighlight': ['shine']}
+        items = [dict(id='l51'), dict(id='p52_066'), dict(id='copy', sourceTemplate='p52_066'),
+                 dict(id='normal', normalEyes=True), dict(id='l53'), dict(id='closed', closedEyes=True)]
+        closed = ('closed', 'l54', 'l55', 'legacy_copy', 'closed_copy')
+        items.extend([dict(id='l54'), dict(id='l55'), dict(id='legacy_copy', sourceTemplate='l55'),
+                      dict(id='closed_copy', sourceTemplate='closed')])
+        for item in items:
+            item['category'] = 'eyes'
+        items.extend([dict(id='dot', category='pupil'), dict(id='white', category='eyeWhite'),
+                      dict(id='shine', category='eyeHighlight')])
+        for item in items:
+            item['sprites'] = [item['id']]
+        catalog = dict(items=items, sprites=[dict(id=i['id']) for i in items], skinIds=[], palettes=[])
+        outfit = {'selected': dict(details)}
+        for eye in (*closed, 'l53', '', 'l51', 'p52_066', 'copy', 'normal'):
+            outfit['selected']['eyes'] = eye
+            visible = [layer[0]['id'] for layer in outfit_layers(catalog, outfit)]
+            expected = [eye] if eye else []
+            if eye not in (*closed, 'l53', ''):
+                expected.extend(['dot', 'white'])
+            if eye not in closed:
+                expected.append('shine')
+            self.assertEqual(visible, expected)
+            self.assertEqual(outfit['selected'], dict(details, eyes=eye))
+
+    def test_sleeves_and_cape_bracket_all_garment_sprites(self):
+        rows = [('dress', 'dress', 55), ('shirt', 'top', 50), ('plain', 'sleeves', 58),
+                ('copy', 'sleeves', 59)]
+        items = [dict(id=k, category=c, order=z, sprites=[k]) for k, c, z in rows]
+        items[1]['sprites'].extend(['low', 'high'])
+        items[3]['sourceTemplate'] = 'l48'
+        sprites = [dict(id=k, order=z) for k, _, z in rows]
+        sprites.extend([dict(id='low', order=45), dict(id='high', order=57)])
+        catalog = dict(items=items, sprites=sprites, palettes=[], skinIds=[], sourceLayerCount=120)
+        for dress in ('', 'dress'):
+            for sleeve, expected in [('plain', 44.00058), ('copy', 57.05)]:
+                outfit = dict(selected=dict(sleeves=sleeve, dress=dress), colors={})
+                ranks = {s['id']: z / 2 for s, _, _, z in outfit_layers(catalog, outfit)}
+                self.assertAlmostEqual(ranks[sleeve], expected)
+        self.assertEqual(manifest_role('sleeves', 'l48'), 'dynamic_accessory')
+        self.assertEqual(manifest_role('sleeves', 'plain'), 'dynamic_sleeves')
+
+    def test_garment_overlays_respect_dress_band_and_bow_templates(self):
+        rows = [('dress', 'dress', 57), ('other', 'dress', 45), ('low', 'topAcc', 44),
+                ('badge', 'topAcc', 52.75), ('bow', 'topAcc', 54), ('copy', 'topAcc', 55),
+                ('n062', 'topAcc', 62), ('top', 'top', 56), ('p57_035', 'bottom', 50),
+                ('hat', 'headwear', 112)]
+        items = [dict(id=k, category=c, order=z, sprites=[k]) for k, c, z in rows]
+        items[4]['label'] = '横带蝴蝶结'
+        items[5]['sourceTemplate'] = 'bow'
+        sprites = [dict(id=k, order=z) for k, _, z in rows]
+        catalog = dict(items=items, sprites=sprites, palettes=[], skinIds=[])
+        selected = dict(dress='dress', topAcc=['low', 'badge', 'copy', 'n062'])
+        def ranks():
+            layers = outfit_layers(catalog, dict(selected=selected, colors={}))
+            return {s['id']: z / 2 for s, _, _, z in layers}
+
+        z = ranks()
+        self.assertEqual(z['low'], 44)
+        self.assertAlmostEqual(z['badge'], 57.1075)
+        self.assertAlmostEqual(z['copy'], 132.0571)
+        self.assertAlmostEqual(z['n062'], 132.062)
+        del selected['dress']
+        selected.update(top='top', bottom='p57_035')
+        z = ranks()
+        self.assertEqual(z['badge'], 52.75)
+        self.assertAlmostEqual(z['p57_035'], 56.20)
+
+    def test_cape_and_headwear_follow_different_hair_anchors(self):
+        rows = [('short', 'back', 14), ('long', 'back', 33), ('tail', 'ponytail', 24),
+                ('copy', 'headwear', 18), ('u171_cape', 'topAcc', 12)]
+        items = [dict(id=k, category=c, order=z, sprites=[k]) for k, c, z in rows]
+        items[2]['sprites'].append('tip')
+        items[3]['sourceTemplate'] = 'p66_016'
+        sprites = [dict(id=k, order=z) for k, _, z in rows] + [dict(id='tip', order=82)]
+        catalog = dict(items=items, sprites=sprites, palettes=[], skinIds=[])
+        selected = dict(back='short', ponytail='tail', headwear=['copy'], topAcc=['u171_cape'])
+
+        def ranks():
+            layers = outfit_layers(catalog, dict(selected=selected, colors={}))
+            return {s['id']: z / 2 for s, _, _, z in layers}
+
+        self.assertAlmostEqual(ranks()['u171_cape'], 14.15)
+        self.assertAlmostEqual(ranks()['copy'], 82.15)
+        del selected['ponytail']
+        self.assertAlmostEqual(ranks()['copy'], 18.15)
+        del selected['back']
+        self.assertAlmostEqual(ranks()['u171_cape'], 33.15)
+        items[:] = [it for it in items if it['category'] != 'back']
+        self.assertEqual(ranks()['u171_cape'], 12)
+
+    def test_hair_details_clear_all_bangs_and_tuft_clears_headwear(self):
+        rows = [('tuft', 8), ('sideHair', 81), ('front', 84), ('streak', 91),
+                ('hairHighlight', 94), ('headwear', 115)]
+        items = [dict(id=k, category=k, order=z, sprites=[k]) for k, z in rows]
+        items.append(dict(id='other', category='front', order=85, sprites=['low', 'high']))
+        sprites = [dict(id=k, order=z) for k, z in rows + [('low', 85), ('high', 101)]]
+        catalog = dict(items=items, sprites=sprites, sourceLayerCount=120, palettes=[], skinIds=[])
+        outfit = dict(selected={k: k for k, _ in rows}, colors={})
+        ranks = {s['id']: z / 2 for s, _, _, z in outfit_layers(catalog, outfit)}
+        self.assertAlmostEqual(ranks['streak'], 125.10101091, places=9)
+        self.assertAlmostEqual(ranks['hairHighlight'], 125.10102094, places=9)
+        self.assertGreater(ranks['tuft'], ranks['headwear'])
+        sprites[3]['order'] = 103
+        ranks = {s['id']: z / 2 for s, _, _, z in outfit_layers(catalog, outfit)}
+        self.assertAlmostEqual(ranks['streak'], 125.103)
+
+    def test_eye_ranks_survive_integer_manifest_with_expression_layers(self):
+        parts = self.path.parent / 'assets/parts'
+        parts.mkdir(parents=True)
+        Image.new('RGBA', (2, 2), 'white').save(parts / 'part.png')
+        rows = [('shine', 'eyeHighlight', 68), ('dot', 'pupil', 95),
+                ('copy', 'pupil', 79.94), ('l51', 'eyes', 67), ('l55', 'eyes', 76),
+                ('late', 'hat', 67.9), ('early', 'hat', 67.2)]
+        items = [dict(id=k, category=c, order=z, sprites=[k]) for k, c, z in rows]
+        items[2]['sourceTemplate'] = 'p66_072'
+        sprites = [dict(id=k, itemId=k, order=z, src='part.png', x=0, y=0, w=2, h=2)
+                   for k, _, z in rows]
+        catalog = dict(items=items, sprites=sprites, palettes=[], skinIds=['late', 'early'])
+        outfit = dict(selected=dict(eyes='l51', eyeHighlight='shine', pupil=['dot', 'copy']), colors={})
+        layers = outfit_layers(catalog, outfit)
+        self.assertEqual([s['id'] for s, *_ in sorted(layers, key=lambda row: row[3])],
+                         ['l51', 'copy', 'dot', 'early', 'late', 'shine'])
+        write_outfit_bundle(self.path.parent, catalog, outfit, self.path.parent)
+        ranks = [int(line.split()[0]) for line in (self.path.parent / 'layers.txt').read_text().splitlines()]
+        self.assertEqual(ranks, [6, 6, 2, 2, 1, 1, 0, 0, 4, 3, 5, 5])
+
+    def test_bundle_shares_rank_setup_with_expression_overrides(self):
+        import preview_youzipet as preview
+        root = self.path.parent
+        parts = root / 'assets/parts'
+        parts.mkdir(parents=True)
+        Image.new('RGBA', (4, 4), 'white').save(parts / 'part.png')
+        for sprite in self.catalog['sprites']:
+            sprite.update(src='part.png', x=0, y=0, w=4, h=4)
+        outfit = dict(selected={'hat': 'hat'}, colors={}, layerOrder=['l55', 'hat', 'body'])
+        with patch.object(preview, '_layer_ranks', wraps=preview._layer_ranks) as setup:
+            write_outfit_bundle(root, self.catalog, outfit, root)
+            self.assertEqual(setup.call_count, 1)
+        rows = [line.split() for line in (root / 'layers.txt').read_text().splitlines()]
+        self.assertEqual([int(row[0]) for row in rows[:4]], [2, 1, 0, 0])
+        self.assertEqual([int(row[-1]) for row in rows[:4]], [0, 0, 3, 3])
 
     def test_android_stack_selection_json_round_trip_and_layer_order(self):
         data = {'selected': {'headwear': ['hat', 'bow']}, 'colors': {},
@@ -119,8 +547,21 @@ class AppearanceTest(unittest.TestCase):
 
         unchanged = root / 'unchanged'
         unchanged.mkdir()
+        decimal = parse_appearance(appearance_payload(dict(appearance, itemColors={'hat': 1.0})), 'hat')
+        write_outfit_bundle(root, catalog, decimal, unchanged)
+        self.assertEqual((unchanged / '0.rgba').read_bytes()[:4], pixel)
         write_outfit_bundle(root, catalog, {**appearance, 'itemColors': {'hat': 0}}, unchanged)
         self.assertEqual((unchanged / '0.rgba').read_bytes()[:4], bytes(original))
+        offsets = {'hat': {'x': '0.5', 'y': -0.25, 'rotation': 0, 'flip': False}}
+        moved = parse_appearance(appearance_payload(dict(appearance, headwearOffsets=offsets)), 'hat')
+        self.assertEqual(moved['headwearOffsets'], offsets)
+        write_outfit_bundle(root, catalog, moved, unchanged)
+        def position(directory):
+            return list(map(float, (directory / 'layers.txt').read_text().split()[1:3]))
+        x, y = position(colored)
+        self.assertEqual(position(unchanged), [x + 39, y - 19.5])
+        for name in ('root-pivot.txt', 'rig-scale.txt', '0.rgba'):
+            self.assertEqual((colored / name).read_bytes(), (unchanged / name).read_bytes())
 
     def test_item_colors_skip_fixed_items_and_heterochromic_pupils(self):
         palettes = [{'color': ''}, {'color': '#ff0000'}]
@@ -130,8 +571,19 @@ class AppearanceTest(unittest.TestCase):
         appearance = {'itemColors': {'pupil': 1},
                       'pupilHeterochromia': {'enabled': True, 'left': 1, 'right': 1}}
         self.assertIsNone(_item_color_index(pupil, appearance, palettes))
-        self.assertIsNone(_item_color_index(
-            fixed, {'itemColors': {'hat': 1}}, palettes))
+        for invalid in ('false', 1, [True]):
+            appearance['pupilHeterochromia']['enabled'] = invalid
+            self.assertEqual(_item_color_index(pupil, appearance, palettes), 1)
+
+    def test_dual_cache_separates_identical_pixels_at_exact_canvas_midpoint(self):
+        source = Image.new('RGBA', (4, 3), (100, 100, 100, 123))
+        sprite = dict(x=48, w=8, baseLum=100)
+        item = dict(id='l51', category='eyes')
+        look = dict(heterochromia=dict(enabled=True, left=1, right=2))
+        palettes = [dict(color=''), dict(color='#ff0000'), dict(color='#0000ff')]
+        result = _heterochromia_rgba(source, sprite, item, look, palettes, 100)
+        row = bytes((177, 8, 8, 123)) + bytes((8, 8, 177, 123)) * 3
+        self.assertEqual(result.tobytes(), row * 3)
 
     def test_android_heterochromia_uses_native_canvas_and_preserves_alpha(self):
         palettes = [{'color': ''}] + [
@@ -151,6 +603,30 @@ class AppearanceTest(unittest.TestCase):
         self.assertEqual(result.getpixel((1, 0))[3], 127)
         self.assertEqual(result.getpixel((3, 0)), (255, 255, 255, 255))
         self.assertEqual(result.getpixel((4, 0)), (0, 0, 0, 0))
+        appearance['heterochromia']['left'] = 10 ** 400
+        fallback = _heterochromia_rgba(source, sprite, item, appearance, palettes, 1525)
+        self.assertEqual(fallback.tobytes(), result.tobytes())
+
+    def test_ear_halves_use_template_pivots_and_shared_scaled_boundary(self):
+        from preview_youzipet import ear_halves
+        image = Image.frombytes('RGBA', (7, 2), bytes(range(56)))
+        sprite = dict(x=760, y=480, w=5, h=100)
+        item = dict(category='ears', sourceTemplate='base')
+        for ref in (dict(id='p57_083'), dict(label='绵羊'), dict(name='小垂耳')):
+            halves = list(ear_halves(image, sprite, item, {'base': ref}, 1525))
+            self.assertEqual([(s, p.width, x, pivot, sign) for s, p, x, pivot, sign in halves],
+                             [(0, 4, 0, (761.3, 496), -1), (1, 3, 4, (763.7, 496), -1)])
+            restored = Image.new('RGBA', image.size)
+            for _, pixels, x, _, _ in halves:
+                restored.paste(pixels, (x, 0))
+            self.assertEqual(restored.tobytes(), image.tobytes())
+        sprite.update(x=800, y=479)
+        right, = ear_halves(image, sprite, item, {'base': dict(label='折耳')}, 1525)
+        self.assertEqual(right, (1, image, 0, (804.15, 567), -1))
+        sprite.update(x=100)
+        left, = ear_halves(image, sprite, item, {}, 1525)
+        self.assertEqual(left, (0, image, 0, (100.85, 567), 1))
+        self.assertFalse(list(ear_halves(image, sprite, dict(category='humanEars'), {}, 1525)))
 
     def test_android_hair_gradient_uses_native_pixels_directions_and_alpha(self):
         source = Image.new('RGBA', (2, 4), (100, 100, 100, 255))
@@ -166,6 +642,14 @@ class AppearanceTest(unittest.TestCase):
         vertical = _hair_gradient_rgba(source, sprite, item, selected, palettes, catalog)
         self.assertNotEqual(vertical.getpixel((0, 0))[:3], vertical.getpixel((0, 1))[:3])
         self.assertEqual(vertical.getpixel((1, 0))[3], 127)
+        numeric = dict(selected, hairGradient={'enabled': True, 'from': '1.0', 'to': '2e0'})
+        converted = _hair_gradient_rgba(source, sprite, item, numeric, palettes, catalog)
+        self.assertEqual(converted.tobytes(), vertical.tobytes())
+        for invalid in ([], {}, 'unknown'):
+            gradient = dict(selected['hairGradient'], direction=invalid)
+            result = _hair_gradient_rgba(source, sprite, item,
+                                         dict(selected, hairGradient=gradient), palettes, catalog)
+            self.assertEqual(result.tobytes(), vertical.tobytes())
         horizontal = _hair_gradient_rgba(
             source, sprite, item,
             {**selected, 'hairGradient': {**selected['hairGradient'],
@@ -210,6 +694,34 @@ class AppearanceTest(unittest.TestCase):
         self.assertNotEqual(left_pixels[-4:-1], right_pixels[-4:-1])
         self.assertEqual(left_pixels[3], 255)
         self.assertEqual(right_pixels[3], 255)
+
+    def test_eye_bundle_clips_at_canvas_midline_without_empty_halves(self):
+        root = Path(self.scratch.name)
+        parts = root / 'assets' / 'parts'
+        parts.mkdir(parents=True)
+        image = Image.new('RGBA', (212, 2))
+        image.putdata([(x, y, 90, 255) for y in range(2) for x in range(212)])
+        image.save(parts / 'glint.png')
+        sprite = dict(id='glint', itemId='g', src='glint.png', y=0, w=212, h=2,
+                      order=1, bone='head')
+        catalog = dict(skinIds=[], palettes=[], sprites=[sprite], items=[
+            dict(id='g', category='eyeHighlight', sprites=['glint'], fixedColor=True)])
+        look = dict(selected={'eyeHighlight': ['g']}, colors={})
+        for index, (x, widths) in enumerate([(590, [106, 106]), (590, [173, 39]),
+                                               (300, [212]), (800, [212])]):
+            if index:
+                catalog['canvas'] = [1525, 2048]
+            sprite['x'] = x
+            bundle = root / str(index)
+            bundle.mkdir()
+            write_outfit_bundle(root, catalog, look, bundle)
+            rows = [line.split() for line in (bundle / 'layers.txt').read_text().splitlines()]
+            self.assertEqual([int(row[3]) for row in rows], widths)
+            offset = 0
+            for i, width in enumerate(widths):
+                self.assertEqual((bundle / f'{i}.rgba').read_bytes(),
+                                 image.crop((offset, 0, offset + width, 2)).tobytes())
+                offset += width
 
     def test_bundle_preserves_l53_and_fixed_color_source_pixels(self):
         root = Path(self.scratch.name)
@@ -423,9 +935,9 @@ class AppearanceTest(unittest.TestCase):
         replacement = b'{"selected":{},"colors":{}}'
         snapshot_bundle = root / 'snapshot-bundle'
 
-        def save_during_preparation(*args):
+        def save_during_preparation(*args, **kwargs):
             self.path.write_bytes(replacement)
-            return write_outfit_bundle(*args)
+            return write_outfit_bundle(*args, **kwargs)
 
         with patch('sys.argv', ['launch', str(root), '--prepare-only', '--output-dir',
                                 str(snapshot_bundle), '--appearance', str(self.path)]), \

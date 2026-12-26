@@ -1,0 +1,17 @@
+[package]
+name = "nes-gui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "NES GUI host, input routing, frame scheduling, and backend composition"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "nes_gui"
+path = "src/lib.rs"
+
+[dependencies]
+nes-gui-api = { path = "../nes-gui-api" }
+
+[workspace]

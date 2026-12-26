@@ -1,27 +1,14 @@
 //! Transparent desktop pet shared by the Linux application and NES preview.
 
 #[cfg(target_os = "linux")]
-const PET_BUTTONS: [&str; 6] = ["W", "F", "D", "I", "C", "X"];
+const PET_BUTTONS: [&str; 5] = ["W", "F", "D", "I", "X"];
 #[cfg(target_os = "linux")]
-const PET_BUTTONS_CJK: [&str; 6] = ["衣", "喂", "舞", "站", "捕", "X"];
+const PET_BUTTONS_CJK: [&str; 5] = ["衣", "喂", "舞", "站", "X"];
 #[cfg(target_os = "linux")]
-const TIPS_CJK: [&str; PET_BUTTONS.len()] = [
-    "捏脸换装",
-    "投喂",
-    "跳舞",
-    "站好",
-    "2D 面捕",
-    "退出（保存）",
-];
+const TIPS_CJK: [&str; PET_BUTTONS.len()] = ["捏脸换装", "投喂", "跳舞", "站好", "退出（保存）"];
 #[cfg(target_os = "linux")]
-const TIPS_ASCII: [&str; PET_BUTTONS.len()] = [
-    "Wardrobe",
-    "Feed",
-    "Dance",
-    "Stand",
-    "Face tracking",
-    "Save and quit",
-];
+const TIPS_ASCII: [&str; PET_BUTTONS.len()] =
+    ["Wardrobe", "Feed", "Dance", "Stand", "Save and quit"];
 #[cfg(target_os = "linux")]
 const TIP_FONT_SIZE: f32 = 13.0;
 #[cfg(target_os = "linux")]
@@ -353,6 +340,33 @@ impl DialogueBubble {
 const DIALOGUE_SIZE: [f32; 2] = [184.0, 44.0];
 
 #[cfg(target_os = "linux")]
+fn dialogue_metrics(
+    line: Option<&str>,
+    font: Option<&nes_render_wgpu::ttf::TtfFont>,
+) -> (f32, u64) {
+    use nes_render_wgpu::ttf::TtfFont;
+
+    let mut advance = 0.0;
+    let mut glyphs = 0;
+    for ch in line.unwrap_or_default().chars() {
+        let supported = if let Some(font) = font {
+            let id = font.glyph_index(ch);
+            advance += font
+                .advance(id.unwrap_or(TtfFont::NOTDEF), 10.0)
+                .unwrap_or(0.0);
+            id.is_some()
+        } else {
+            advance += 16.0;
+            ('!'..='~').contains(&ch)
+        };
+        if supported && ch != ' ' {
+            glyphs += 1;
+        }
+    }
+    (advance, glyphs)
+}
+
+#[cfg(target_os = "linux")]
 fn dialogue_position(head: nes_render_api::Vec2, width: f32) -> (f32, f32) {
     let [w, h] = DIALOGUE_SIZE;
     (
@@ -365,14 +379,15 @@ fn dialogue_position(head: nes_render_api::Vec2, width: f32) -> (f32, f32) {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct MotionSelection {
-    started: Option<std::time::Instant>,
+    // Elapsed animation time, never a wall-clock event timestamp.
+    started: Option<std::time::Duration>,
     index: usize,
     still: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl MotionSelection {
-    fn on_button(&mut self, button: usize, now: std::time::Instant) {
+    fn on_button(&mut self, button: usize, now: std::time::Duration) {
         match button {
             2 => {
                 self.index = crate::motion::next_index(self.index);
@@ -387,15 +402,19 @@ impl MotionSelection {
         }
     }
 
-    fn phase(&self, now: std::time::Instant) -> Option<f32> {
+    fn phase(&self, now: std::time::Duration) -> Option<f32> {
         self.started
-            .map(|start| now.saturating_duration_since(start).as_secs_f32())
+            .map(|start| now.saturating_sub(start).as_secs_f32())
+    }
+
+    fn frozen(&self, paused: bool, no_sway: bool) -> bool {
+        self.still || paused || (no_sway && self.started.is_none())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn pose_is_idle(frozen: bool, capture_active: bool, dragging: bool, lift_weight: f32) -> bool {
-    frozen && !capture_active && !dragging && lift_weight == 0.0
+fn pose_is_idle(frozen: bool, pose_live: bool, dragging: bool, lift_weight: f32) -> bool {
+    frozen && !pose_live && !dragging && lift_weight == 0.0
 }
 
 #[cfg(target_os = "linux")]
@@ -464,15 +483,15 @@ fn face_expression_state(
     } else {
         pose.smile
     };
-    let mouth = if pose.mouth < 0.18 { 0.0 } else { pose.mouth };
-    (
-        if smiling { smile > 0.12 } else { smile > 0.22 },
-        if mouth_open {
-            mouth > 0.25
-        } else {
-            mouth > 0.50
-        },
-    )
+    // Android trackedMouth retains the previous gate at both exact thresholds.
+    let mouth = if pose.mouth > 0.14 {
+        true
+    } else if pose.mouth < 0.07 {
+        false
+    } else {
+        mouth_open
+    };
+    (if smiling { smile > 0.12 } else { smile > 0.22 }, mouth)
 }
 
 #[cfg(target_os = "linux")]
@@ -493,6 +512,8 @@ enum Mouth {
     Base,
     Open,
     Wow,
+    TrackedClosed,
+    TrackedOpen,
 }
 
 #[cfg(target_os = "linux")]
@@ -513,6 +534,33 @@ impl ExpressionLook {
         alpha
     }
 
+    // Android lift selects l53 before smile/eyelids, but does not force a mouth.
+    fn for_lift(self, lifting: bool, has_sheet: bool, sheets: [bool; 2]) -> (Self, [bool; 2]) {
+        if lifting && has_sheet {
+            (Self(Eyes::Wow, self.1), [false; 2])
+        } else {
+            (self, sheets)
+        }
+    }
+
+    // AutoBlink already owns the animation-time deadline. A second wall-clock
+    // expiry would cut a half-speed blink short and overwrite reaction slots.
+    fn for_idle_blink(self, active: bool) -> Self {
+        if active && self.0 == Eyes::Base {
+            Self(Eyes::IdleBlink, self.1)
+        } else {
+            self
+        }
+    }
+
+    fn for_lid(self, closed: bool) -> Self {
+        if closed && self.0 != Eyes::Smile {
+            Self(Eyes::Closed, self.1)
+        } else {
+            self
+        }
+    }
+
     fn alpha(self, role: u8, has_idle_sheet: bool) -> u8 {
         let eye = match self.0 {
             Eyes::Base => 1,
@@ -526,8 +574,14 @@ impl ExpressionLook {
             Mouth::Base => 2,
             Mouth::Open => 4,
             Mouth::Wow => 6,
+            Mouth::TrackedClosed => 14,
+            Mouth::TrackedOpen => 15,
         };
-        if matches!(role, 1..=7 | 13) && role != eye && role != mouth {
+        // Glints follow the visible sheet. Without an idle sheet the base eye stays open.
+        if role == 12 && matches!(eye, 3 | 7 | 13) {
+            return 0;
+        }
+        if matches!(role, 1..=7 | 13..=15) && role != eye && role != mouth {
             0
         } else {
             255
@@ -537,9 +591,35 @@ impl ExpressionLook {
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
+struct SmileEyes {
+    target: bool,
+    amount: f32,
+}
+
+#[cfg(target_os = "linux")]
+impl SmileEyes {
+    fn advance(&mut self, score: f32, delta: std::time::Duration) {
+        if score > 0.18 {
+            self.target = true;
+        } else if score < 0.09 {
+            self.target = false;
+        }
+        let ms = delta.as_secs_f32().min(0.1) * 1000.0;
+        self.amount = if self.target {
+            (self.amount + ms / 120.0).min(1.0)
+        } else {
+            (self.amount - ms / 180.0).max(0.0)
+        };
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
 struct Expressions {
+    smile: SmileEyes,
     eyes: Option<(Eyes, std::time::Instant)>,
     mouth: Option<(Mouth, std::time::Instant)>,
+    reaction: Option<(ExpressionLook, std::time::Instant)>,
     wanted: (bool, bool),
     refresh: std::time::Duration,
 }
@@ -551,18 +631,23 @@ impl Expressions {
         pose: crate::face_capture::FacePose,
         now: std::time::Instant,
         dt: std::time::Duration,
+        independent: bool,
     ) {
         use std::time::Duration;
         self.refresh = self.refresh.saturating_sub(dt);
-        let next = face_expression_state(Some(pose), self.wanted.0, self.wanted.1);
+        let mut next = face_expression_state(Some(pose), self.wanted.0, self.wanted.1);
+        if independent {
+            self.smile.advance(pose.smile, dt);
+            next.0 = self.smile.amount >= 0.5;
+        }
         if next == self.wanted && !self.refresh.is_zero() {
             return;
         }
         self.wanted = next;
         self.refresh = Duration::from_millis(250);
         let expiry = now + Duration::from_millis(350);
-        // A blink blocks eye writes only: the previous eye override keeps its own expiry.
-        if pose.blink_left.max(pose.blink_right) < 0.64 {
+        // Legacy sheets latch a blink here. Paired eyelids are applied separately.
+        if independent || pose.blink_left.max(pose.blink_right) < 0.64 {
             self.eyes = next.0.then_some((Eyes::Smile, expiry));
         }
         self.mouth = next.1.then_some((Mouth::Open, expiry));
@@ -571,6 +656,37 @@ impl Expressions {
     fn react(&mut self, look: ExpressionLook, expiry: std::time::Instant) {
         self.eyes = Some((look.0, expiry));
         self.mouth = Some((look.1, expiry));
+        self.reaction = Some((look, expiry));
+    }
+
+    fn rendered_look(&self, now: std::time::Instant, paired: bool, live: bool) -> ExpressionLook {
+        // Android petting overrides both sheets. Keep sampling live input underneath
+        // so the next frame after release uses the latest pose, not the pre-pet pose.
+        let reaction = self.reaction.filter(|&(_, until)| now <= until);
+        if let Some((pet @ ExpressionLook(Eyes::Smile, Mouth::Open), _)) = reaction {
+            return pet;
+        }
+        let mut look = self.look(now);
+        if paired {
+            look.1 = match reaction {
+                Some((reaction, _)) => reaction.1,
+                _ if !live => Mouth::Base,
+                _ if self.wanted.1 => Mouth::TrackedOpen,
+                _ => Mouth::TrackedClosed,
+            };
+        }
+        look
+    }
+
+    fn release_paired(&mut self) {
+        // The live smile sheet has a 350 ms refresh lease. Drop it with the
+        // tracker; rendered_look still owns the independent petting deadline.
+        if matches!(self.eyes, Some((Eyes::Smile, _))) {
+            self.eyes = None;
+        }
+        self.smile = SmileEyes::default();
+        self.refresh = std::time::Duration::ZERO;
+        self.wanted = (false, false);
     }
 
     fn capture_sheet(&mut self, closed: bool, now: std::time::Instant) {
@@ -592,6 +708,8 @@ impl Expressions {
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct ClosedEyeState {
+    live: bool,
+    requested: bool,
     score: f32,
     eyelid: f32,
     eye_was_closed: bool,
@@ -600,6 +718,12 @@ struct ClosedEyeState {
     low_time: std::time::Duration,
     mid_time: std::time::Duration,
     opened_at: Option<std::time::Instant>,
+}
+
+// Both eyes follow one gaze spring; only the reopening bounce is per lid.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct GlintSpring {
     glint_last: [f32; 2],
     glint_velocity: f32,
     glint_stretch: f32,
@@ -607,6 +731,40 @@ struct ClosedEyeState {
 
 #[cfg(target_os = "linux")]
 impl ClosedEyeState {
+    fn update_side(
+        &mut self,
+        strength: f32,
+        smile: f32,
+        delta: std::time::Duration,
+        now: std::time::Instant,
+    ) {
+        self.live = true;
+        let dt = delta.as_secs_f32().min(0.1);
+        if strength >= 0.64 {
+            self.requested = true;
+        } else if strength <= 0.50 {
+            self.requested = false;
+        }
+        let target = if self.requested {
+            1.0
+        } else {
+            ((strength - 0.22) / 0.38).clamp(0.0, 1.0) * 0.58
+        };
+        let mut step = target - self.eyelid;
+        let limit = dt / if step > 0.0 { 0.075 } else { 0.110 };
+        if target > 0.0 && target < 1.0 {
+            step *= 1.0 - (-dt / 0.065).exp();
+        }
+        self.eyelid += step.clamp(-limit, limit);
+        self.sheet = 1.0 - eye_openness(self.eyelid) >= 0.66;
+        if self.eyelid >= 0.65 || smile >= 0.5 {
+            self.eye_was_closed = true;
+        } else if self.eye_was_closed && self.eyelid <= 0.001 && smile <= 0.001 {
+            self.eye_was_closed = false;
+            self.opened_at = Some(now);
+        }
+    }
+
     fn update(
         &mut self,
         left: f32,
@@ -614,6 +772,7 @@ impl ClosedEyeState {
         delta: std::time::Duration,
         now: std::time::Instant,
     ) -> (f32, bool) {
+        self.live = true;
         if self.sheet {
             if self.low_time > std::time::Duration::from_millis(350) {
                 self.sheet = false;
@@ -671,21 +830,45 @@ impl ClosedEyeState {
         (self.eyelid, self.sheet)
     }
 
-    fn release_live(&mut self) {
-        self.eyelid = 0.0;
-        self.eye_was_closed = false;
+    fn release_live(&mut self, expressions: &mut Expressions) {
+        if !self.live {
+            return;
+        }
+        // A lost stream cannot send the open transition for a latched sheet.
+        // Leave newer reactions and short-lived mouth/eye overrides to expire.
+        if self.sheet && matches!(expressions.eyes, Some((Eyes::Closed, _))) {
+            expressions.eyes = None;
+        }
+        expressions.refresh = std::time::Duration::ZERO;
+        expressions.wanted = (false, false);
+        *self = Self::default();
     }
+}
 
-    fn update_glint(&mut self, head_x: f32, head_y: f32, delta: std::time::Duration) {
-        let kick = (head_x - self.glint_last[0] + head_y - self.glint_last[1]).clamp(-0.15, 0.15);
+#[cfg(target_os = "linux")]
+impl GlintSpring {
+    fn update_glint(&mut self, head_x: f32, head_y: f32) {
+        let dx = head_x - self.glint_last[0];
+        let dy = head_y - self.glint_last[1];
+        let kick = (dx + dy).clamp(-0.15, 0.15);
         self.glint_last = [head_x, head_y];
-        let dt = delta.as_secs_f32();
+        // Android advances the glint once per sample at 16 ms, unlike the eyelids.
+        // Feeding a stalled frame duration into this spring can amplify its velocity.
+        let dt = 0.016;
         self.glint_velocity +=
             kick * 16.0 + (-self.glint_stretch * 180.0 - self.glint_velocity * 16.0) * dt;
         self.glint_stretch = (self.glint_stretch + self.glint_velocity * dt).clamp(-0.22, 0.22);
     }
 
-    fn glint_amount(&self, now: std::time::Instant, pose_time: f64, openness: f32) -> f32 {
+    fn base(&self, pose_time: f64) -> f32 {
+        self.glint_stretch + (pose_time * 3.0).sin() as f32 * 0.035
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClosedEyeState {
+    // highlightJelly is sprite-local; eyeLayer applies lid compression separately.
+    fn glint_amount(&self, now: std::time::Instant, base: f32) -> f32 {
         let bounce = self.opened_at.map_or(0.0, |opened| {
             let age = now.saturating_duration_since(opened).as_secs_f32();
             if (0.0..1.2).contains(&age) {
@@ -694,9 +877,7 @@ impl ClosedEyeState {
                 0.0
             }
         });
-        (self.glint_stretch + (pose_time * 3.0).sin() as f32 * 0.035 + bounce * 0.98)
-            .clamp(-0.50, 0.60)
-            * openness
+        (base + bounce * 0.98).clamp(-0.50, 0.60)
     }
 }
 
@@ -807,6 +988,7 @@ struct LiftJoint {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 struct LiftBank {
+    pointer_origin: Option<std::time::Instant>,
     time: Option<f32>,
     held: bool,
     weight: f32,
@@ -824,6 +1006,7 @@ struct LiftBank {
 impl Default for LiftBank {
     fn default() -> Self {
         Self {
+            pointer_origin: None,
             time: None,
             held: false,
             weight: 0.0,
@@ -851,6 +1034,20 @@ impl LiftBank {
         (0.32, 0.6, 3.1, 0.62),
         (0.37, 0.6, 3.0, 0.62),
     ];
+
+    // Pointer motion and its release must settle even while the pose clock is paused.
+    // Rebase each settled gesture to keep sub-frame precision after long uptimes.
+    fn step_pointer(&mut self, now: std::time::Instant, position: (f32, f32), held: bool) {
+        if !held && self.weight == 0.0 {
+            return;
+        }
+        let origin = *self.pointer_origin.get_or_insert(now);
+        let age = now.saturating_duration_since(origin).as_secs_f32();
+        self.step(age, position.0, position.1, 320.0, held);
+        if !held && self.weight == 0.0 {
+            *self = Self::default();
+        }
+    }
 
     fn step(&mut self, time: f32, x: f32, y: f32, size: f32, held: bool) {
         if !time.is_finite() {
@@ -935,6 +1132,57 @@ impl LiftBank {
         let scale = self.weight * 180.0 / std::f32::consts::PI;
         self.joints.map(|joint| joint.angle * scale)
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq)]
+enum InteractionSquash {
+    Pet,
+    Rebound(f32),
+}
+
+#[cfg(target_os = "linux")]
+impl InteractionSquash {
+    fn sample_at(
+        self,
+        started: std::time::Duration,
+        now: std::time::Duration,
+    ) -> Option<(Self, (f32, f32))> {
+        self.sample(now.saturating_sub(started).as_secs_f32())
+            .map(|sample| (self, sample))
+    }
+
+    fn compose(self, hop: f32, scale: [f32; 2], sample: (f32, f32), live: bool) -> (f32, [f32; 2]) {
+        match self {
+            // Android live pose returns before the pet-action override.
+            Self::Pet if live => (hop, scale),
+            Self::Pet => (0.0, [sample.0, sample.1]),
+            Self::Rebound(_) => (hop, [scale[0] * sample.0, scale[1] * sample.1]),
+        }
+    }
+
+    fn sample(self, seconds: f32) -> Option<(f32, f32)> {
+        match self {
+            Self::Pet => pet_squash_pose(seconds),
+            Self::Rebound(strength) => squash_pose(seconds, strength),
+        }
+    }
+}
+
+// Android wardrobe.txt:436. Start at rest, compress, then ring down to rest.
+#[cfg(target_os = "linux")]
+fn pet_squash_pose(seconds: f32) -> Option<(f32, f32)> {
+    let u = seconds.max(0.0) / 0.48;
+    if u >= 1.0 {
+        return None;
+    }
+    let squash = if u < 0.22 {
+        -(u / 0.22 * std::f32::consts::FRAC_PI_2).sin() * 0.105
+    } else {
+        let rebound = (u - 0.22) / 0.78;
+        (rebound * std::f32::consts::TAU).cos() * -0.105 * (1.0 - rebound).powi(2)
+    };
+    Some((1.0 - squash * 0.65, 1.0 + squash))
 }
 
 #[cfg(target_os = "linux")]
@@ -1176,6 +1424,9 @@ fn pack_layer_textures(
 
 #[cfg(target_os = "linux")]
 struct OutfitBundle {
+    eye_sides: Option<Vec<usize>>,
+    glint_centers: Vec<Option<f32>>,
+    ears: Vec<Option<EarPivot>>,
     layers: Vec<LayerPixels>,
     pages: Vec<TexturePage>,
     rig_scale: f32,
@@ -1273,12 +1524,12 @@ fn load_outfit_bundle(
         let bone = bone.parse::<usize>()?;
         let role = role.parse::<u8>()?;
         if bone > 9
-            || role > 13
+            || role > 15
             || (bone >= 5 && legs.is_none())
             || (bone >= 3 && shoulders.is_none())
             || !matches!(eye, "0" | "1")
             || (matches!(role, 1 | 3 | 5 | 12 | 13) && eye != "1")
-            || (matches!(role, 2 | 4 | 6) && eye != "0")
+            || (matches!(role, 2 | 4 | 6 | 14 | 15) && eye != "0")
             || (role == 7 && eye != "1")
         {
             return Err(format!("invalid layer animation tag at {index}").into());
@@ -1298,7 +1549,63 @@ fn load_outfit_bundle(
     if rows.is_empty() || rows.len() > 512 {
         return Err("expected 1–512 local layers".into());
     }
+    let mut pivots = vec![None; rows.len()];
+    match std::fs::read_to_string(directory.join("ears.txt")) {
+        Ok(data) => {
+            for line in data.lines() {
+                let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                let [index, side, x, y, sign] = fields.as_slice() else {
+                    return Err("invalid ear record".into());
+                };
+                let index = index.parse::<usize>()?;
+                let side = side.parse::<usize>()?;
+                let pivot = Vec2 {
+                    x: x.parse()?,
+                    y: y.parse()?,
+                };
+                let sign = sign.parse::<f32>()?;
+                if index >= rows.len()
+                    || pivots[index].is_some()
+                    || side > 1
+                    || !pivot.x.is_finite()
+                    || !pivot.y.is_finite()
+                    || sign.abs() != 1.0
+                    || rows[index].6
+                    || rows[index].7 != 1
+                    || rows[index].8 != 0
+                {
+                    return Err("invalid ear pivot".into());
+                }
+                pivots[index] = Some(EarPivot { side, pivot, sign });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     rows.sort_by_key(|row| row.0);
+    let ears = rows.iter().map(|row| pivots[row.5]).collect();
+    // Android stretches each highlight about 9% / 91% of the unsplit sheet.
+    // Only reconstruct adjacent exported pairs; legacy singles keep their center.
+    let mut glint_centers = vec![None; rows.len()];
+    for (rank, pair) in rows.windows(2).enumerate() {
+        let (z, x, y, w, h, index, _, bone, role) = pair[0];
+        let (rz, rx, ry, rw, rh, ri, _, rb, rr) = pair[1];
+        if role == 12
+            && rr == 12
+            && bone == 1
+            && rb == 1
+            && z == rz
+            && ri == index + 1
+            && glint_centers[rank].is_none()
+            && h == rh
+            && y == ry
+            && (rx - (x + w as f32)).abs() < 0.001
+        {
+            let width = w as f32 + rw as f32;
+            glint_centers[rank] = Some(x + width * 0.09);
+            glint_centers[rank + 1] = Some(x + width * 0.91);
+        }
+    }
     let mut layers = Vec::with_capacity(rows.len());
     for (rank, (_, x, y, w, h, index, eye, bone, role)) in rows.into_iter().enumerate() {
         if !x.is_finite() || !y.is_finite() || w == 0 || h == 0 || w > max_width || h > max_height {
@@ -1330,7 +1637,26 @@ fn load_outfit_bundle(
     for layer in &mut layers {
         layer.rgba = Vec::new();
     }
+    // Only enable independent lids when both sides have base and closed art.
+    let eye_sides = pivot.and_then(|waist| {
+        let mid = waist.x + 0.5 * rig_scale;
+        let mut present = [[false; 2]; 2];
+        let sides = layers
+            .iter()
+            .map(|layer| {
+                let side = usize::from(layer.x + layer.w as f32 * 0.5 >= mid);
+                if layer.bone == 1 && matches!(layer.role, 1 | 7) {
+                    present[side][usize::from(layer.role == 7)] = true;
+                }
+                side
+            })
+            .collect();
+        (present == [[true; 2]; 2]).then_some(sides)
+    });
     Ok(OutfitBundle {
+        eye_sides,
+        glint_centers,
+        ears,
         layers,
         pages,
         rig_scale,
@@ -1360,10 +1686,118 @@ fn stage_scale(
 }
 
 #[cfg(target_os = "linux")]
+fn visible_layer_hit(
+    point: nes_render_api::Vec2,
+    alphas: &[u8],
+    mut pose_for: impl FnMut(usize) -> (usize, nes_render_api::Affine2),
+) -> (bool, bool) {
+    let mut hit = false;
+    for (rank, &alpha) in alphas.iter().enumerate() {
+        if alpha == 0 {
+            continue;
+        }
+        let (bone, pose) = pose_for(rank);
+        if hit && bone != 1 {
+            continue;
+        }
+        let Some(inverse) = pose.inverse() else {
+            continue;
+        };
+        let local = inverse.apply(point);
+        if (0.0..16.0).contains(&local.x) && (0.0..16.0).contains(&local.y) {
+            if bone == 1 {
+                return (true, true);
+            }
+            hit = true;
+        }
+    }
+    (hit, false)
+}
+
+#[cfg(target_os = "linux")]
 fn sprite_rect(x: f32, y: f32, w: f32, h: f32) -> nes_render_api::Affine2 {
     use nes_render_api::Affine2;
     // Registered textures draw on a 16×16 local quad, regardless of their upload size.
     Affine2::translation(x, y).mul(&Affine2::scale(w / 16.0, h / 16.0))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct EarPivot {
+    side: usize,
+    pivot: nes_render_api::Vec2,
+    sign: f32,
+}
+
+#[cfg(target_os = "linux")]
+struct EarMotion {
+    next: Option<f64>,
+    start: f64,
+    lag: f64,
+    amplitudes: [f64; 2],
+    rng: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl EarMotion {
+    fn new(seed: u32) -> Self {
+        Self {
+            next: None,
+            start: -100.0,
+            lag: 0.1,
+            amplitudes: [16.0, 15.04],
+            rng: seed,
+        }
+    }
+
+    fn drop_angle(age: f64, amplitude: f64) -> f64 {
+        if !(0.0..=1.65).contains(&age) {
+            return 0.0;
+        }
+        if age < 0.30 {
+            let u = age / 0.30;
+            return amplitude * u * u * (3.0 - 2.0 * u);
+        }
+        if age < 0.43 {
+            return amplitude;
+        }
+        let u = age - 0.43;
+        let (sin, cos) = (12.95 * u).sin_cos();
+        amplitude * (-5.32 * u).exp() * (cos + 5.32 / 12.95 * sin)
+    }
+
+    fn pose_angles(&mut self, t: f64, enabled: bool) -> [f32; 2] {
+        if !enabled {
+            // Static redraws (e.g. a blink or pointer event) must not advance ears.
+            self.next = None;
+            self.start = -100.0;
+            return [0.0; 2];
+        }
+        self.angles(t)
+    }
+
+    fn angles(&mut self, t: f64) -> [f32; 2] {
+        if t >= *self.next.get_or_insert(t + 0.8) {
+            let mut sample = || {
+                self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f64::from(self.rng) / 4294967296.0
+            };
+            self.start = t;
+            let amplitude = 12.0 + sample() * 8.0;
+            self.lag = 0.06 + sample() * 0.08;
+            self.amplitudes = [
+                amplitude * (0.94 + sample() * 0.12),
+                amplitude * (0.86 + sample() * 0.13),
+            ];
+            self.next = Some(t + 2.65 + sample() * 1.3);
+        }
+        std::array::from_fn(|side| {
+            let age = t - self.start - if side == 1 { self.lag } else { 0.0 };
+            let drop = Self::drop_angle(age, self.amplitudes[side]);
+            let sway = (t * 1.2 + side as f64 * 0.8).sin() * 0.35;
+            (sway + if side == 0 { -drop } else { drop }).to_radians() as f32
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1431,25 +1865,93 @@ fn eye_vertical_scale(lid: f32) -> f32 {
 }
 
 #[cfg(target_os = "linux")]
-fn eye_layer_pose(
-    root: &nes_render_api::Affine2,
-    head: &nes_render_api::Affine2,
+fn eye_follow(x: f32, y: f32, openness: f32, rig_scale: f32) -> (f32, f32) {
+    // Android eyeLayer: gaze fades with lid closure in source canvas units.
+    (
+        x * 13.0 * openness * rig_scale,
+        y * 8.0 * openness * rig_scale,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn live_lid_axis(waist: Option<nes_render_api::Vec2>, rig_scale: f32) -> Option<f32> {
+    // Android eyeLayer uses one canvas axis for eyes, pupils and highlights.
+    waist.map(|point| point.y + (868.0 - 1305.0) * rig_scale)
+}
+
+#[cfg(target_os = "linux")]
+fn live_head_warp(pivot: nes_render_api::Vec2, x: f32, pitch: f32) -> nes_render_api::Affine2 {
+    // Android bone(): both head and hair use (762, 985), not the hair pivot.
+    let narrow = x.abs() * 0.025;
+    let shear = x * 0.018;
+    let shorten = pitch * 0.035;
+    nes_render_api::Affine2 {
+        a: 1.0 - narrow,
+        b: 0.0,
+        c: -shear,
+        d: 1.0 - shorten,
+        tx: pivot.x * narrow + pivot.y * shear,
+        ty: pivot.y * shorten,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tracked_mouth_rect(
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    follow_x: f32,
+    role: u8,
+    head_x: f32,
+    head_pitch: f32,
+    mouth: f32,
+    rig_scale: f32,
+) -> nes_render_api::Affine2 {
+    // Android spriteDraw: compress only the open sheet around its own center.
+    // The capture stream has no lateral mouth channel, so mouthX stays neutral.
+    let height = if role == 15 {
+        h * (0.82 + (mouth / 0.5).clamp(0.0, 1.0) * 0.18)
+    } else {
+        h
+    };
+    sprite_rect(
+        x + head_x * 16.0 * rig_scale,
+        y + head_pitch * 7.0 * rig_scale + (h - height) * 0.5,
+        w,
+        height,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn eye_layer_pose(
+    face: &nes_render_api::Affine2,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    follow: (f32, f32),
+    lid_axis: Option<(f32, f32)>,
+    glint_center: Option<f32>,
     scale_x: f32,
     scale_y: f32,
 ) -> nes_render_api::Affine2 {
     use nes_render_api::Affine2;
-    let center = (x + w * 0.5, y + h * 0.5);
-    let local = Affine2::translation(center.0, center.1)
-        .mul(&Affine2::scale(scale_x, scale_y))
-        .mul(&Affine2::translation(-center.0, -center.1))
-        .mul(&sprite_rect(x, y, w, h));
-    root.mul(&Affine2::translation(follow_x, 0.0))
-        .mul(head)
+    let center = (glint_center.unwrap_or(x + w * 0.5), y + h * 0.5);
+    // Only the lid squash shares the axis. Glint stretch stays sprite-local.
+    let shift = lid_axis.map_or(0.0, |(axis, lid_scale)| {
+        (axis - center.1) * (1.0 - lid_scale)
+    });
+    // The local transform is axis-aligned. Fold the pivot and 16px quad into
+    // one matrix, keeping the translation grouping of T(center) S T(-center).
+    let local = Affine2 {
+        a: scale_x * (w / 16.0),
+        d: scale_y * (h / 16.0),
+        tx: scale_x * x + (center.0 - scale_x * center.0),
+        ty: scale_y * y + ((center.1 + shift) - scale_y * center.1),
+        ..Affine2::IDENTITY
+    };
+    // Gaze stays inside the already composed head bone.
+    face.mul(&Affine2::translation(follow.0, follow.1))
         .mul(&local)
 }
 
@@ -1472,20 +1974,36 @@ fn arm_is_up([left, right]: [f32; 2]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn arm_z_change(applied: bool, raised: bool, role: u8, rank: usize) -> Option<i32> {
+    if applied == raised {
+        return None;
+    }
+    let lifted = match role {
+        8 => 3800,
+        9 => 3801,
+        10 => 3802,
+        11 => 3000,
+        _ => return None,
+    };
+    Some(if raised { lifted } else { 1 + rank as i32 })
+}
+
+#[cfg(target_os = "linux")]
 fn layer_poses(
     root: nes_render_api::Affine2,
     head: nes_render_api::Affine2,
     hair: nes_render_api::Affine2,
     arms: [nes_render_api::Affine2; 2],
+    live_parent: Option<nes_render_api::Affine2>,
 ) -> [nes_render_api::Affine2; 5] {
-    // Godot applies Head then Hair in canvas coordinates, then the parent Root.
-    [
-        root,
-        root.mul(&head),
-        root.mul(&hair).mul(&head),
-        root.mul(&arms[0]),
-        root.mul(&arms[1]),
-    ]
+    let face = live_parent.unwrap_or(root).mul(&head);
+    let locks = match live_parent {
+        // Android nests hair rotation inside head rotation, even at neutral warp.
+        Some(_) => face.mul(&hair),
+        // Preserve the legacy canvas order outside live tracking.
+        None => root.mul(&hair).mul(&head),
+    };
+    [root, face, locks, root.mul(&arms[0]), root.mul(&arms[1])]
 }
 
 #[cfg(target_os = "linux")]
@@ -1539,6 +2057,16 @@ impl AnimationClock {
         }
         let delta = now.duration_since(self.anchor);
         self.elapsed + if self.slow { delta / 2 } else { delta }
+    }
+
+    // The animation origin stays fixed across speed changes, unlike anchor.
+    fn sample(
+        &self,
+        origin: std::time::Instant,
+        now: std::time::Instant,
+    ) -> (std::time::Instant, std::time::Duration) {
+        let elapsed = self.time(now);
+        (origin + elapsed, elapsed)
     }
 
     fn change(&mut self, now: std::time::Instant, paused: bool, slow: bool) {
@@ -1648,12 +2176,37 @@ mod tests {
 
     #[test]
     fn outfit_reload_keeps_non_expression_layers_opaque() {
-        for role in [0, 8, 9, 10, 11, 12] {
+        for role in [0, 8, 9, 10, 11] {
             assert_eq!(
                 super::ExpressionLook(super::Eyes::Closed, super::Mouth::Wow).alpha(role, true),
                 255
             );
         }
+    }
+
+    #[test]
+    fn ear_motion_delays_then_rebounds_and_freezes_with_pose_clock() {
+        use super::EarMotion;
+        let mut ears = EarMotion::new(7);
+        ears.angles(10.0);
+        assert_eq!(ears.next, Some(10.8));
+        ears.angles(10.8);
+        assert!((0.06..0.14).contains(&ears.lag));
+        assert!((13.45..14.75).contains(&ears.next.unwrap()));
+        let early = ears.angles(10.86);
+        assert!(early[0].to_degrees() < -0.7 && early[1].to_degrees().abs() <= 0.35);
+        let peak = ears.angles(11.22);
+        assert!(peak[0].to_degrees() < -10.0 && peak[1].to_degrees() > 9.0);
+        assert_eq!(peak, ears.angles(11.22));
+        assert!(EarMotion::drop_angle(0.65, 16.0) < 0.0);
+        assert_eq!(EarMotion::drop_angle(1.66, 16.0), 0.0);
+        ears.angles(20.0);
+        assert_eq!(ears.start, 20.0);
+        assert_eq!(ears.pose_angles(20.35, false), [0.0; 2]);
+        assert_eq!(ears.pose_angles(21.0, false), [0.0; 2]);
+        let resumed = ears.pose_angles(21.1, true);
+        assert!(resumed.iter().all(|a| a.to_degrees().abs() <= 0.351));
+        assert_eq!(ears.next, Some(21.1 + 0.8));
     }
 
     #[test]
@@ -1677,6 +2230,62 @@ mod tests {
         let bundle = load_outfit_bundle(&directory, 288, 280).unwrap();
         assert_eq!(bundle.layers.len(), 1);
         assert_eq!(bundle.layers[0].role, 12);
+        assert_eq!(bundle.glint_centers, vec![None]);
+        std::fs::write(directory.join("1.rgba"), [255u8; 12]).unwrap();
+        std::fs::write(
+            directory.join("layers.txt"),
+            "1 4 5 2 1 1 1 12\n1 6 5 3 1 1 1 12",
+        )
+        .unwrap();
+        let paired = load_outfit_bundle(&directory, 288, 280).unwrap();
+        for (rank, expected) in [4.45, 8.55].into_iter().enumerate() {
+            let center = paired.glint_centers[rank].unwrap();
+            assert!((center - expected).abs() < 1e-5);
+            let layer = &paired.layers[rank];
+            let identity = nes_render_api::Affine2::translation(0.0, 0.0);
+            let pose = super::eye_layer_pose(
+                &identity,
+                layer.x,
+                layer.y,
+                layer.w as f32,
+                1.0,
+                (0.0, 0.0),
+                None,
+                Some(center),
+                1.1,
+                0.75,
+            );
+            let local_x = 16.0 * (center - layer.x) / layer.w as f32;
+            let fixed = pose.apply(nes_render_api::Vec2::new(local_x, 8.0));
+            assert!((fixed.x - expected).abs() < 1e-5);
+        }
+        std::fs::write(
+            directory.join("layers.txt"),
+            "1 4 5 2 1 1 1 12\n1 7 5 3 1 1 1 12",
+        )
+        .unwrap();
+        let separate = load_outfit_bundle(&directory, 288, 280).unwrap();
+        assert_eq!(separate.glint_centers, vec![None, None]);
+        std::fs::write(directory.join("layers.txt"), "1 4 5 2 1 1 1 12\n").unwrap();
+        assert!(bundle.ears[0].is_none());
+        let ears = directory.join("ears.txt");
+        std::fs::write(&ears, "0 1 8 9 -1").unwrap();
+        assert!(load_outfit_bundle(&directory, 288, 280).is_err());
+        std::fs::write(
+            directory.join("layers.txt"),
+            "1 4 5 2 1 0 1 0\n0 4 5 2 1 0 1 0",
+        )
+        .unwrap();
+        std::fs::write(directory.join("1.rgba"), [255u8; 8]).unwrap();
+        let sorted = load_outfit_bundle(&directory, 288, 280).unwrap();
+        assert!(sorted.ears[0].is_none());
+        assert_eq!(sorted.ears[1].unwrap().sign, -1.0);
+        for bad in ["0 1 NaN 9 1", "0 2 8 9 1", "0 0 8 9 1\n0 1 8 9 1"] {
+            std::fs::write(&ears, bad).unwrap();
+            assert!(load_outfit_bundle(&directory, 288, 280).is_err());
+        }
+        std::fs::write(&ears, "").unwrap();
+        std::fs::write(directory.join("layers.txt"), "1 4 5 2 1 1 1 12\n").unwrap();
         assert!(bundle.layers[0].eye);
         assert_eq!(bundle.rig_scale, 1.0);
         assert_eq!(bundle.heart_anchor, super::DEFAULT_HEART_ANCHOR);
@@ -1746,6 +2355,15 @@ mod tests {
         assert_eq!(bubble.visible(at(2600), false, true), None);
         assert_eq!(bubble.visible(at(4599), true, true), Some("first"));
         assert_eq!(bubble.visible(at(4600), true, true), None);
+    }
+
+    #[test]
+    fn dialogue_metrics_keep_spacing_without_counting_missing_glyphs() {
+        use super::dialogue_metrics;
+
+        assert_eq!(dialogue_metrics(Some("! 中~"), None), (64.0, 2));
+        assert_eq!(dialogue_metrics(Some("..."), None), (48.0, 3));
+        assert_eq!(dialogue_metrics(None, None), (0.0, 0));
     }
 
     #[test]
@@ -1962,8 +2580,31 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn dance_obeys_speed_pause_and_switches_while_frozen() {
+        let start = std::time::Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut clock = super::AnimationClock {
+            anchor: start,
+            elapsed: Duration::ZERO,
+            paused: false,
+            slow: true,
+        };
+        let mut dance = super::MotionSelection::default();
+        dance.on_button(2, clock.time(at(2)));
+        assert!(!dance.frozen(clock.paused, true)); // no-sway only stops idle motion
+        assert_eq!(dance.phase(clock.time(at(6))), Some(2.0));
+        clock.change(at(6), true, false);
+        assert!(dance.frozen(clock.paused, false));
+        assert_eq!(dance.phase(clock.time(at(12))), Some(2.0));
+        dance.on_button(2, clock.time(at(12)));
+        assert_eq!(dance.phase(clock.time(at(15))), Some(0.0));
+        clock.change(at(15), false, false);
+        assert_eq!(dance.phase(clock.time(at(16))), Some(1.0));
+    }
+
+    #[test]
     fn non_motion_buttons_preserve_selected_pose_and_dance_phase() {
-        let now = std::time::Instant::now();
+        let now = Duration::ZERO;
         let later = now + Duration::from_secs(2);
         let mut selected = super::MotionSelection::default();
         for button in [0, 1, 4, 5] {
@@ -1995,7 +2636,7 @@ mod tests {
 
     #[test]
     fn face_overlay_releases_to_prior_dance_or_stand_without_restarting() {
-        let now = std::time::Instant::now();
+        let now = Duration::ZERO;
         for button in [2, 3] {
             let mut selected = super::MotionSelection::default();
             selected.on_button(button, now);
@@ -2103,6 +2744,123 @@ mod tests {
     }
 
     #[test]
+    fn lift_overrides_both_lids_without_changing_mouth_or_latching_on_cancel() {
+        use super::{ExpressionLook, Eyes, Mouth};
+        for eyes in [Eyes::Base, Eyes::Smile, Eyes::Closed, Eyes::IdleBlink] {
+            for mouth in [Mouth::Base, Mouth::TrackedOpen, Mouth::TrackedClosed] {
+                let current = ExpressionLook(eyes, mouth);
+                let lids = [true, false];
+                let (lift, sheets) = current.for_lift(true, true, lids);
+                for closed in sheets {
+                    let visible = lift.for_lid(closed);
+                    assert_eq!(visible, ExpressionLook(Eyes::Wow, mouth));
+                    assert_eq!(visible.alpha(5, true), 255);
+                    assert_eq!(visible.alpha(7, true), 0);
+                }
+                assert_eq!(current.for_lift(false, true, lids), (current, lids));
+                assert_eq!(current.for_lift(true, false, lids), (current, lids));
+            }
+        }
+    }
+
+    #[test]
+    fn petting_keeps_smile_through_live_refresh_and_blink_until_expiry() {
+        use super::{ExpressionLook, Expressions, Eyes, Mouth};
+        let now = std::time::Instant::now();
+        let until = now + Duration::from_millis(1400);
+        let pet = ExpressionLook(Eyes::Smile, Mouth::Open);
+        for paired in [false, true] {
+            let mut expressions = Expressions::default();
+            expressions.react(pet, until);
+            for ms in [250, 500, 1400] {
+                let at = now + Duration::from_millis(ms);
+                expressions.update_face(FacePose::default(), at, Duration::from_millis(250), true);
+                let look = expressions.rendered_look(at, paired, true);
+                assert_eq!(look.for_lid(true), pet);
+                assert_eq!(look.alpha(12, true), 0);
+            }
+            let after = until + Duration::from_millis(1);
+            let look = expressions.rendered_look(after, paired, true);
+            assert_eq!(look.0, Eyes::Base);
+            assert_eq!(
+                look.1,
+                if paired {
+                    Mouth::TrackedClosed
+                } else {
+                    Mouth::Base
+                }
+            );
+            assert_eq!(look.for_lid(true).0, Eyes::Closed);
+        }
+    }
+
+    #[test]
+    fn paired_live_mouth_is_exclusive_and_yields_to_pet_reactions() {
+        use super::{ExpressionLook, Expressions, Eyes, Mouth};
+        let mut expressions = Expressions::default();
+        let now = std::time::Instant::now();
+        let visible = |look: ExpressionLook| {
+            [2, 4, 6, 14, 15]
+                .into_iter()
+                .filter(|&role| look.alpha(role, false) != 0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(expressions.rendered_look(now, true, true)), [14]);
+        expressions.react(
+            ExpressionLook(Eyes::Smile, Mouth::Open),
+            now + Duration::from_millis(50),
+        );
+        let pose = FacePose {
+            mouth: 0.4,
+            ..FacePose::default()
+        };
+        expressions.update_face(pose, now, Duration::ZERO, true);
+        assert_eq!(visible(expressions.rendered_look(now, true, true)), [4]);
+        let later = now + Duration::from_millis(60);
+        assert_eq!(visible(expressions.rendered_look(later, true, true)), [15]);
+        assert_eq!(visible(expressions.rendered_look(later, false, true)), [4]);
+        assert_eq!(visible(expressions.rendered_look(later, true, false)), [2]);
+    }
+
+    #[test]
+    fn tracked_mouth_holds_exact_thresholds_and_updates_during_blinks() {
+        use super::{Expressions, Mouth};
+        for independent in [false, true] {
+            let mut expressions = Expressions::default();
+            let mut now = std::time::Instant::now();
+            let dt = Duration::from_millis(16);
+            // Include Android's closed, open, held, closedAgain QA sequence.
+            for (mouth, open) in [
+                (0.0, false),
+                (0.55, true),
+                (0.10, true),
+                (0.02, false),
+                (0.14, false),
+                (0.141, true),
+                (0.24, true),
+                (0.14, true),
+                (0.07, true),
+                (0.069, false),
+                (0.07, false),
+                (0.10, false),
+            ] {
+                now += dt;
+                let pose = FacePose {
+                    mouth,
+                    blink_right: 1.0,
+                    ..FacePose::default()
+                };
+                expressions.update_face(pose, now, dt, independent);
+                assert_eq!(
+                    expressions.look(now).1 == Mouth::Open,
+                    open,
+                    "score {mouth}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn live_face_expressions_use_hysteresis_and_swap_original_layers() {
         let neutral = FacePose {
             smile: 0.31,
@@ -2124,7 +2882,7 @@ mod tests {
         );
         let released = FacePose {
             smile: 0.11,
-            mouth: 0.24,
+            mouth: 0.06,
             ..FacePose::default()
         };
         assert_eq!(
@@ -2144,7 +2902,10 @@ mod tests {
                 let expected = if role == eye || role == mouth { 255 } else { 0 };
                 assert_eq!(look.alpha(role, true), expected);
             }
-            assert_eq!(look.alpha(12, true), 255);
+            assert_eq!(
+                look.alpha(12, true),
+                if matches!(eye, 1 | 5) { 255 } else { 0 }
+            );
         }
     }
 
@@ -2167,11 +2928,20 @@ mod tests {
                 (Eyes::Closed, 7),
                 (Eyes::IdleBlink, if has_sheet { 13 } else { 1 }),
             ] {
-                for (mouth, mouth_role) in [(Mouth::Base, 2), (Mouth::Open, 4), (Mouth::Wow, 6)] {
+                for (mouth, mouth_role) in [
+                    (Mouth::Base, 2),
+                    (Mouth::Open, 4),
+                    (Mouth::Wow, 6),
+                    (Mouth::TrackedClosed, 14),
+                    (Mouth::TrackedOpen, 15),
+                ] {
                     let look = ExpressionLook(eyes, mouth);
                     for &(role, item) in &layers {
-                        let expected =
-                            !matches!(role, 1..=7 | 13) || role == eye_role || role == mouth_role;
+                        let expected = match role {
+                            12 => matches!(eye_role, 1 | 5),
+                            1..=7 | 13..=15 => role == eye_role || role == mouth_role,
+                            _ => true,
+                        };
                         let alpha = look.set_layer_visibility(&mut server, item, role, has_sheet);
                         assert_eq!(alpha, if expected { 255 } else { 0 });
                         assert_eq!(server.item(item).unwrap().visible, expected);
@@ -2195,15 +2965,15 @@ mod tests {
             ..FacePose::default()
         };
         let happy = ExpressionLook(Eyes::Smile, Mouth::Open);
-        expressions.update_face(smile, at(0), Duration::ZERO);
+        expressions.update_face(smile, at(0), Duration::ZERO, false);
         assert_eq!(expressions.look(at(0)), happy);
         expressions.react(ExpressionLook(Eyes::Wow, Mouth::Wow), at(900));
-        expressions.update_face(smile, at(249), Duration::from_millis(249));
+        expressions.update_face(smile, at(249), Duration::from_millis(249), false);
         assert_eq!(
             expressions.look(at(249)),
             ExpressionLook(Eyes::Wow, Mouth::Wow)
         );
-        expressions.update_face(smile, at(250), Duration::from_millis(1));
+        expressions.update_face(smile, at(250), Duration::from_millis(1), false);
         assert_eq!(expressions.look(at(600)), happy);
         assert_eq!(expressions.look(at(601)), ExpressionLook::default());
     }
@@ -2218,13 +2988,13 @@ mod tests {
             smile: 0.5,
             ..FacePose::default()
         };
-        expressions.update_face(smile, at(0), Duration::ZERO);
+        expressions.update_face(smile, at(0), Duration::ZERO, false);
         let wink = FacePose {
             blink_right: 0.64,
             mouth: 0.7,
             ..smile
         };
-        expressions.update_face(wink, at(10), Duration::from_millis(10));
+        expressions.update_face(wink, at(10), Duration::from_millis(10), false);
         assert_eq!(
             expressions.look(at(10)),
             ExpressionLook(Eyes::Smile, Mouth::Open)
@@ -2243,11 +3013,162 @@ mod tests {
             expressions.look(at(353)),
             ExpressionLook(Eyes::Base, Mouth::Open)
         );
-        expressions.update_face(smile, at(354), Duration::from_millis(1));
+        expressions.update_face(smile, at(354), Duration::from_millis(1), false);
         assert_eq!(
             expressions.look(at(354)),
             ExpressionLook(Eyes::Smile, Mouth::Base)
         );
+    }
+
+    #[test]
+    fn paired_smile_has_hysteresis_and_delays_rebound_until_neutral() {
+        use super::{ClosedEyeState, Expressions, Eyes};
+        let mut expressions = Expressions::default();
+        let mut lid = ClosedEyeState::default();
+        let mut now = std::time::Instant::now();
+        for (score, ms, smiling) in [
+            (0.18, 100, false),
+            (0.19, 40, false),
+            (0.12, 30, true),
+            (0.09, 60, true),
+            (0.08, 80, true),
+            (0.12, 20, false),
+            (0.0, 90, false),
+        ] {
+            let dt = Duration::from_millis(ms);
+            now += dt;
+            let pose = FacePose {
+                smile: score,
+                ..FacePose::default()
+            };
+            expressions.update_face(pose, now, dt, true);
+            lid.update_side(0.0, expressions.smile.amount, dt, now);
+            let look = expressions.look(now);
+            assert_eq!(look.0 == Eyes::Smile, smiling);
+            if smiling {
+                assert_eq!(look.for_lid(true).0, Eyes::Smile);
+            }
+            assert_eq!(lid.opened_at.is_some(), score == 0.0);
+        }
+        assert_eq!(lid.opened_at, Some(now));
+    }
+
+    #[test]
+    fn independent_wink_changes_only_one_sheet_and_rebounds_at_full_open() {
+        use super::{ClosedEyeState, ExpressionLook, Eyes, Mouth};
+        let start = std::time::Instant::now();
+        let mut lids: [ClosedEyeState; 2] = Default::default();
+        let mut at = start;
+        let look = ExpressionLook(Eyes::Base, Mouth::Open);
+        for (ms, strength, closed) in [
+            (75, 0.64, true),
+            (16, 0.52, true),
+            (55, 0.0, false),
+            (55, 0.0, false),
+        ] {
+            let dt = Duration::from_millis(ms);
+            at += dt;
+            lids[0].update_side(strength, 0.0, dt, at);
+            lids[1].update_side(0.0, 0.0, dt, at);
+            assert_eq!(lids[0].sheet, closed);
+            assert_eq!(lids[1].eyelid, 0.0);
+            assert_eq!(lids[1].opened_at, None);
+            for lid in &lids {
+                let view = look.for_lid(lid.sheet);
+                assert_eq!(view.alpha(7, true) != 0, lid.sheet);
+                assert_eq!(view.alpha(1, true) != 0, !lid.sheet);
+                assert_eq!(view.alpha(12, true) != 0, !lid.sheet);
+                assert_eq!(view.alpha(4, true), 255);
+            }
+            assert_eq!(
+                lids[0].opened_at,
+                (at == start + Duration::from_millis(201)).then_some(at)
+            );
+        }
+    }
+
+    #[test]
+    fn partial_lid_eases_and_caps_long_frames_without_closing() {
+        let mut lid = super::ClosedEyeState::default();
+        let now = std::time::Instant::now();
+        lid.update_side(0.60, 0.0, Duration::from_secs(1), now);
+        let expected = 0.58 * (1.0 - (-100.0_f32 / 65.0).exp());
+        assert!((lid.eyelid - expected).abs() < 1e-5);
+        assert!(!lid.sheet && !lid.requested);
+        lid.update_side(1.0, 0.0, Duration::from_millis(75), now);
+        lid.update_side(0.50, 0.0, Duration::from_millis(16), now);
+        assert!(!lid.requested && lid.eyelid < 1.0);
+    }
+
+    #[test]
+    fn paired_stream_loss_drops_smile_lease_but_keeps_pet_deadline() {
+        use super::{ExpressionLook, Expressions, Eyes, Mouth};
+        let now = std::time::Instant::now();
+        let pet = ExpressionLook(Eyes::Smile, Mouth::Open);
+        for petting in [false, true] {
+            let mut expressions = Expressions::default();
+            let pose = FacePose {
+                smile: 1.0,
+                mouth: 0.6,
+                ..FacePose::default()
+            };
+            expressions.update_face(pose, now, Duration::from_millis(100), true);
+            assert_eq!(expressions.look(now).0, Eyes::Smile);
+            if petting {
+                expressions.react(pet, now + Duration::from_millis(80));
+            }
+            expressions.release_paired();
+            let idle = ExpressionLook::default();
+            assert_eq!(
+                expressions.rendered_look(now, true, false),
+                if petting { pet } else { idle }
+            );
+            assert_eq!(
+                expressions.rendered_look(now + Duration::from_millis(81), true, false),
+                idle
+            );
+            assert_eq!(expressions.smile.amount, 0.0);
+            assert_eq!(expressions.wanted, (false, false));
+            assert!(expressions.refresh.is_zero());
+        }
+    }
+
+    #[test]
+    fn lost_capture_releases_latched_sheet_without_erasing_reactions() {
+        use super::{ClosedEyeState, ExpressionLook, Expressions, Eyes, Mouth};
+        let now = std::time::Instant::now();
+        let mut expressions = Expressions::default();
+        let mut eyes = ClosedEyeState::default();
+        for reaction in [false, true] {
+            eyes.update(1.0, 1.0, Duration::from_millis(200), now);
+            assert!(eyes.update(1.0, 1.0, Duration::from_millis(16), now).1);
+            expressions.capture_sheet(true, now);
+            expressions.refresh = Duration::from_millis(250);
+            expressions.wanted = (true, true);
+            expressions.mouth = Some((Mouth::Open, now + Duration::from_millis(350)));
+            if reaction {
+                expressions.react(
+                    ExpressionLook(Eyes::Wow, Mouth::Open),
+                    now + Duration::from_millis(350),
+                );
+            }
+            eyes.release_live(&mut expressions);
+            assert_eq!(
+                expressions.look(now),
+                ExpressionLook(if reaction { Eyes::Wow } else { Eyes::Base }, Mouth::Open)
+            );
+            assert_eq!(
+                expressions.look(now + Duration::from_secs(1)),
+                ExpressionLook::default()
+            );
+            assert!(expressions.refresh.is_zero());
+            assert_eq!(expressions.wanted, (false, false));
+            assert_eq!(eyes.opened_at, None);
+            assert_eq!(
+                eyes.update(0.0, 0.0, Duration::from_millis(16), now),
+                (0.0, false)
+            );
+        }
     }
 
     #[test]
@@ -2327,7 +3248,18 @@ mod tests {
 
         let root = Affine2::translation(10.0, 20.0);
         let head = Affine2::translation(3.0, 4.0);
-        let posed = super::eye_layer_pose(&root, &head, 50.0, 60.0, 20.0, 10.0, 5.0, 1.2, 0.5);
+        let posed = super::eye_layer_pose(
+            &root.mul(&head),
+            50.0,
+            60.0,
+            20.0,
+            10.0,
+            (5.0, 0.0),
+            None,
+            None,
+            1.2,
+            0.5,
+        );
         let center = posed.apply(Vec2::new(8.0, 8.0));
         assert!((center.x - 78.0).abs() < 1e-5);
         assert!((center.y - 89.0).abs() < 1e-5);
@@ -2335,17 +3267,321 @@ mod tests {
         assert!((left.x - 66.0).abs() < 1e-5);
         assert!((left.y - 89.0).abs() < 1e-5);
 
-        let mut eyes = super::ClosedEyeState::default();
-        eyes.update_glint(0.05, 0.0, Duration::from_millis(16));
+        let mut eyes = super::GlintSpring::default();
+        eyes.update_glint(0.05, 0.0);
         assert!((eyes.glint_stretch - 0.0128).abs() < 1e-5);
-        assert!(
-            (eyes.glint_amount(std::time::Instant::now(), 0.0, 1.0,) - eyes.glint_stretch).abs()
-                < 1e-5
+        assert!((eyes.base(0.0) - eyes.glint_stretch).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_head_warp_preserves_exported_pivot_and_mirrors_shear() {
+        use nes_render_api::{Affine2, Vec2};
+        let pivot = Vec2::new(116.0, 143.0);
+        assert_eq!(super::live_head_warp(pivot, 0.0, 0.0), Affine2::IDENTITY);
+        for sign in [-1.0, 1.0] {
+            let warp = super::live_head_warp(pivot, sign, sign);
+            let center = warp.apply(pivot);
+            assert!((center.x - pivot.x).abs() < 0.0001);
+            assert!((center.y - pivot.y).abs() < 0.0001);
+            let p = warp.apply(Vec2::new(pivot.x + 100.0, pivot.y + 50.0));
+            assert!((p.x - (pivot.x + 97.5 - sign * 0.9)).abs() < 0.0001);
+            assert!((p.y - (pivot.y + 50.0 - sign * 1.75)).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn tracked_mouth_follows_head_and_only_squashes_open_sheet_about_center() {
+        use nes_render_api::Vec2;
+        for (role, amount, height) in [
+            (14, 0.25, 20.0),
+            (15, 0.0, 16.4),
+            (15, 0.25, 18.2),
+            (15, 0.8, 20.0),
+        ] {
+            let rect =
+                super::tracked_mouth_rect(10.0, 20.0, 30.0, 20.0, role, -0.5, 1.0, amount, 0.5);
+            let center = rect.apply(Vec2::new(8.0, 8.0));
+            let top = rect.apply(Vec2::new(0.0, 0.0));
+            let bottom = rect.apply(Vec2::new(16.0, 16.0));
+            assert_eq!(center.x, 21.0);
+            assert!((center.y - 33.5).abs() < 1e-5);
+            assert!((bottom.y - top.y - height).abs() < 1e-5);
+            assert_eq!(bottom.x - top.x, 30.0);
+        }
+    }
+
+    #[test]
+    fn eye_follow_scales_both_axes_before_root_and_outside_lid_squash() {
+        use nes_render_api::{Affine2, Vec2};
+        let gaze = super::eye_follow(1.0, -0.5, super::eye_openness(0.5), 0.5);
+        assert_eq!(gaze, (3.25, -1.0));
+        assert_eq!(super::eye_follow(-1.0, 1.0, 0.0, 1.0), (0.0, 0.0));
+        assert_eq!(super::eye_follow(0.0, 1.0, 1.0, 1.0), (0.0, 8.0));
+        let root = Affine2::scale(2.0, 2.0);
+        let head = Affine2::translation(1.0, 2.0);
+        for scale_y in [0.03, 0.5, 1.0] {
+            let pose = super::eye_layer_pose(
+                &root.mul(&head),
+                0.0,
+                0.0,
+                16.0,
+                16.0,
+                gaze,
+                None,
+                None,
+                1.0,
+                scale_y,
+            );
+            let center = pose.apply(Vec2::new(8.0, 8.0));
+            assert!((center.x - 24.5).abs() < 1e-5);
+            assert!((center.y - 18.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn folded_eye_matrix_matches_full_bone_and_pivot_chain() {
+        let root = root_pose(Vec2::new(124.0, 193.0), 0.14);
+        let head = root_pose(Vec2::new(124.0, 110.0), -0.2);
+        let face = root.mul(&head);
+        for sx in [0.91, 1.0, 1.108] {
+            for sy in [0.03, 0.515, 1.0, 1.54] {
+                let (cx, cy) = (134.3, 98.75);
+                let shift = (103.0 - cy) * (1.0 - 0.515);
+                let local = Affine2::translation(cx, cy + shift)
+                    .mul(&Affine2::scale(sx, sy))
+                    .mul(&Affine2::translation(-cx, -cy))
+                    .mul(&super::sprite_rect(126.25, 91.25, 21.0, 15.0));
+                let expected = root
+                    .mul(&head)
+                    .mul(&Affine2::translation(1.3, -2.6))
+                    .mul(&local);
+                let actual = super::eye_layer_pose(
+                    &face,
+                    126.25,
+                    91.25,
+                    21.0,
+                    15.0,
+                    (1.3, -2.6),
+                    Some((103.0, 0.515)),
+                    Some(cx),
+                    sx,
+                    sy,
+                );
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn half_lid_keeps_glint_rebound_and_rotates_gaze_with_head() {
+        let now = std::time::Instant::now();
+        let mut lid = super::ClosedEyeState::default();
+        lid.eyelid = 0.5;
+        lid.opened_at = Some(now);
+        let elapsed = now + std::time::Duration::from_millis(100);
+        let amount = lid.glint_amount(elapsed, 0.0);
+        let expected = (1.8_f32.sin() * (-0.45_f32).exp() * 0.98).min(0.60);
+        assert!((amount - expected).abs() < 1e-5);
+        let gaze = super::eye_follow(1.0, 0.0, super::eye_openness(lid.eyelid), 1.0);
+        let head = root_pose(Vec2::new(8.0, 8.0), 0.2);
+        let pose = super::eye_layer_pose(
+            &head,
+            0.0,
+            0.0,
+            16.0,
+            16.0,
+            (gaze.0 - 3.0 * amount, gaze.1),
+            None,
+            None,
+            1.0 + 0.18 * amount,
+            super::eye_vertical_scale(lid.eyelid) * (1.0 - 1.08 * amount),
+        );
+        let center = pose.apply(Vec2::new(8.0, 8.0));
+        let target = head.apply(Vec2::new(8.0 + 6.5 - 3.0 * expected, 8.0));
+        assert!((center.x - target.x).abs() < 1e-5);
+        assert!((center.y - target.y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn live_lids_keep_offset_highlights_aligned_across_rig_scales() {
+        use nes_render_api::{Affine2, Vec2};
+        assert_eq!(super::live_lid_axis(None, 1.0), None);
+        let identity = Affine2::translation(0.0, 0.0);
+        for scale in [0.125, 0.25] {
+            let waist = Vec2::new(0.0, 62.0 + (1305.0 - 300.0) * scale);
+            let axis = super::live_lid_axis(Some(waist), scale).unwrap();
+            assert_eq!(axis, 62.0 + (868.0 - 300.0) * scale);
+            for (offset, glint_scale) in [(0.0, 1.0), (-4.0, 0.6), (6.0, 1.3)] {
+                let pose = super::eye_layer_pose(
+                    &identity,
+                    0.0,
+                    axis + offset - 8.0,
+                    16.0,
+                    16.0,
+                    (0.0, 0.0),
+                    Some((axis, 0.5)),
+                    None,
+                    1.0,
+                    0.5 * glint_scale,
+                );
+                let center = pose.apply(Vec2::new(8.0, 8.0));
+                assert!((center.y - (axis + offset * 0.5)).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn glint_rebound_tracks_slow_pause_and_resume_without_reanchoring() {
+        let origin = std::time::Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let mut clock = super::AnimationClock {
+            anchor: origin,
+            elapsed: Duration::ZERO,
+            paused: false,
+            slow: true,
+        };
+        let mut lid = super::ClosedEyeState {
+            eye_was_closed: true,
+            ..Default::default()
+        };
+        lid.update_side(
+            0.0,
+            0.0,
+            Duration::from_millis(16),
+            clock.sample(origin, at(200)).0,
+        );
+        let spring = super::GlintSpring::default();
+        let amount = |clock: &super::AnimationClock, ms| {
+            let (time, t) = clock.sample(origin, at(ms));
+            lid.glint_amount(time, spring.base(t.as_secs_f64()))
+        };
+        let slow = amount(&clock, 500);
+        assert_eq!(slow, lid.glint_amount(at(250), spring.base(0.25)));
+        clock.change(at(500), true, false);
+        assert_eq!(amount(&clock, 3500), slow);
+        clock.change(at(3500), false, false);
+        assert_eq!(amount(&clock, 3500), slow);
+        assert_eq!(amount(&clock, 4550), spring.base(1.3));
+    }
+
+    #[test]
+    fn shared_glint_only_rebounds_on_the_reopened_side() {
+        let mut spring = super::GlintSpring::default();
+        spring.update_glint(0.05, 0.0);
+        let base = spring.base(0.25);
+        let now = std::time::Instant::now();
+        let left = super::ClosedEyeState {
+            opened_at: Some(now),
+            ..Default::default()
+        };
+        let right = super::ClosedEyeState::default();
+        let at = now + Duration::from_millis(150);
+        assert_eq!(right.glint_amount(at, base), base);
+        assert!(left.glint_amount(at, base) > base);
+        assert_eq!(
+            left.glint_amount(now + Duration::from_millis(1200), base),
+            base
         );
     }
 
     #[test]
-    fn interaction_squash_matches_original_curve_and_duration() {
+    fn glint_uses_android_sample_step_and_settles_after_a_clamped_kick() {
+        let mut eyes = super::GlintSpring::default();
+        eyes.update_glint(0.05, 0.0);
+        eyes.update_glint(0.05, 0.0);
+        assert!((eyes.glint_stretch - 0.021733376).abs() < 1e-6);
+
+        let mut eyes = super::GlintSpring::default();
+        eyes.update_glint(-1.0, -1.0);
+        assert!((eyes.glint_stretch + 0.0384).abs() < 1e-6);
+        for _ in 0..120 {
+            eyes.update_glint(-1.0, -1.0);
+        }
+        assert!(eyes.glint_stretch.abs() < 1e-6);
+        assert!(eyes.glint_velocity.abs() < 1e-6);
+    }
+
+    #[test]
+    fn interaction_squash_retains_phase_across_slow_pause_and_resume() {
+        use super::InteractionSquash;
+        let origin = std::time::Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        for motion in [InteractionSquash::Pet, InteractionSquash::Rebound(0.7)] {
+            let mut clock = super::AnimationClock {
+                anchor: origin,
+                elapsed: Duration::ZERO,
+                paused: false,
+                slow: true,
+            };
+            let started = clock.time(at(100));
+            let sample = motion.sample_at(started, clock.time(at(300))).unwrap().1;
+            assert_eq!(Some(sample), motion.sample(0.1));
+            clock.change(at(300), true, true);
+            let frozen = motion.sample_at(started, clock.time(at(10000))).unwrap().1;
+            assert_eq!(frozen, sample);
+            let animated = !clock.paused;
+            assert!(!super::frame_due(at(10000), at(301), false, animated));
+            clock.change(at(10000), false, true);
+            assert_eq!(
+                motion.sample_at(started, clock.time(at(10000))).unwrap().1,
+                frozen
+            );
+            assert_eq!(
+                motion.sample_at(started, clock.time(at(10200))).unwrap().1,
+                motion.sample(0.2).unwrap()
+            );
+            assert!(motion.sample_at(started, clock.time(at(11000))).is_none());
+        }
+    }
+
+    #[test]
+    fn pet_overrides_hop_and_base_scale_but_preserves_live_pose() {
+        use super::InteractionSquash;
+        let pet = InteractionSquash::Pet;
+        let sample = pet.sample(0.48 * 0.22).unwrap();
+        for hop in [-12.0, 0.0, 3.0] {
+            for scale in [[1.0, 1.003], [1.2, 0.8], [1.0, 1.0]] {
+                assert_eq!(
+                    pet.compose(hop, scale, sample, false),
+                    (0.0, [sample.0, sample.1])
+                );
+                assert_eq!(pet.compose(hop, scale, sample, true), (hop, scale));
+                let rebound = InteractionSquash::Rebound(0.7);
+                assert_eq!(
+                    rebound.compose(hop, scale, sample, false),
+                    (hop, [scale[0] * sample.0, scale[1] * sample.1])
+                );
+                assert_eq!(
+                    rebound.compose(hop, scale, sample, true),
+                    rebound.compose(hop, scale, sample, false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pet_squash_matches_android_compression_rebound_and_duration() {
+        use super::{pet_squash_pose, InteractionSquash};
+        let sample = |u: f32| pet_squash_pose(u * 0.48).unwrap();
+        assert_eq!(sample(0.0), (1.0, 1.0));
+        assert_eq!(pet_squash_pose(-0.1), Some((1.0, 1.0)));
+        for (u, squash) in [(0.22, -0.105), (0.415, 0.0), (0.61, 0.02625), (0.805, 0.0)] {
+            let (x, y) = sample(u);
+            assert!((y - (1.0 + squash)).abs() < 1e-6);
+            assert!((x - (1.0 - squash * 0.65)).abs() < 1e-6);
+            assert_eq!(InteractionSquash::Pet.sample(u * 0.48), Some((x, y)));
+        }
+        assert!(pet_squash_pose(0.479).is_some());
+        assert_eq!(pet_squash_pose(0.48), None);
+        assert_eq!(pet_squash_pose(1.0), None);
+        assert_eq!(
+            InteractionSquash::Rebound(0.7).sample(0.25),
+            squash_pose(0.25, 0.7)
+        );
+    }
+
+    #[test]
+    fn feed_and_drop_rebound_preserves_existing_curve_and_duration() {
         let (wide, short) = squash_pose(0.0, 0.7).unwrap();
         assert!((wide - 1.07).abs() < 1e-6);
         assert!((short - 0.902).abs() < 1e-6);
@@ -2384,6 +3620,25 @@ mod tests {
             assert!(x >= 0.0 && x + 224.0 < left);
             assert!(y >= top && y + TIP_HEIGHT <= h);
         }
+    }
+
+    #[test]
+    fn legacy_hits_skip_hidden_sheets_and_follow_animated_head_layers() {
+        use nes_render_api::{Affine2, Vec2};
+        let body = super::sprite_rect(0.0, 0.0, 80.0, 80.0);
+        let ear = Affine2::translation(20.0, 0.0).mul(&super::sprite_rect(40.0, 0.0, 24.0, 16.0));
+        let hit = |x, alphas: &[u8]| {
+            super::visible_layer_hit(Vec2::new(x, 8.0), alphas, |rank| match rank {
+                0 => (0, body),
+                1 => (1, ear),
+                _ => panic!("hidden layer should not need a pose"),
+            })
+        };
+        assert_eq!(hit(44.0, &[255, 255, 0]), (true, false));
+        assert_eq!(hit(70.0, &[255, 255, 0]), (true, true));
+        assert_eq!(hit(82.0, &[255, 255, 0]), (true, true));
+        assert_eq!(hit(82.0, &[255, 0, 0]), (false, false));
+        assert_eq!(hit(84.0, &[255, 255, 0]), (false, false));
     }
 
     #[test]
@@ -2450,12 +3705,33 @@ mod tests {
     }
 
     #[test]
+    fn live_hair_pivot_follows_head_without_sliding_under_lag() {
+        let root = root_pose(Vec2::new(140.0, 180.0), 0.05);
+        let neck = Vec2::new(140.0, 140.0);
+        let pivot = Vec2::new(140.0, 110.0);
+        let head = root_pose(neck, 0.2);
+        let hair = root_pose(pivot, -0.07);
+        for parent in [root, root.mul(&super::live_head_warp(neck, 0.8, -0.5))] {
+            let [body, face, locks, left, right] =
+                layer_poses(root, head, hair, [Affine2::IDENTITY; 2], Some(parent));
+            assert_eq!([body, left, right], [root; 3]);
+            assert_eq!(face, parent.mul(&head));
+            for p in [pivot, Vec2::new(96.0, 75.0)] {
+                let expected = parent.apply(head.apply(hair.apply(p)));
+                let actual = locks.apply(p);
+                assert!((actual.x - expected.x).abs() < 0.0001);
+                assert!((actual.y - expected.y).abs() < 0.0001);
+            }
+        }
+    }
+
+    #[test]
     fn hair_uses_canvas_bone_order_without_moving_body() {
         let root = root_pose(Vec2::new(140.0, 180.0), 0.05);
         let head = root_pose(Vec2::new(140.0, 140.0), 0.07);
         let hair = root_pose(Vec2::new(140.0, 110.0), -0.03);
         let p = Vec2::new(90.0, 100.0);
-        let [body, face, locks, ..] = layer_poses(root, head, hair, [Affine2::IDENTITY; 2]);
+        let [body, face, locks, ..] = layer_poses(root, head, hair, [Affine2::IDENTITY; 2], None);
         for (actual, expected) in [
             (body.apply(p), root.apply(p)),
             (face.apply(p), root.apply(head.apply(p))),
@@ -2469,7 +3745,8 @@ mod tests {
                 Affine2::IDENTITY,
                 Affine2::IDENTITY,
                 Affine2::IDENTITY,
-                [Affine2::IDENTITY; 2]
+                [Affine2::IDENTITY; 2],
+                None,
             ),
             [Affine2::IDENTITY; 5]
         );
@@ -2485,6 +3762,22 @@ mod tests {
         assert!((actual.x - expected.x).abs() < 0.0001);
         assert!((actual.y - expected.y).abs() < 0.0001);
         assert_eq!(tail_pose(Affine2::IDENTITY, pivot, 0.0).apply(point), point);
+    }
+
+    #[test]
+    fn arm_order_writes_only_on_transitions_and_restores_outfit_rank() {
+        use super::arm_z_change;
+
+        for (role, lifted) in [(8, 3800), (9, 3801), (10, 3802), (11, 3000)] {
+            assert_eq!(arm_z_change(false, false, role, 17), None);
+            assert_eq!(arm_z_change(false, true, role, 17), Some(lifted));
+            assert_eq!(arm_z_change(true, true, role, 17), None);
+            assert_eq!(arm_z_change(true, false, role, 17), Some(18));
+        }
+        for role in [0, 7, 12, 13] {
+            assert_eq!(arm_z_change(false, true, role, 17), None);
+            assert_eq!(arm_z_change(true, false, role, 17), None);
+        }
     }
 
     #[test]
@@ -2512,6 +3805,7 @@ mod tests {
             Affine2::IDENTITY,
             Affine2::IDENTITY,
             [root_pose(left, 0.12), root_pose(right, -0.12)],
+            None,
         );
         for (index, shoulder) in [(3, left), (4, right)] {
             let actual = poses[index].apply(shoulder);
@@ -2565,6 +3859,46 @@ mod tests {
     }
 
     #[test]
+    fn idle_blink_uses_animation_time_and_preserves_reactions() {
+        use super::{AnimationClock, ExpressionLook, Eyes, Mouth};
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut clock = AnimationClock {
+            anchor: start,
+            elapsed: Duration::ZERO,
+            paused: false,
+            slow: true,
+        };
+        let mut blink = AutoBlink::new(7);
+        let idle = ExpressionLook(Eyes::Base, Mouth::Open);
+        let pet = ExpressionLook(Eyes::Smile, Mouth::Open);
+        for ms in [7000, 7141, 7279, 7280] {
+            let active = blink.age(clock.time(at(ms)).as_secs_f64(), true).is_some();
+            let expected = if ms < 7280 {
+                Eyes::IdleBlink
+            } else {
+                Eyes::Base
+            };
+            assert_eq!(
+                idle.for_idle_blink(active),
+                ExpressionLook(expected, Mouth::Open)
+            );
+            assert_eq!(pet.for_idle_blink(active), pet);
+        }
+        clock.change(at(7300), false, false);
+        assert!(blink
+            .age(clock.time(at(14000)).as_secs_f64(), true)
+            .is_some());
+        clock.change(at(14020), true, false);
+        assert_eq!(
+            blink.age(clock.time(at(14020)).as_secs_f64(), !clock.paused),
+            None
+        );
+        clock.change(at(15000), false, false);
+        assert_eq!(blink.age(clock.time(at(15000)).as_secs_f64(), true), None);
+    }
+
+    #[test]
     fn randomized_blink_waits_and_reopens_within_original_bounds() {
         let mut blink = AutoBlink::new(7);
         assert_eq!(blink.age(3.499, true), None);
@@ -2579,6 +3913,29 @@ mod tests {
         assert!(closed < 0.13);
         let (y, h) = squash_eye(50.0, 20.0, closed);
         assert!((y + h * 0.5 - 60.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn frozen_capture_waits_without_frames_and_presents_one_reset_on_timeout() {
+        let now = std::time::Instant::now();
+        let next = now + Duration::from_millis(16);
+        let mut previous = false;
+        for (live, due, expected) in [
+            (false, true, false),
+            (true, false, true),
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let animated = !super::pose_is_idle(true, live, false, 0.0);
+            let at = if due { next } else { now };
+            assert_eq!(
+                super::frame_due(at, next, previous != live, animated),
+                expected
+            );
+            previous = live;
+        }
     }
 
     #[test]
@@ -2637,6 +3994,38 @@ mod tests {
     }
 
     #[test]
+    fn paused_dance_survives_drag_release_and_a_second_grab() {
+        let origin = std::time::Instant::now();
+        let clock = super::AnimationClock {
+            anchor: origin,
+            elapsed: Duration::from_secs(3),
+            paused: true,
+            slow: false,
+        };
+        let mut dance = super::MotionSelection::default();
+        dance.on_button(2, Duration::from_secs(1));
+        let mut bank = super::LiftBank::default();
+        for offset in [0, 86400] {
+            let start = origin + Duration::from_secs(offset);
+            bank.step_pointer(start, (100.0, 100.0), true);
+            bank.step_pointer(start + Duration::from_millis(16), (120.0, 100.0), true);
+            assert!(bank.weight > 0.1);
+            for tick in 2..400 {
+                let now = start + Duration::from_millis(tick * 16);
+                bank.step_pointer(now, (120.0, 100.0), false);
+                assert_eq!(dance.phase(clock.time(now)), Some(2.0));
+            }
+            assert!(bank.pointer_origin.is_none());
+            assert!(super::pose_is_idle(
+                dance.frozen(clock.paused, false),
+                false,
+                false,
+                bank.weight
+            ));
+        }
+    }
+
+    #[test]
     fn lift_settles_to_identity_before_event_driven_idle() {
         let mut bank = super::LiftBank::default();
         bank.step(0.0, 100.0, 100.0, 320.0, true);
@@ -2658,12 +4047,14 @@ mod tests {
     }
 
     #[test]
-    fn idle_blink_sheet_replaces_eyes_but_preserves_mouth_and_glint() {
+    fn idle_blink_sheet_hides_glint_but_preserves_mouth() {
         let look = super::ExpressionLook(super::Eyes::IdleBlink, super::Mouth::Open);
         for role in [1, 3, 5, 7] {
             assert_eq!(look.alpha(role, true), 0);
         }
-        for role in [4, 12, 13] {
+        assert_eq!(look.alpha(12, true), 0);
+        assert_eq!(look.alpha(12, false), 255);
+        for role in [4, 13] {
             assert_eq!(look.alpha(role, true), 255);
         }
         assert_eq!(look.alpha(13, false), 0);
@@ -2938,6 +4329,10 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
     drop(sprite);
     startup_phase("builtin sprites");
     let mut local_layers = Vec::new();
+    let mut eye_sides = None;
+    let mut glint_centers = Vec::new();
+    let mut ear_pivots = Vec::new();
+    let mut ear_motion = EarMotion::new(std::process::id());
     let mut rig_scale = 1.0;
     let mut pivot = None;
     let mut heart_anchor = DEFAULT_HEART_ANCHOR;
@@ -2962,6 +4357,9 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         .filter(|path| path.is_file());
     if let Some(directory) = &directory {
         let bundle = load_outfit_bundle(directory, W, H)?;
+        eye_sides = bundle.eye_sides;
+        glint_centers = bundle.glint_centers;
+        ear_pivots = bundle.ears;
         rig_scale = bundle.rig_scale;
         pivot = bundle.pivot;
         heart_anchor = bundle.heart_anchor;
@@ -3055,6 +4453,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut dialogue = DialogueBubble::default();
     let mut shown_dialogue = None;
+    let (mut dialogue_advance, mut dialogue_glyphs) = (0.0, 0);
     let progress_path = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -3112,6 +4511,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         paused: false,
         slow: tray_flag("YOUZIPET_SLOW_ANIMATION"),
     };
+    let animation_origin = clock.anchor;
     let mut no_blink = tray_flag("YOUZIPET_NO_BLINK");
     let mut no_sway = tray_flag("YOUZIPET_NO_SWAY");
     let mut mirror = tray_flag("YOUZIPET_MIRROR");
@@ -3133,16 +4533,26 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut face_tracker = crate::tracker_process::TrackerProcess::default();
     let mut tracker_poll_at = None::<Instant>;
     let mut last_face_update = Instant::now();
+    let mut had_live_pose = false;
     let mut expressions = Expressions::default();
+    let mut side_lids = [ClosedEyeState::default(), ClosedEyeState::default()];
+    let mut applied_sheets = [false; 2];
+    let mut glint = GlintSpring::default();
     let mut closed_eye_state = ClosedEyeState::default();
     let mut auto_blink = AutoBlink::new(0x9e37_79b9);
     let mut idle_blink_active = false;
+    let mut has_lift_sheet = local_layers.iter().any(|layer| layer.7 == 5);
     let mut has_idle_blink_sheet = local_layers.iter().any(|layer| layer.7 == 13);
+    let mut has_mouth_pair = [14, 15]
+        .iter()
+        .all(|&role| local_layers.iter().any(|l| l.7 == role));
+    let mut applied_arm_up = false;
+    let mut applied_look = ExpressionLook::default();
     let mut expression_alphas: Vec<u8> = local_layers
         .iter()
         .map(|layer| ExpressionLook::default().alpha(layer.7, false))
         .collect();
-    let mut squash_started = None::<(Instant, f32)>;
+    let mut squash_started = None::<(Duration, InteractionSquash)>;
     let mut hearts = Hearts(Vec::new());
     let mut wardrobe_child = None::<WarmWardrobe>;
     let mut closing_wardrobes = Vec::<WarmWardrobe>::new();
@@ -3287,6 +4697,15 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "mirror" | "normal-facing" => {
                             mirror = command == "mirror";
                             repaint = true;
+                        }
+                        "perf-animation-state" if perf => {
+                            let time = clock.time(Instant::now());
+                            let dance = selected_motion.phase(time).unwrap_or(-1.0);
+                            let squash_age = squash_started.map_or(-1.0, |(start, _)| {
+                                time.saturating_sub(start).as_secs_f64()
+                            });
+                            eprintln!("YouZiPet perf: animation frames={index} paused={} slow={} time={:.6} dance={dance:.6} squash_age={squash_age:.6}",
+                                clock.paused, clock.slow, time.as_secs_f64());
                         }
                         "pause-animation" | "resume-animation" => {
                             clock.change(Instant::now(), command == "pause-animation", clock.slow);
@@ -3486,6 +4905,18 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                             for &(item, ..) in &old_layers {
                                 server.destroy_item(item);
                             }
+                            if eye_sides.is_some() != bundle.eye_sides.is_some() {
+                                if eye_sides.is_some() {
+                                    expressions.release_paired();
+                                } else {
+                                    closed_eye_state.release_live(&mut expressions);
+                                }
+                                side_lids = Default::default();
+                            }
+                            applied_sheets = [false; 2];
+                            eye_sides.clone_from(&bundle.eye_sides);
+                            glint_centers.clone_from(&bundle.glint_centers);
+                            ear_pivots.clone_from(&bundle.ears);
                             rig_scale = bundle.rig_scale;
                             pivot = bundle.pivot;
                             heart_anchor = bundle.heart_anchor;
@@ -3498,7 +4929,16 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                 .iter()
                                 .map(|layer| look.alpha(layer.role, has_sheet))
                                 .collect();
+                            // Commit only after staging succeeds. The new items already have
+                            // the upload-time look, which may expire before the next frame.
+                            // Staged items start at their manifest ranks even mid-lift.
+                            applied_arm_up = false;
+                            applied_look = look;
+                            has_lift_sheet = local_layers.iter().any(|layer| layer.7 == 5);
                             has_idle_blink_sheet = has_sheet;
+                            has_mouth_pair = [14, 15]
+                                .iter()
+                                .all(|&role| local_layers.iter().any(|l| l.7 == role));
                             active_layer_generation = next_generation;
                             using_local = true;
                             if trial_appearance.take().is_some() && warm_wardrobe.take().is_some() {
@@ -3519,26 +4959,55 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         // Sample capture even with the window unmapped; rendering can sleep,
         // but queued datagrams would otherwise appear fresh on the next show.
         let now = Instant::now();
+        // Android bounce(time - openedAt) uses the same timeline as highlightJelly.
+        // Capture liveness and eyelid response still use real frame intervals.
+        let (animation_now, motion_time) = clock.sample(animation_origin, now);
+        let t = motion_time.as_secs_f64();
         let face_delta = now.saturating_duration_since(last_face_update);
         last_face_update = now;
         let live_pose = face_capture
             .as_mut()
-            .and_then(|capture| capture.update(now, face_delta));
-        let live = live_pose.unwrap_or_default();
-        let eyelid_amount = if let Some(pose) = live_pose {
-            expressions.update_face(pose, now, face_delta);
+            .and_then(|capture| capture.update_at(now, face_delta, t));
+        // A bound UDP socket may wait indefinitely with no pose. Poll it even
+        // in idle mode, but present both the first pose and the reset on timeout.
+        let pose_live = live_pose.is_some();
+        if perf && pose_live != had_live_pose {
+            eprintln!("YouZiPet perf: tracking live={pose_live}");
+        }
+        repaint |= pose_live != had_live_pose;
+        if let Some(pose) = live_pose {
+            expressions.update_face(pose, now, face_delta, eye_sides.is_some());
+            glint.update_glint(pose.gaze_x, pose.gaze_y);
+        } else if had_live_pose {
+            glint = GlintSpring::default();
+        }
+        had_live_pose = pose_live;
+        if let Some(pose) = live_pose.filter(|_| eye_sides.is_some()) {
+            // Android canvas left receives the tracked right eye, before mirroring.
+            for (lid, strength) in side_lids
+                .iter_mut()
+                .zip([pose.blink_right, pose.blink_left])
+            {
+                lid.update_side(
+                    strength,
+                    expressions.smile.amount,
+                    face_delta,
+                    animation_now,
+                );
+            }
+        } else if let Some(pose) = live_pose {
             let old_sheet = closed_eye_state.sheet;
-            closed_eye_state.update(pose.blink_left, pose.blink_right, face_delta, now);
+            closed_eye_state.update(pose.blink_left, pose.blink_right, face_delta, animation_now);
             if closed_eye_state.sheet != old_sheet {
                 expressions.capture_sheet(closed_eye_state.sheet, now);
             }
-            closed_eye_state.update_glint(live.head_x, live.head_y, face_delta);
-            closed_eye_state.eyelid
         } else {
-            // A dropped stream stops renewing overrides, unlike explicitly disabling capture.
-            closed_eye_state.release_live();
-            0.0
-        };
+            if side_lids[0].live {
+                side_lids = Default::default();
+                expressions.release_paired();
+            }
+            closed_eye_state.release_live(&mut expressions);
+        }
         if hidden || wardrobe_child.is_some() {
             while window.poll_pointer_event().is_some() {}
             tip_pointer = None;
@@ -3558,17 +5027,17 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             (h as f32 - H as f32) * 0.5
         };
         let previous_blink_active = idle_blink_active;
-        let previous_blink_start = auto_blink.blink_started;
         let blink_age = auto_blink.age(
-            clock.time(now).as_secs_f64(),
-            live_pose.is_none() && !static_pose && !no_blink,
+            t,
+            live_pose.is_none()
+                && !static_pose
+                && !selected_motion.still
+                && !no_blink
+                && !clock.paused,
         );
-        if blink_age.is_some() && auto_blink.blink_started != previous_blink_start {
-            expressions.eyes = Some((Eyes::IdleBlink, now + Duration::from_millis(140)));
-        } else if blink_age.is_none() && expressions.look(now).0 == Eyes::IdleBlink {
-            expressions.eyes = None;
-        }
-        idle_blink_active = blink_age.is_some() && expressions.look(now).0 == Eyes::IdleBlink;
+        idle_blink_active = blink_age.is_some()
+            && !gesture.dragging()
+            && expressions.rendered_look(now, has_mouth_pair, false).0 == Eyes::Base;
         repaint |= previous_blink_active != idle_blink_active;
         if now.duration_since(last_idle_chat) >= Duration::from_secs(22) {
             let entropy = SystemTime::now()
@@ -3586,39 +5055,32 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             brain.set_idle();
             mood_until = None;
         }
-        let dance_phase = selected_motion.phase(now);
+        let sampled_motion = selected_motion;
+        let dance_phase = selected_motion.phase(motion_time);
         let dance_index = selected_motion.index;
         let still_pose = selected_motion.still;
         let dancing = dance_phase.is_some();
-        let t = clock.time(now).as_secs_f64();
         let previous_lift_weight = lift_bank.weight;
-        if gesture.dragging() || lift_bank.weight > 0.0 {
-            lift_bank.step(
-                t as f32,
-                lift_position.0,
-                lift_position.1,
-                320.0,
-                gesture.dragging(),
-            );
-        }
+        lift_bank.step_pointer(now, lift_position, gesture.dragging());
         let lift = lift_bank.angles_deg();
         let lift_weight = lift_bank.weight;
         // Present the final unweighted pose before entering event-driven idle.
         repaint |= previous_lift_weight > 0.0 && lift_weight == 0.0;
         let idle_pose = pose_is_idle(
-            still_pose || static_pose || ((clock.paused || no_sway) && !dancing),
-            face_capture.is_some(),
+            static_pose || selected_motion.frozen(clock.paused, no_sway),
+            pose_live,
             gesture.dragging(),
             lift_weight,
         );
-        let squash = squash_started.and_then(|(start, strength)| {
-            squash_pose(now.duration_since(start).as_secs_f32(), strength)
-        });
+        let squash =
+            squash_started.and_then(|(start, motion)| motion.sample_at(start, motion_time));
         if squash.is_none() && squash_started.take().is_some() {
             // Even in a frozen pose, present the unscaled frame after the effect ends.
             repaint = true;
         }
-        let interaction_active = gesture.active() || squash.is_some() || !hearts.0.is_empty();
+        let sampled_squash = squash_started;
+        let interaction_active =
+            gesture.active() || (squash.is_some() && !clock.paused) || !hearts.0.is_empty();
         let animated =
             !idle_pose || interaction_active || (idle_blink_active && !has_idle_blink_sheet);
         let draw_due = frame_due(now, next_frame, repaint, animated);
@@ -3720,7 +5182,10 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 root_pose(right, posed_arms[1].to_radians()),
             ]
         });
-        let upper = layer_poses(root, head, hair, arms);
+        let live_parent = live_pose
+            .zip(head_hair)
+            .map(|(face, (hp, _))| root.mul(&live_head_warp(hp, face.head_x, face.head_pitch)));
+        let upper = layer_poses(root, head, hair, arms, live_parent);
         let leg_motion = dance.map_or_else(
             || {
                 if still_pose {
@@ -3777,50 +5242,78 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         let (dance_x, dance_scale) = dance.map_or((0.0, [1.0, 1.0]), |pose| (pose.x, pose.scale));
         let heart_canvas = character_transform(ox, oy, W as f32, mirror);
         let rest_inverse = heart_canvas.inverse().expect("rest canvas is invertible");
-        let squash = squash.unwrap_or((1.0, 1.0));
-        let character =
-            character_transform(ox + dance_x, oy + bob, W as f32, mirror).mul(&stage_scale(
-                pivot,
-                rig_scale,
-                [dance_scale[0] * squash.0, dance_scale[1] * squash.1],
-            ));
+        let (bob, scale) = squash.map_or((bob, dance_scale), |(motion, sample)| {
+            motion.compose(bob, dance_scale, sample, pose_live)
+        });
+        let character = character_transform(ox + dance_x, oy + bob, W as f32, mirror)
+            .mul(&stage_scale(pivot, rig_scale, scale));
         let inverse_character = character
             .inverse()
             .expect("character transform is invertible");
-        let inverse = poses.map(|m| m.inverse().expect("rig transforms are rotations"));
-        let eye_scale = if live_pose.is_some() {
-            eye_vertical_scale(eyelid_amount)
-        } else if has_idle_blink_sheet {
-            1.0
-        } else {
-            blink_age
-                .filter(|_| idle_blink_active)
-                .map_or(1.0, AutoBlink::fallback_scale)
-        };
-        let eye_open = if live_pose.is_some() {
-            eye_openness(eyelid_amount)
-        } else {
-            1.0
-        };
-        let eye_glint = if live_pose.is_some() {
-            closed_eye_state.glint_amount(now, t, eye_open)
-        } else {
-            0.0
-        };
-        let eye_layer_pose_for =
-            |x: f32, y: f32, w: f32, h: f32, eye: bool, bone: usize, role: u8| {
+        let eye_side = |rank: usize| eye_sides.as_ref().map_or(0, |sides| sides[rank]);
+        let sheets = [side_lids[0].sheet, side_lids[1].sheet];
+        let glint_base = live_pose.map_or(0.0, |_| glint.base(t));
+        let eye_params = [0, 1].map(|side| {
+            let lid = if eye_sides.is_some() {
+                &side_lids[side]
+            } else {
+                &closed_eye_state
+            };
+            if let Some(pose) = live_pose {
+                let scale = eye_vertical_scale(lid.eyelid);
+                let open = eye_openness(lid.eyelid);
+                let axis = live_lid_axis(pivot, rig_scale).map(|y| (y, scale));
+                let gaze = eye_follow(pose.gaze_x, pose.gaze_y, open, rig_scale);
+                (
+                    scale,
+                    lid.glint_amount(animation_now, glint_base),
+                    axis,
+                    gaze,
+                )
+            } else {
+                let scale = blink_age
+                    .filter(|_| idle_blink_active && !has_idle_blink_sheet)
+                    .map_or(1.0, AutoBlink::fallback_scale);
+                (scale, 0.0, None, (0.0, 0.0))
+            }
+        });
+        let ear_angles =
+            ear_motion.pose_angles(t, !static_pose && !still_pose && (dancing || !no_sway));
+        let layer_pose_for =
+            |rank: usize, x: f32, y: f32, w: f32, h: f32, eye: bool, bone: usize, role: u8| {
                 if eye && bone == 1 && matches!(role, 0 | 1 | 12) {
+                    let (eye_scale, eye_glint, lid_axis, gaze) = eye_params[eye_side(rank)];
                     let glint = if role == 12 { eye_glint } else { 0.0 };
-                    let follow_x = if live_pose.is_some() {
-                        (live.head_x * 13.0 * eye_open - 3.0 * glint) * rig_scale
-                    } else {
-                        0.0
-                    };
+                    let follow = (gaze.0 - 3.0 * glint * rig_scale, gaze.1);
                     let scale_x = if role == 12 { 1.0 + 0.18 * glint } else { 1.0 };
                     let scale_y = eye_scale * if role == 12 { 1.0 - 1.08 * glint } else { 1.0 };
-                    eye_layer_pose(&root, &head, x, y, w, h, follow_x, scale_x, scale_y)
+                    let center = if glint != 0.0 {
+                        glint_centers[rank]
+                    } else {
+                        None
+                    };
+                    eye_layer_pose(
+                        &face_pose, x, y, w, h, follow, lid_axis, center, scale_x, scale_y,
+                    )
                 } else {
-                    poses[bone].mul(&sprite_rect(x, y, w, h))
+                    if let Some(face) = live_pose.filter(|_| matches!(role, 14 | 15)) {
+                        return poses[bone].mul(&tracked_mouth_rect(
+                            x,
+                            y,
+                            w,
+                            h,
+                            role,
+                            face.head_x,
+                            face.head_pitch,
+                            face.mouth,
+                            rig_scale,
+                        ));
+                    }
+                    let mut pose = poses[bone];
+                    if let Some(ear) = ear_pivots[rank] {
+                        pose = pose.mul(&root_pose(ear.pivot, ear.sign * ear_angles[ear.side]));
+                    }
+                    pose.mul(&sprite_rect(x, y, w, h))
                 }
             };
         let hit_at = |press_point: Vec2| {
@@ -3829,34 +5322,18 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 bounds.hit(point)
             } else {
                 let point = inverse_character.apply(press_point);
-                let head_hit = if using_local {
-                    local_layers.iter().any(|&(_, lx, ly, w, h, _, bone, _)| {
-                        if bone != 1 {
-                            return false;
-                        }
-                        let Vec2 { x, y } = inverse[bone].apply(point);
-                        (lx..lx + w).contains(&x) && (ly..ly + h).contains(&y)
+                if using_local {
+                    // Legacy bundles lack interaction bounds. Use the same visible
+                    // sheets and animated ear/eye geometry as the presented pet.
+                    visible_layer_hit(point, &expression_alphas, |rank| {
+                        let (_, x, y, w, h, eye, bone, role) = local_layers[rank];
+                        (bone, layer_pose_for(rank, x, y, w, h, eye, bone, role))
                     })
                 } else {
-                    ellipse(point.x, point.y, 144.0, 126.0, 57.0, 50.0) <= 0.0
-                };
-                let hit = if using_local {
-                    local_layers
-                        .iter()
-                        .any(|&(_, lx, ly, layer_w, layer_h, eye, bone, role)| {
-                            let pose =
-                                eye_layer_pose_for(lx, ly, layer_w, layer_h, eye, bone, role);
-                            let local = character
-                                .mul(&pose)
-                                .inverse()
-                                .expect("eye layer transforms are invertible")
-                                .apply(press_point);
-                            (0.0..16.0).contains(&local.x) && (0.0..16.0).contains(&local.y)
-                        })
-                } else {
-                    ellipse(point.x, point.y, 144.0, 144.0, 73.0, 62.0) <= 0.0
-                };
-                (hit, head_hit)
+                    let head = ellipse(point.x, point.y, 144.0, 126.0, 57.0, 50.0) <= 0.0;
+                    let hit = ellipse(point.x, point.y, 144.0, 144.0, 73.0, 62.0) <= 0.0;
+                    (hit, head)
+                }
             }
         };
         let hover_cursor = |x: i32, y: i32| {
@@ -3912,7 +5389,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(button) =
                         pet_button_at(press.x as f32, press.y as f32, w as f32, h as f32)
                     {
-                        selected_motion.on_button(button, now);
+                        selected_motion.on_button(button, motion_time);
                         match button {
                             0 => {
                                 dialogue.say(crate::brain::Brain::on_dress(roll), now);
@@ -3959,60 +5436,20 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                 let until = now + Duration::from_millis(1600);
                                 mood_until = Some(until);
                                 expressions.react(ExpressionLook(Eyes::Smile, Mouth::Open), until);
-                                clock.change(now, false, clock.slow);
                                 dialogue.say(brain.on_feed(roll), now);
-                                squash_started = Some((now, 0.7));
+                                squash_started =
+                                    Some((motion_time, InteractionSquash::Rebound(0.7)));
                                 hearts.spawn(now, heart_origin(heart_canvas, heart_anchor, roll));
                             }
                             2 => {
                                 mood_until = None;
-                                clock.change(now, false, clock.slow);
                                 dialogue.say(brain.on_dance(), now);
                             }
                             3 => {
                                 mood_until = None;
                                 brain.set_idle();
-                                clock.change(now, true, clock.slow);
                             }
-                            4 => {
-                                mood_until = None;
-                                if face_capture.take().is_some() {
-                                    tracker_poll_at = None;
-                                    face_tracker.stop();
-                                    expressions = Expressions::default();
-                                    closed_eye_state = ClosedEyeState::default();
-                                    dialogue.say("面捕已关闭", now);
-                                } else {
-                                    match crate::face_capture::FaceCapture::bind() {
-                                        Ok(capture) => {
-                                            face_capture = Some(capture);
-                                            let mut message = "等待面捕 UDP 7901";
-                                            if let Some(program) =
-                                                std::env::var_os("YOUZIPET_OPENSEEFACE")
-                                            {
-                                                match face_tracker.start(&program) {
-                                                    Ok(()) => {
-                                                        tracker_poll_at =
-                                                            Some(now + Duration::from_millis(250));
-                                                    }
-                                                    Err(error) => {
-                                                        message =
-                                                            "面捕助手启动失败，仍在监听 UDP 7901";
-                                                        eprintln!("cannot start YOUZIPET_OPENSEEFACE: {error}");
-                                                    }
-                                                }
-                                            }
-                                            clock.change(now, false, clock.slow);
-                                            dialogue.say(message, now);
-                                        }
-                                        Err(error) => {
-                                            dialogue.say("面捕端口 7901 不可用", now);
-                                            eprintln!("cannot bind OpenSeeFace UDP 7901: {error}");
-                                        }
-                                    }
-                                }
-                            }
-                            5 => break 'frames,
+                            4 => break 'frames,
                             _ => unreachable!(),
                         }
                         last_idle_chat = now;
@@ -4023,7 +5460,6 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                     let (hit, head_hit) = hit_at(press_point);
                     if head_hit {
                         mood_until = None;
-                        clock.change(now, false, clock.slow);
                         gesture = PointerGesture::Pet(HeadPet::begin(press_point.x));
                         window.set_cursor(WindowCursor::Hand);
                         last_idle_chat = now;
@@ -4033,7 +5469,6 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                     if hit {
                         mood_until = None;
                         brain.mood = crate::brain::Mood::Dragging;
-                        clock.change(now, false, clock.slow);
                         lift_position = (press.root_x as f32, press.root_y as f32);
                         let origin = window.move_origin(press)?;
                         gesture = PointerGesture::Drag(WindowDrag {
@@ -4111,24 +5546,23 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                     now + Duration::from_millis(1400),
                                 );
                                 dialogue.say(brain.on_pat(roll), now);
-                                squash_started = Some((now, 0.5));
+                                squash_started = Some((motion_time, InteractionSquash::Pet));
                             }
                             HeadPetRelease::Satisfied => {
                                 dialogue.say("呼噜呼噜……好舒服", now);
-                                squash_started = Some((now, 0.35));
+                                squash_started = Some((motion_time, InteractionSquash::Pet));
                             }
                             HeadPetRelease::More => {
                                 dialogue.say("再摸一会儿嘛", now);
-                                squash_started = Some((now, 0.35));
+                                squash_started = Some((motion_time, InteractionSquash::Pet));
                             }
                         },
                         PointerGesture::Drag(_) => {
-                            clock.change(now, false, clock.slow);
                             expressions.react(
                                 ExpressionLook(Eyes::Wow, Mouth::Wow),
                                 now + Duration::from_secs(1),
                             );
-                            squash_started = Some((now, 0.9));
+                            squash_started = Some((motion_time, InteractionSquash::Rebound(0.9)));
                             let roll = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()
@@ -4148,22 +5582,32 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             repaint = true;
             continue;
         }
-        let look = expressions.look(now);
+        let (look, sheets) = expressions
+            .rendered_look(now, has_mouth_pair, live_pose.is_some())
+            .for_idle_blink(idle_blink_active)
+            .for_lift(gesture.dragging(), has_lift_sheet, sheets);
         let mut expression_changed = false;
-        for (layer_index, &(item, _, _, _, _, _, _, role)) in local_layers.iter().enumerate() {
-            if matches!(role, 1..=7 | 13) {
-                let alpha = look.alpha(role, has_idle_blink_sheet);
-                if expression_alphas[layer_index] != alpha {
-                    expression_alphas[layer_index] =
-                        look.set_layer_visibility(&mut server, item, role, has_idle_blink_sheet);
+        if look != applied_look || sheets != applied_sheets {
+            applied_sheets = sheets;
+            for (rank, (layer, cached)) in
+                local_layers.iter().zip(&mut expression_alphas).enumerate()
+            {
+                let (item, role) = (layer.0, layer.7);
+                let alpha = look
+                    .for_lid(layer.5 && sheets[eye_side(rank)])
+                    .alpha(role, has_idle_blink_sheet);
+                if *cached != alpha {
+                    server.set_visible(item, alpha != 0);
+                    *cached = alpha;
                     repaint = true;
                     expression_changed = true;
                 }
             }
+            applied_look = look;
         }
         if perf && expression_changed {
             eprintln!(
-                "YouZiPet perf: expression {look:?}, {} visible outfit layers",
+                "YouZiPet perf: expression {look:?}, {} visible outfit layers, lids={sheets:?}",
                 expression_alphas
                     .iter()
                     .filter(|&&alpha| alpha != 0)
@@ -4184,6 +5628,9 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(line) = visible_dialogue {
                 server.set_text(text, &LabelState::new(line, 10.0));
             }
+            // The font and size are fixed; only the anchor moves between frames.
+            (dialogue_advance, dialogue_glyphs) =
+                dialogue_metrics(visible_dialogue, dialogue_font.as_ref());
             shown_dialogue = visible_dialogue;
             repaint = true;
         }
@@ -4214,28 +5661,14 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         next_frame = now + Duration::from_millis(if power_saver { 67 } else { 16 });
-        if let Some(line) = visible_dialogue {
+        if visible_dialogue.is_some() {
             let [width, height] = DIALOGUE_SIZE;
             let (x, y, label_x, label_y) = if app {
                 let anchor = interaction_bounds.map_or(Vec2::new(144.0, 76.0), |bounds| {
                     Vec2::new(bounds.head_center_x(), bounds.head[1])
                 });
                 let (x, y) = dialogue_position(heart_canvas.apply(anchor), w as f32);
-                let advance = dialogue_font.as_ref().map_or_else(
-                    || line.chars().count() as f32 * 16.0,
-                    |font| {
-                        line.chars()
-                            .map(|ch| {
-                                font.advance(
-                                    font.glyph_index(ch)
-                                        .unwrap_or(nes_render_wgpu::ttf::TtfFont::NOTDEF),
-                                    10.0,
-                                )
-                                .unwrap_or(0.0)
-                            })
-                            .sum()
-                    },
-                );
+                let advance = dialogue_advance;
                 (x, y, x + (width - advance).max(0.0) * 0.5, y + 14.0)
             } else {
                 (ox + 52.0, oy + 5.0, ox + 69.0, oy + 22.0)
@@ -4295,6 +5728,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 server.set_visible(heart, false);
             }
         }
+        let mut visible_character_layers = 0usize;
         for (rank, &(item, x, y, layer_w, layer_h, eye, bone, role)) in
             local_layers.iter().enumerate()
         {
@@ -4304,43 +5738,17 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             if expression_alphas[rank] == 0 {
                 continue;
             }
-            if arm_up {
-                let z = match role {
-                    8 => Some(3800),
-                    9 => Some(3801),
-                    10 => Some(3802),
-                    11 => Some(3000),
-                    _ => None,
-                };
-                if let Some(z) = z {
-                    server.set_z(item, z, 0);
-                }
-            } else if (8..=11).contains(&role) {
-                server.set_z(item, 1 + rank as i32, 0);
+            visible_character_layers += 1;
+            if let Some(z) = arm_z_change(applied_arm_up, arm_up, role, rank) {
+                server.set_z(item, z, 0);
             }
-            let posed = eye_layer_pose_for(x, y, layer_w, layer_h, eye, bone, role);
+            let posed = layer_pose_for(rank, x, y, layer_w, layer_h, eye, bone, role);
             server.set_transform(item, character.mul(&posed));
         }
-        let visible_character_layers = if using_local {
-            expression_alphas
-                .iter()
-                .filter(|&&alpha| alpha != 0)
-                .count()
-        } else {
-            4
-        };
-        let dialogue_glyphs = visible_dialogue.map_or(0, |line| {
-            line.chars()
-                .filter(|&ch| {
-                    ch != ' '
-                        && dialogue_font
-                            .as_ref()
-                            .map_or(('!'..='~').contains(&ch), |font| {
-                                font.glyph_index(ch).is_some()
-                            })
-                })
-                .count() as u64
-        });
+        applied_arm_up = arm_up;
+        if !using_local {
+            visible_character_layers = 4;
+        }
         let size = Vec2::new(w as f32, h as f32);
         let mut camera = Camera2DState::new(size);
         camera.transform = Affine2::translation(size.x / 2.0, size.y / 2.0);
@@ -4374,7 +5782,9 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                             + dialogue_glyphs
                             + visible_tip.map_or(0, |index| tips[index].2) =>
             {
-                repaint = false;
+                // Buttons are handled after pose sampling. A frozen selection needs
+                // one more frame to present the new dance or standing pose.
+                repaint = sampled_motion != selected_motion || sampled_squash != squash_started;
                 if outfit_pending_present {
                     wardrobe_stamp("presented");
                     outfit_pending_present = false;

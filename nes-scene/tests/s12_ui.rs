@@ -20,11 +20,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use nes_scene::{
-    NodeId, NodeKind, NodeSchema, NodeKindTag, SceneTree, UiVm, Value, Vec2,
-    InputView, ThemeColors, THEME_SLOTS, scene_fingerprint,
-};
 use nes_scene::ui::TextState;
+use nes_scene::{
+    scene_fingerprint, InputView, NodeId, NodeKind, NodeKindTag, NodeSchema, SceneTree,
+    ThemeColors, UiVm, Value, Vec2, THEME_SLOTS,
+};
 
 /// 可编程假输入（鼠标位置 + 左键 + 键盘 + 提交文本；newtype 绕孤儿规则）。
 #[derive(Clone, Default)]
@@ -88,11 +88,15 @@ impl InputView for FakeInput {
 fn two_buttons() -> (SceneTree, NodeId, NodeId) {
     let mut t = SceneTree::new("root");
     let a = t.add_node(t.root(), "a", NodeKind::Button);
-    t.set_prop(a, "offset", Value::Vec2(Vec2::new(32.0, 120.0))).unwrap();
-    t.set_prop(a, "size", Value::Vec2(Vec2::new(140.0, 28.0))).unwrap();
+    t.set_prop(a, "offset", Value::Vec2(Vec2::new(32.0, 120.0)))
+        .unwrap();
+    t.set_prop(a, "size", Value::Vec2(Vec2::new(140.0, 28.0)))
+        .unwrap();
     let b = t.add_node(t.root(), "b", NodeKind::Button);
-    t.set_prop(b, "offset", Value::Vec2(Vec2::new(200.0, 120.0))).unwrap();
-    t.set_prop(b, "size", Value::Vec2(Vec2::new(140.0, 28.0))).unwrap();
+    t.set_prop(b, "offset", Value::Vec2(Vec2::new(200.0, 120.0)))
+        .unwrap();
+    t.set_prop(b, "size", Value::Vec2(Vec2::new(140.0, 28.0)))
+        .unwrap();
     t.apply_pending();
     (t, a, b)
 }
@@ -102,12 +106,26 @@ fn two_buttons() -> (SceneTree, NodeId, NodeId) {
 fn t_ui_01_button_theme_schema() {
     let btn = NodeSchema::of(NodeKindTag::Button);
     let names: Vec<&str> = btn.props().iter().map(|p| p.name()).collect();
-    for want in ["anchor", "offset", "size", "text", "fill_slot", "border_slot", "text_slot"] {
+    for want in [
+        "anchor",
+        "offset",
+        "size",
+        "text",
+        "fill_slot",
+        "border_slot",
+        "text_slot",
+    ] {
         assert!(names.contains(&want), "Button 链上属性缺 {want}: {names:?}");
     }
     // 槽位缺省：panel/border/text（S12.0 §2.1）。
-    assert_eq!(btn.validate("fill_slot", &Value::Str("panel".into())), Ok(Value::Str("panel".into())));
-    assert!(btn.validate("nope", &Value::I64(1)).is_err(), "封闭属性：未知键拒绝");
+    assert_eq!(
+        btn.validate("fill_slot", &Value::Str("panel".into())),
+        Ok(Value::Str("panel".into()))
+    );
+    assert!(
+        btn.validate("nope", &Value::I64(1)).is_err(),
+        "封闭属性：未知键拒绝"
+    );
 
     let theme = NodeSchema::of(NodeKindTag::Theme);
     let theme_names: Vec<&str> = theme.own_props().iter().map(|p| p.name()).collect();
@@ -116,8 +134,14 @@ fn t_ui_01_button_theme_schema() {
         assert!(theme_names.contains(name), "缺槽位 {name}");
     }
 
-    assert_eq!(NodeKindTag::from_str_exact("Button"), Some(NodeKindTag::Button));
-    assert_eq!(NodeKindTag::from_str_exact("Theme"), Some(NodeKindTag::Theme));
+    assert_eq!(
+        NodeKindTag::from_str_exact("Button"),
+        Some(NodeKindTag::Button)
+    );
+    assert_eq!(
+        NodeKindTag::from_str_exact("Theme"),
+        Some(NodeKindTag::Theme)
+    );
     assert_eq!(NodeKindTag::Button.as_str(), "Button");
 }
 
@@ -180,6 +204,42 @@ fn t_ui_03_uivm_hover_press_activate() {
     assert_eq!(*fired.borrow(), vec![b], "抬键命中 b 激活一次");
 }
 
+#[test]
+fn hiding_pressed_button_cancels_pending_activation() {
+    let (mut tree, button, _) = two_buttons();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_activate(move |n| sink.borrow_mut().push(n));
+    input.set((40.0, 130.0), true);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert!(vm.state(button).pressed);
+    tree.set_prop(button, "visible", Value::Bool(false))
+        .unwrap();
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert!(!vm.state(button).pressed);
+    tree.set_prop(button, "visible", Value::Bool(true)).unwrap();
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert!(vm.state(button).hover);
+    assert!(!vm.state(button).pressed);
+    input.set((40.0, 130.0), false);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert!(fired.borrow().is_empty());
+    input.set((40.0, 130.0), true);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    // Moving out and back while held still preserves an ordinary click.
+    input.set((400.0, 40.0), true);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    input.set((40.0, 130.0), true);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert!(vm.state(button).pressed);
+    input.set((40.0, 130.0), false);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert_eq!(*fired.borrow(), vec![button]);
+}
+
 /// T-UI-03b：窗口缩放折算 —— 鼠标按 视图/客户区 比例映射回视图空间
 /// 后命中（客户区 1024x576 = 视图 512x288 的 2 倍拉伸）。
 #[test]
@@ -191,7 +251,10 @@ fn t_ui_03b_scaled_window_mouse_hit() {
     let mut vm = UiVm::new();
     vm.set_input_view(Rc::new(input));
     vm.update(&t, (512.0, 288.0), (0.5, 0.5));
-    assert!(vm.state(a).hover, "折算后命中 a（未折算则 (80,240) 在 a 外）");
+    assert!(
+        vm.state(a).hover,
+        "折算后命中 a（未折算则 (80,240) 在 a 外）"
+    );
 }
 
 /// T-UI-04：瞬态不入指纹（§3.3 裁决 —— UI 摇动不影响游戏确定性）。
@@ -214,16 +277,45 @@ fn t_ui_04_transient_states_not_in_fingerprint() {
 fn widgets_scene() -> (SceneTree, NodeId, NodeId, NodeId) {
     let mut t = SceneTree::new("root");
     let btn = t.add_node(t.root(), "btn", NodeKind::Button);
-    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(32.0, 120.0))).unwrap();
-    t.set_prop(btn, "size", Value::Vec2(Vec2::new(140.0, 28.0))).unwrap();
+    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(32.0, 120.0)))
+        .unwrap();
+    t.set_prop(btn, "size", Value::Vec2(Vec2::new(140.0, 28.0)))
+        .unwrap();
     let in1 = t.add_node(t.root(), "in1", NodeKind::TextInput);
-    t.set_prop(in1, "offset", Value::Vec2(Vec2::new(200.0, 120.0))).unwrap();
-    t.set_prop(in1, "size", Value::Vec2(Vec2::new(140.0, 28.0))).unwrap();
+    t.set_prop(in1, "offset", Value::Vec2(Vec2::new(200.0, 120.0)))
+        .unwrap();
+    t.set_prop(in1, "size", Value::Vec2(Vec2::new(140.0, 28.0)))
+        .unwrap();
     let in2 = t.add_node(t.root(), "in2", NodeKind::TextInput);
-    t.set_prop(in2, "offset", Value::Vec2(Vec2::new(200.0, 160.0))).unwrap();
-    t.set_prop(in2, "size", Value::Vec2(Vec2::new(140.0, 28.0))).unwrap();
+    t.set_prop(in2, "offset", Value::Vec2(Vec2::new(200.0, 160.0)))
+        .unwrap();
+    t.set_prop(in2, "size", Value::Vec2(Vec2::new(140.0, 28.0)))
+        .unwrap();
     t.apply_pending();
     (t, btn, in1, in2)
+}
+
+#[test]
+fn focus_order_tracks_visibility_between_frames() {
+    let (mut tree, btn, first, second) = widgets_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let tab = |vm: &mut UiVm, tree: &SceneTree| {
+        for down in [true, false] {
+            input.set_key("tab", down);
+            vm.update(tree, (512.0, 288.0), (1.0, 1.0));
+        }
+        vm.focus()
+    };
+    assert_eq!(tab(&mut vm, &tree), Some(btn));
+    tree.set_prop(first, "visible", Value::Bool(false)).unwrap();
+    tree.apply_pending();
+    assert_eq!(tab(&mut vm, &tree), Some(second));
+    tree.set_prop(first, "visible", Value::Bool(true)).unwrap();
+    tree.apply_pending();
+    assert_eq!(tab(&mut vm, &tree), Some(btn));
+    assert_eq!(tab(&mut vm, &tree), Some(first));
 }
 
 /// T-UI-05：焦点路由 —— 点击夺焦、Tab 按场景序轮转、点空白失焦。
@@ -294,7 +386,10 @@ fn t_ui_05_focus_routing() {
     assert_eq!(vm.focus(), Some(_btn), "前置：Tab 轮到 Button");
     assert_eq!(
         *commits.borrow(),
-        vec![(in1, Value::Str(String::new())), (in2, Value::Str(String::new()))],
+        vec![
+            (in1, Value::Str(String::new())),
+            (in2, Value::Str(String::new()))
+        ],
         "途中 TextInput 失焦照常提交（对照组）"
     );
     commits.borrow_mut().clear();
@@ -320,26 +415,50 @@ fn t_ui_06_typing_backspace_caret() {
     frame(&mut vm);
     input.set((240.0, 130.0), false);
     frame(&mut vm);
-    assert_eq!(vm.text_state(in1), Some(TextState { draft: String::new(), caret: 0 }));
+    assert_eq!(
+        vm.text_state(in1),
+        Some(TextState {
+            draft: String::new(),
+            caret: 0
+        })
+    );
 
     // 输入 "abc"：逐字符落在光标处。
     input.set_text(vec!['a' as u32, 'b' as u32, 'c' as u32]);
     frame(&mut vm);
     input.clear_text();
-    assert_eq!(vm.text_state(in1), Some(TextState { draft: "abc".into(), caret: 3 }));
+    assert_eq!(
+        vm.text_state(in1),
+        Some(TextState {
+            draft: "abc".into(),
+            caret: 3
+        })
+    );
 
     // 非 ASCII 照收（旧 P0 口径"仅 0x20..=0x7E"已放开）：0xE9 = é。
     input.set_text(vec![0xE9]);
     frame(&mut vm);
     input.clear_text();
-    assert_eq!(vm.text_state(in1), Some(TextState { draft: "abcé".into(), caret: 4 }));
+    assert_eq!(
+        vm.text_state(in1),
+        Some(TextState {
+            draft: "abcé".into(),
+            caret: 4
+        })
+    );
 
     // Backspace：删光标前一字符（按下沿一次）—— é 整字删除。
     input.set_key("backspace", true);
     frame(&mut vm);
     input.set_key("backspace", false);
     frame(&mut vm);
-    assert_eq!(vm.text_state(in1), Some(TextState { draft: "abc".into(), caret: 3 }));
+    assert_eq!(
+        vm.text_state(in1),
+        Some(TextState {
+            draft: "abc".into(),
+            caret: 3
+        })
+    );
 }
 
 /// T-UI-12：IME Unicode 泵（第 1 期）—— 中文/全角/假名直入草稿、
@@ -358,13 +477,25 @@ fn t_ui_12_unicode_ime_pump() {
     frame(&mut vm);
     input.set((240.0, 130.0), false);
     frame(&mut vm);
-    assert_eq!(vm.text_state(in1), Some(TextState { draft: String::new(), caret: 0 }));
+    assert_eq!(
+        vm.text_state(in1),
+        Some(TextState {
+            draft: String::new(),
+            caret: 0
+        })
+    );
 
     // CJK：0x4E2D（'中'）入草稿，光标 +1。
     input.set_text(vec![0x4E2D]);
     frame(&mut vm);
     input.clear_text();
-    assert_eq!(vm.text_state(in1), Some(TextState { draft: "中".into(), caret: 1 }));
+    assert_eq!(
+        vm.text_state(in1),
+        Some(TextState {
+            draft: "中".into(),
+            caret: 1
+        })
+    );
 
     // 代理对 (0xD83D, 0xDE00) = 😀（U+1F600）：合成一个标量，光标 +1
     // 而非 +2（一次提交 = 一个字符）。
@@ -407,7 +538,10 @@ fn t_ui_12_unicode_ime_pump() {
     frame(&mut vm);
     let st = vm.text_state(in1).unwrap();
     assert_eq!(st.caret, 3, "光标随整字删除回退");
-    assert_eq!(st.draft, "中\u{1F600}\u{3000}", "删的是最后一字符（非一字节）");
+    assert_eq!(
+        st.draft, "中\u{1F600}\u{3000}",
+        "删的是最后一字符（非一字节）"
+    );
 
     // Enter 提交 Unicode 草稿整体值（IME 输入走完 提交 链）。
     let commits = Rc::new(RefCell::new(Vec::new()));
@@ -454,8 +588,16 @@ fn t_ui_07_draft_input_semantics() {
     frame(&mut vm);
     input.set_key("enter", false);
     frame(&mut vm);
-    assert_eq!(*commits.borrow(), vec![(in1, Value::Str("hiabc".into()))], "Enter 提交整体值");
-    assert_eq!(t.prop(in1, "text"), Some(&Value::Str("hi".into())), "UiVm 零写权");
+    assert_eq!(
+        *commits.borrow(),
+        vec![(in1, Value::Str("hiabc".into()))],
+        "Enter 提交整体值"
+    );
+    assert_eq!(
+        t.prop(in1, "text"),
+        Some(&Value::Str("hi".into())),
+        "UiVm 零写权"
+    );
     commits.borrow_mut().clear();
 
     // Esc 回滚：草稿 := 节点已提交值（属性表 "hi"），会话继续。
@@ -474,7 +616,11 @@ fn t_ui_07_draft_input_semantics() {
     frame(&mut vm);
     input.set((400.0, 40.0), false);
     frame(&mut vm);
-    assert_eq!(*commits.borrow(), vec![(in1, Value::Str("hi".into()))], "失焦提交");
+    assert_eq!(
+        *commits.borrow(),
+        vec![(in1, Value::Str("hi".into()))],
+        "失焦提交"
+    );
     commits.borrow_mut().clear();
 
     // 空值处理：聚焦空输入框直接回车 -> 提交空串（如实暴露，不静默拦）。
@@ -486,7 +632,11 @@ fn t_ui_07_draft_input_semantics() {
     frame(&mut vm);
     input.set_key("enter", false);
     frame(&mut vm);
-    assert_eq!(*commits.borrow(), vec![(_in2, Value::Str(String::new()))], "空值如实提交");
+    assert_eq!(
+        *commits.borrow(),
+        vec![(_in2, Value::Str(String::new()))],
+        "空值如实提交"
+    );
 }
 
 /// T-UI-08：文本瞬态（草稿/光标）不入语义指纹 —— 聚焦 + 打字前后
@@ -505,7 +655,11 @@ fn t_ui_08_text_transients_not_in_fingerprint() {
     vm.update(&t, (512.0, 288.0), (1.0, 1.0));
     input.set_text(vec!['q' as u32; 3]);
     vm.update(&t, (512.0, 288.0), (1.0, 1.0));
-    assert_eq!(vm.text_state(in1).unwrap().draft, "qqq", "前置：草稿确实变了");
+    assert_eq!(
+        vm.text_state(in1).unwrap().draft,
+        "qqq",
+        "前置：草稿确实变了"
+    );
     let after = scene_fingerprint(&t, None);
     assert_eq!(before, after, "文本瞬态不进语义指纹");
 }
@@ -552,7 +706,10 @@ fn t_ui_09_click_focus_feeds_extraction_shared_states() {
     input.clear_text();
     assert_eq!(
         shared.borrow().texts.get(&in1).cloned(),
-        Some(TextState { draft: "AB".into(), caret: 2 }),
+        Some(TextState {
+            draft: "AB".into(),
+            caret: 2
+        }),
         "草稿与光标进共享面"
     );
 
@@ -588,7 +745,10 @@ fn t_ui_10_focus_initializes_draft_from_text_prop() {
     assert_eq!(vm.focus(), Some(in1), "前置：点击夺焦");
     assert_eq!(
         vm.text_state(in1),
-        Some(TextState { draft: "hello".into(), caret: 5 }),
+        Some(TextState {
+            draft: "hello".into(),
+            caret: 5
+        }),
         "点击获焦：草稿从 text 属性初始化"
     );
 
@@ -613,7 +773,10 @@ fn t_ui_10_focus_initializes_draft_from_text_prop() {
     assert_eq!(vm.focus(), Some(in1), "Tab 轮转到 in1");
     assert_eq!(
         vm.text_state(in1),
-        Some(TextState { draft: "world".into(), caret: 5 }),
+        Some(TextState {
+            draft: "world".into(),
+            caret: 5
+        }),
         "Tab 获焦：草稿从当前 text 属性初始化"
     );
 }
@@ -636,7 +799,10 @@ fn t_ui_11_reset_text_rebinds_draft_without_commit() {
     assert_eq!(vm.focus(), None, "不动焦点（本就无焦点）");
     assert_eq!(
         vm.text_state(in1),
-        Some(TextState { draft: "renamed".into(), caret: 7 }),
+        Some(TextState {
+            draft: "renamed".into(),
+            caret: 7
+        }),
         "置草稿 = 值、光标 = 末尾"
     );
     assert!(commits.borrow().is_empty(), "reset_text 不触发 on_commit");
@@ -651,7 +817,10 @@ fn t_ui_11_reset_text_rebinds_draft_without_commit() {
     input.clear_text();
     assert_eq!(
         vm.text_state(in1),
-        Some(TextState { draft: "x".into(), caret: 1 }),
+        Some(TextState {
+            draft: "x".into(),
+            caret: 1
+        }),
         "前置：持焦编辑中草稿 = x"
     );
 
@@ -661,7 +830,10 @@ fn t_ui_11_reset_text_rebinds_draft_without_commit() {
     assert_eq!(vm.focus(), Some(in1), "不动焦点（持焦保持）");
     assert_eq!(
         vm.text_state(in1),
-        Some(TextState { draft: "doc-truth".into(), caret: 9 }),
+        Some(TextState {
+            draft: "doc-truth".into(),
+            caret: 9
+        }),
         "持焦中：草稿原地替换、光标到尾"
     );
     assert!(commits.borrow().is_empty(), "换绑不是提交：零 on_commit");
@@ -672,8 +844,121 @@ fn t_ui_11_reset_text_rebinds_draft_without_commit() {
     input.clear_text();
     assert_eq!(
         vm.text_state(in1),
-        Some(TextState { draft: "doc-truth!".into(), caret: 10 }),
+        Some(TextState {
+            draft: "doc-truth!".into(),
+            caret: 10
+        }),
         "后续编辑落在新草稿上"
     );
     assert!(commits.borrow().is_empty(), "全程零提交");
+}
+
+#[test]
+fn single_scalar_in_middle_preserves_tail_and_backspace_order() {
+    let (t, _, node, _) = widgets_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let frame = |vm: &mut UiVm| vm.update(&t, (512.0, 288.0), (1.0, 1.0));
+    input.set((240.0, 130.0), true);
+    frame(&mut vm);
+    input.set((240.0, 130.0), false);
+    let tail = "尾😀".repeat(4096);
+    vm.states_rc().borrow_mut().texts.insert(
+        node,
+        TextState {
+            draft: format!("前{tail}"),
+            caret: 1,
+        },
+    );
+    input.set_text(vec![0xd83d, 0xde00]);
+    frame(&mut vm);
+    let expected = TextState {
+        draft: format!("前😀{tail}"),
+        caret: 2,
+    };
+    assert_eq!(vm.text_state(node).as_ref(), Some(&expected));
+    input.set_text(vec![0x0a, '猫' as u32]);
+    input.set_key("Backspace", true);
+    frame(&mut vm);
+    assert_eq!(vm.text_state(node), Some(expected));
+}
+
+#[test]
+fn hiding_focused_input_commits_once_before_new_text() {
+    let (mut tree, _, node, _) = widgets_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let commits = Rc::new(RefCell::new(Vec::new()));
+    let sink = commits.clone();
+    vm.on_commit(move |n, value| sink.borrow_mut().push((n, value)));
+    input.set((240.0, 130.0), true);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    input.set((240.0, 130.0), false);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    vm.reset_text(node, "草稿");
+    // Moving outside the viewport alone must retain the editing session.
+    tree.set_prop(node, "offset", Value::Vec2(Vec2::new(240.0, 1000.0)))
+        .unwrap();
+    input.set_text(vec!['续' as u32]);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert_eq!(vm.focus(), Some(node));
+    assert_eq!(vm.text_state(node).unwrap().draft, "草稿续");
+    tree.set_prop(node, "visible", Value::Bool(false)).unwrap();
+    input.set_text(vec!['x' as u32]);
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert_eq!(vm.focus(), None);
+    assert!(!vm.state(node).focused);
+    assert!(vm.text_state(node).is_none());
+    assert_eq!(*commits.borrow(), vec![(node, Value::Str("草稿续".into()))]);
+    input.clear_text();
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    tree.set_prop(node, "visible", Value::Bool(true)).unwrap();
+    vm.update(&tree, (512.0, 288.0), (1.0, 1.0));
+    assert_eq!(vm.focus(), None);
+    assert_eq!(commits.borrow().len(), 1);
+}
+
+#[test]
+fn batch_input_preserves_suffix_and_clamps_stale_caret() {
+    let (t, _, node, _) = widgets_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let frame = |vm: &mut UiVm| vm.update(&t, (512.0, 288.0), (1.0, 1.0));
+    input.set((240.0, 130.0), true);
+    frame(&mut vm);
+    input.set((240.0, 130.0), false);
+    let states = vm.states_rc();
+    states.borrow_mut().texts.insert(
+        node,
+        TextState {
+            draft: "前后".into(),
+            caret: 1,
+        },
+    );
+    let batch = "a中😀".repeat(1024);
+    input.set_text(batch.encode_utf16().map(u32::from).collect());
+    input.set_key("backspace", true);
+    frame(&mut vm);
+    let edited = vm.text_state(node).unwrap();
+    assert_eq!(
+        edited.draft,
+        format!("前{}后", batch.strip_suffix('😀').unwrap())
+    );
+    assert_eq!(edited.caret, 3072);
+    input.clear_text();
+    input.set_key("backspace", false);
+    frame(&mut vm);
+    states.borrow_mut().texts.get_mut(&node).unwrap().draft = "猫咪".into();
+    input.set_key("backspace", true);
+    frame(&mut vm);
+    assert_eq!(
+        vm.text_state(node),
+        Some(TextState {
+            draft: "猫".into(),
+            caret: 1
+        })
+    );
 }

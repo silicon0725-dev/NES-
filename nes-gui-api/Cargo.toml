@@ -1,0 +1,18 @@
+[package]
+name = "nes-gui-api"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "NES GUI lifecycle, input, and backend-neutral render boundary"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "nes_gui_api"
+path = "src/lib.rs"
+
+# The GUI boundary deliberately has no dependencies. Third-party framework
+# adapters belong above this crate and must not leak their types into the API.
+[dependencies]
+
+[workspace]

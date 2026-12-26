@@ -97,16 +97,112 @@ fn scroll_of(vm: &UiVm, node: NodeId) -> Option<f32> {
 fn scroll_scene() -> (SceneTree, NodeId, NodeId, NodeId) {
     let mut t = SceneTree::new("root");
     let sv = t.add_node(t.root(), "sv", NodeKind::ScrollView);
-    t.set_prop(sv, "size", Value::Vec2(Vec2::new(100.0, 100.0))).unwrap();
+    t.set_prop(sv, "size", Value::Vec2(Vec2::new(100.0, 100.0)))
+        .unwrap();
     let btn = t.add_node(sv, "btn", NodeKind::Button);
-    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(10.0, 150.0))).unwrap();
-    t.set_prop(btn, "size", Value::Vec2(Vec2::new(50.0, 20.0))).unwrap();
+    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(10.0, 150.0)))
+        .unwrap();
+    t.set_prop(btn, "size", Value::Vec2(Vec2::new(50.0, 20.0)))
+        .unwrap();
     let tabs = t.add_node(t.root(), "tabs", NodeKind::Tabs);
-    t.set_prop(tabs, "offset", Value::Vec2(Vec2::new(50.0, 50.0))).unwrap();
-    t.set_prop(tabs, "size", Value::Vec2(Vec2::new(40.0, 40.0))).unwrap();
-    t.set_prop(tabs, "tabs", Value::Str("t0\nt1\nt2".into())).unwrap();
+    t.set_prop(tabs, "offset", Value::Vec2(Vec2::new(50.0, 50.0)))
+        .unwrap();
+    t.set_prop(tabs, "size", Value::Vec2(Vec2::new(40.0, 40.0)))
+        .unwrap();
+    t.set_prop(tabs, "tabs", Value::Str("t0\nt1\nt2".into()))
+        .unwrap();
     t.apply_pending();
     (t, sv, btn, tabs)
+}
+
+#[test]
+fn wheel_refreshes_hover_and_press_before_pointer_edges() {
+    let (t, sv, btn, _) = scroll_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_activate(move |n| sink.borrow_mut().push(n));
+    // The geometry refresh must not consume the same wheel twice (48, not 70).
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, -1.0));
+    assert_eq!(scroll_of(&vm, sv), Some(48.0));
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, 1.0));
+    assert_eq!(scroll_of(&vm, sv), Some(0.0));
+    // Button moves from y=150 to y=80 while the pointer stays at y=85.
+    input.set((20.0, 85.0), true);
+    input.set_wheel((0.0, -2.0));
+    vm.update(&t, VP, SCALE);
+    assert_eq!(scroll_of(&vm, sv), Some(70.0));
+    assert!(vm.state(btn).hover);
+    assert!(vm.state(btn).pressed);
+    input.set_wheel((0.0, 0.0));
+    input.set((20.0, 85.0), false);
+    vm.update(&t, VP, SCALE);
+    assert_eq!(*fired.borrow(), vec![btn]);
+    // Scrolling it away during release must not activate the old hit.
+    input.set((20.0, 85.0), true);
+    vm.update(&t, VP, SCALE);
+    input.set((20.0, 85.0), false);
+    input.set_wheel((0.0, 2.0));
+    vm.update(&t, VP, SCALE);
+    assert!(!vm.state(btn).hover);
+    assert_eq!(*fired.borrow(), vec![btn]);
+}
+
+#[test]
+fn scroll_extent_resumes_pending_siblings_at_each_branch() {
+    let (mut t, sv, first, _) = scroll_scene();
+    let mut parent = sv;
+    let mut branches = vec![first];
+    for depth in 1..=4 {
+        let sibling = t.add_node(parent, "sibling", NodeKind::Button);
+        let branch = t.add_node(parent, "branch", NodeKind::Button);
+        for (id, y) in [(sibling, 150.0 + depth as f32 * 100.0), (branch, 0.0)] {
+            t.set_prop(id, "offset", Value::Vec2(Vec2::new(0.0, y)))
+                .unwrap();
+            t.set_prop(id, "size", Value::Vec2(Vec2::new(10.0, 20.0)))
+                .unwrap();
+        }
+        branches.push(sibling);
+        parent = branch;
+    }
+    t.apply_pending();
+    let ui = UiStates::new();
+    for (depth, id) in branches.into_iter().enumerate().rev() {
+        let max = 70.0 + depth as f32 * 100.0;
+        assert_eq!(nes_scene::scroll_max_of(&t, &ui, sv, VP), max);
+        t.set_prop(id, "visible", Value::Bool(false)).unwrap();
+        t.apply_pending();
+    }
+    assert_eq!(nes_scene::scroll_max_of(&t, &ui, sv, VP), 0.0);
+}
+
+#[test]
+fn extent_counts_visible_children_but_stops_at_nested_scrollers() {
+    let (mut t, sv, _, _) = scroll_scene();
+    let holder = t.add_node(sv, "holder", NodeKind::Button);
+    let child = t.add_node(holder, "child", NodeKind::Button);
+    let nested = t.add_node(sv, "nested", NodeKind::ScrollView);
+    let clipped = t.add_node(nested, "clipped", NodeKind::Button);
+    for (node, y) in [
+        (holder, 500.0),
+        (child, 200.0),
+        (nested, 300.0),
+        (clipped, 900.0),
+    ] {
+        t.set_prop(node, "offset", Value::Vec2(Vec2::new(0.0, y)))
+            .unwrap();
+        t.set_prop(node, "size", Value::Vec2(Vec2::new(20.0, 20.0)))
+            .unwrap();
+    }
+    t.set_prop(holder, "visible", Value::Bool(false)).unwrap();
+    t.apply_pending();
+    let ui = UiStates::new();
+    assert_eq!(nes_scene::scroll_max_of(&t, &ui, sv, VP), 220.0);
+    t.set_prop(nested, "visible", Value::Bool(false)).unwrap();
+    t.apply_pending();
+    assert_eq!(nes_scene::scroll_max_of(&t, &ui, sv, VP), 120.0);
 }
 
 /// T-SC-01：滚轮路由 —— 只命中滚动控件才改、夹紧 [0,max]、算式与
@@ -168,12 +264,341 @@ fn t_sc_01_wheel_routing_and_clamp() {
 fn list_scene() -> (SceneTree, NodeId) {
     let mut t = SceneTree::new("root");
     let lv = t.add_node(t.root(), "lv", NodeKind::ListView);
-    t.set_prop(lv, "offset", Value::Vec2(Vec2::new(100.0, 100.0))).unwrap();
-    t.set_prop(lv, "size", Value::Vec2(Vec2::new(80.0, 60.0))).unwrap();
+    t.set_prop(lv, "offset", Value::Vec2(Vec2::new(100.0, 100.0)))
+        .unwrap();
+    t.set_prop(lv, "size", Value::Vec2(Vec2::new(80.0, 60.0)))
+        .unwrap();
     t.set_prop(lv, "row_h", Value::I64(18)).unwrap();
-    t.set_prop(lv, "rows", Value::Str("r0\nr1\nr2\nr3".into())).unwrap();
+    t.set_prop(lv, "rows", Value::Str("r0\nr1\nr2\nr3".into()))
+        .unwrap();
     t.apply_pending();
     (t, lv)
+}
+
+#[test]
+fn bounded_wheel_scan_matches_full_extent_after_content_changes() {
+    let (mut t, lv) = list_scene();
+    let input = FakeInput::default();
+    input.set((140.0, 110.0), false);
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let states = vm.states_rc();
+    let mut expected = 0.0_f32;
+    for rows in ["中文🍊\n".repeat(10_000), "a\nb\nc\n".into(), String::new()] {
+        let count = if rows.is_empty() {
+            0
+        } else {
+            rows.split('\n').count()
+        };
+        let max = (count as f32 * 18.0 + 8.0 - 60.0).max(0.0);
+        t.set_prop(lv, "rows", Value::Str(rows)).unwrap();
+        t.apply_pending();
+        assert_eq!(nes_scene::scroll_max_of(&t, &states.borrow(), lv, VP), max);
+        for delta in [-0.25, -1.0, -3.125, 0.5, -100_000.0] {
+            input.set_wheel((0.0, delta));
+            vm.update(&t, VP, SCALE);
+            expected = (expected - delta * 18.0).clamp(0.0, max);
+            assert_eq!(states.borrow().scrolls[&lv], expected);
+        }
+    }
+}
+
+#[test]
+fn invalid_wheel_does_not_poison_later_scrolls() {
+    let (t, lv) = list_scene();
+    let input = FakeInput::default();
+    input.set((140.0, 110.0), false);
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let states = vm.states_rc();
+    for (delta, expected) in [
+        (1.0, None),
+        (f32::NAN, None),
+        (-1.0, Some(18.0)),
+        (f32::NAN, Some(18.0)),
+        (-1.0, Some(20.0)),
+        (2.0, Some(0.0)),
+    ] {
+        input.set_wheel((0.0, delta));
+        vm.update(&t, VP, SCALE);
+        assert_eq!(states.borrow().scrolls.get(&lv).copied(), expected);
+    }
+}
+
+#[test]
+fn row_activation_distinguishes_empty_text_from_blank_rows() {
+    let (mut t, lv) = list_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_row_activate(move |_, row| sink.borrow_mut().push(row));
+    for (text, expected) in [
+        ("", vec![]),
+        ("柚子🍊", vec![0]),
+        ("\n", vec![0, 1]),
+        ("柚子🍊\n\n", vec![0, 1, 2]),
+    ] {
+        t.set_prop(lv, "rows", Value::Str(text.into())).unwrap();
+        t.apply_pending();
+        fired.borrow_mut().clear();
+        for y in [110.0, 128.0, 146.0] {
+            click(&mut vm, &t, &input, (140.0, y));
+        }
+        assert_eq!(*fired.borrow(), expected, "rows = {text:?}");
+    }
+}
+
+#[test]
+fn list_scroll_validation_refreshes_on_resize_and_external_offsets() {
+    let (mut t, lv) = list_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, -2.0));
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, 0.0));
+    vm.states_rc().borrow_mut().scrolls.insert(lv, 999.0);
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, lv), Some(20.0));
+    t.set_prop(lv, "size", Value::Vec2(Vec2::new(80.0, 100.0)))
+        .unwrap();
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, lv), Some(0.0));
+}
+
+#[test]
+fn list_scroll_cache_does_not_cross_independent_scene_identity() {
+    let (t, lv) = list_scene();
+    let (mut replacement, other) = list_scene();
+    replacement
+        .set_prop(other, "rows", Value::Str("r0".into()))
+        .unwrap();
+    let mut t = t;
+    // Equal write counts and property versions must not identify different nodes.
+    t.set_prop(lv, "rows", Value::Str("a\nb\nc\nd".into()))
+        .unwrap();
+    assert_eq!(lv, other);
+    assert_eq!(
+        t.get(lv).unwrap().props.version(),
+        replacement.get(other).unwrap().props.version()
+    );
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, -2.0));
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, lv), Some(20.0));
+    frame(&mut vm, &replacement, &input, (140.0, 110.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, other), Some(0.0));
+}
+
+#[test]
+fn shrinking_list_without_wheel_restores_visible_first_row() {
+    let (mut t, lv) = list_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, -2.0));
+    assert_eq!(scroll_of(&vm, lv), Some(20.0));
+    t.set_prop(lv, "rows", Value::Str("r0".into())).unwrap();
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (140.0, 110.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, lv), Some(0.0));
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_row_activate(move |n, row| sink.borrow_mut().push((n, row)));
+    click(&mut vm, &t, &input, (140.0, 110.0));
+    assert_eq!(*fired.borrow(), vec![(lv, 0)]);
+}
+
+#[test]
+fn shrinking_scrollview_content_clamps_before_hit_and_wheel() {
+    let (mut t, sv, btn, _) = scroll_scene();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_activate(move |id| sink.borrow_mut().push(id));
+
+    // Scroll to the old bottom, then shrink the child without changing ScrollView props.
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, -2.0));
+    assert_eq!(scroll_of(&vm, sv), Some(70.0));
+    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(10.0, 10.0)))
+        .unwrap();
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (20.0, 15.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, sv), Some(0.0));
+    click(&mut vm, &t, &input, (20.0, 15.0));
+    assert_eq!(*fired.borrow(), vec![btn]);
+
+    // A partial shrink clamps 70 to 20 before applying an upward wheel in that frame.
+    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(10.0, 150.0)))
+        .unwrap();
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, -2.0));
+    assert_eq!(scroll_of(&vm, sv), Some(70.0));
+    t.set_prop(btn, "offset", Value::Vec2(Vec2::new(10.0, 100.0)))
+        .unwrap();
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, 1.0));
+    assert_eq!(scroll_of(&vm, sv), Some(0.0));
+}
+
+#[test]
+fn hidden_or_removed_scrollview_bottom_child_reclamps_offset() {
+    let mut t = SceneTree::new("root");
+    let sv = t.add_node(t.root(), "sv", NodeKind::ScrollView);
+    let near = t.add_node(sv, "near", NodeKind::Button);
+    let far = t.add_node(sv, "far", NodeKind::Button);
+    for (node, y) in [(sv, 0.0), (near, 10.0), (far, 150.0)] {
+        t.set_prop(node, "offset", Value::Vec2(Vec2::new(0.0, y)))
+            .unwrap();
+    }
+    t.set_prop(sv, "size", Value::Vec2(Vec2::new(100.0, 100.0)))
+        .unwrap();
+    t.set_prop(near, "size", Value::Vec2(Vec2::new(40.0, 20.0)))
+        .unwrap();
+    t.set_prop(far, "size", Value::Vec2(Vec2::new(40.0, 20.0)))
+        .unwrap();
+    t.apply_pending();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, -2.0));
+    assert_eq!(scroll_of(&vm, sv), Some(70.0));
+    t.set_prop(far, "visible", Value::Bool(false)).unwrap();
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (20.0, 15.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, sv), Some(0.0));
+
+    t.set_prop(far, "visible", Value::Bool(true)).unwrap();
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (20.0, 85.0), (0.0, -2.0));
+    assert_eq!(scroll_of(&vm, sv), Some(70.0));
+    t.remove_node(far, false);
+    t.apply_pending();
+    frame(&mut vm, &t, &input, (20.0, 15.0), (0.0, 0.0));
+    assert_eq!(scroll_of(&vm, sv), Some(0.0));
+}
+
+#[test]
+fn hit_context_returns_to_outer_and_root_siblings_and_refreshes_each_frame() {
+    let mut t = SceneTree::new("root");
+    let outer = t.add_node(t.root(), "outer", NodeKind::ScrollView);
+    let inner = t.add_node(outer, "inner", NodeKind::ScrollView);
+    let a = t.add_node(inner, "a", NodeKind::Button);
+    let b = t.add_node(inner, "b", NodeKind::Button);
+    let c = t.add_node(outer, "c", NodeKind::Button);
+    let d = t.add_node(t.root(), "d", NodeKind::Button);
+    for (node, y, h) in [
+        (outer, 0.0, 145.0),
+        (inner, 40.0, 50.0),
+        (a, 80.0, 12.0),
+        (b, 110.0, 12.0),
+        (c, 155.0, 12.0),
+        (d, 210.0, 12.0),
+    ] {
+        t.set_prop(node, "offset", Value::Vec2(Vec2::new(0.0, y)))
+            .unwrap();
+        t.set_prop(node, "size", Value::Vec2(Vec2::new(80.0, h)))
+            .unwrap();
+    }
+    t.set_prop(inner, "visible", Value::Bool(false)).unwrap();
+    t.apply_pending();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    let states = vm.states_rc();
+    states.borrow_mut().scrolls.insert(outer, 20.0);
+    states.borrow_mut().scrolls.insert(inner, 30.0);
+    let hits = Rc::new(RefCell::new(Vec::new()));
+    let sink = hits.clone();
+    vm.on_activate(move |id| sink.borrow_mut().push(id));
+    for y in [35.0, 65.0, 140.0, 215.0] {
+        click(&mut vm, &t, &input, (10.0, y));
+    }
+    states.borrow_mut().scrolls.insert(inner, 10.0);
+    click(&mut vm, &t, &input, (10.0, 55.0));
+    assert_eq!(*hits.borrow(), [a, b, c, d, a]);
+}
+
+#[test]
+fn nested_list_hit_follows_moving_viewport() {
+    let mut t = SceneTree::new("root");
+    let outer = t.add_node(t.root(), "outer", NodeKind::ScrollView);
+    let inner = t.add_node(outer, "inner", NodeKind::ScrollView);
+    let lv = t.add_node(inner, "lv", NodeKind::ListView);
+    for (node, y, h) in [(outer, 0.0, 120.0), (inner, 90.0, 60.0), (lv, 90.0, 100.0)] {
+        t.set_prop(node, "offset", Value::Vec2(Vec2::new(0.0, y)))
+            .unwrap();
+        t.set_prop(node, "size", Value::Vec2(Vec2::new(100.0, h)))
+            .unwrap();
+    }
+    t.set_prop(lv, "rows", Value::Str("a\nb\nc\nd\ne".into()))
+        .unwrap();
+    t.apply_pending();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    vm.states_rc().borrow_mut().scrolls.insert(outer, 30.0);
+    vm.states_rc().borrow_mut().scrolls.insert(inner, 18.0);
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_row_activate(move |n, row| sink.borrow_mut().push((n, row)));
+    // 内层视口从 y=90 移至 60，列表从 90 移至 42。
+    click(&mut vm, &t, &input, (50.0, 52.0)); // 仍被内层裁剪
+    click(&mut vm, &t, &input, (50.0, 70.0)); // 刚露出的第二行
+    assert_eq!(*fired.borrow(), vec![(lv, 1)]);
+}
+
+#[test]
+fn clipped_list_keeps_its_content_origin() {
+    let mut t = SceneTree::new("root");
+    let sv = t.add_node(t.root(), "sv", NodeKind::ScrollView);
+    let lv = t.add_node(sv, "lv", NodeKind::ListView);
+    for node in [sv, lv] {
+        t.set_prop(node, "offset", Value::Vec2(Vec2::new(100.0, 100.0)))
+            .unwrap();
+        let h = if node == sv { 60.0 } else { 100.0 };
+        t.set_prop(node, "size", Value::Vec2(Vec2::new(80.0, h)))
+            .unwrap();
+    }
+    t.set_prop(lv, "rows", Value::Str("a\nb\nc\nd\ne".into()))
+        .unwrap();
+    t.apply_pending();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    vm.states_rc().borrow_mut().scrolls.insert(sv, 18.0);
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_row_activate(move |n, row| sink.borrow_mut().push((n, row)));
+    click(&mut vm, &t, &input, (140.0, 95.0)); // 裁剪区外
+    click(&mut vm, &t, &input, (140.0, 110.0)); // 第二行已移到 y=104
+    assert_eq!(*fired.borrow(), vec![(lv, 1)]);
+}
+
+#[test]
+fn list_row_overflow_does_not_alias_last_u16_index() {
+    let (mut t, lv) = list_scene();
+    t.set_prop(lv, "rows", Value::Str("x\n".repeat(65538)))
+        .unwrap();
+    t.apply_pending();
+    let input = FakeInput::default();
+    let mut vm = UiVm::new();
+    vm.set_input_view(Rc::new(input.clone()));
+    vm.states_rc()
+        .borrow_mut()
+        .scrolls
+        .insert(lv, 65535.0 * 18.0);
+    let fired = Rc::new(RefCell::new(Vec::new()));
+    let sink = fired.clone();
+    vm.on_row_activate(move |n, row| sink.borrow_mut().push((n, row)));
+    click(&mut vm, &t, &input, (140.0, 110.0));
+    click(&mut vm, &t, &input, (140.0, 128.0));
+    assert_eq!(*fired.borrow(), vec![(lv, u16::MAX)]);
 }
 
 /// T-SC-02：行点击 —— 载荷 (节点, 行下标)、边沿语义、无效区不回调、
@@ -225,7 +650,11 @@ fn t_sc_02_list_row_activation() {
     assert!(fired.borrow().is_empty(), "越界行不回调");
     // y=145：local = 61 → 行 3 → 回调 (lv, 3)（滚到底后末行落在视口内）。
     click(&mut vm, &t, &input, (140.0, 145.0));
-    assert_eq!(*fired.borrow(), vec![(lv, 3u16)], "滚动后行下标随 scroll 反解");
+    assert_eq!(
+        *fired.borrow(),
+        vec![(lv, 3u16)],
+        "滚动后行下标随 scroll 反解"
+    );
 
     // UiVm 零写权：属性表 selected 仍是缺省 -1（选中落账由宿主做）。
     assert_eq!(
@@ -281,12 +710,26 @@ fn t_sc_04_kinds_schema_and_ron_roundtrip() {
         assert_eq!(tag.index(), i, "{tag:?} index 与 ALL 位置一致");
         assert_eq!(NodeKindTag::from_str_exact(tag.as_str()), Some(*tag));
     }
-    assert_eq!(NodeKindTag::from_str_exact("ScrollView"), Some(NodeKindTag::ScrollView));
-    assert_eq!(NodeKindTag::from_str_exact("ListView"), Some(NodeKindTag::ListView));
+    assert_eq!(
+        NodeKindTag::from_str_exact("ScrollView"),
+        Some(NodeKindTag::ScrollView)
+    );
+    assert_eq!(
+        NodeKindTag::from_str_exact("ListView"),
+        Some(NodeKindTag::ListView)
+    );
     assert_eq!(NodeKindTag::from_str_exact("Tabs"), Some(NodeKindTag::Tabs));
-    assert_eq!(NodeKindTag::from_str_exact("ScrollViewX"), None, "封闭集合外拒绝");
+    assert_eq!(
+        NodeKindTag::from_str_exact("ScrollViewX"),
+        None,
+        "封闭集合外拒绝"
+    );
     // 继承：三者均直接挂 Control。
-    for tag in [NodeKindTag::ScrollView, NodeKindTag::ListView, NodeKindTag::Tabs] {
+    for tag in [
+        NodeKindTag::ScrollView,
+        NodeKindTag::ListView,
+        NodeKindTag::Tabs,
+    ] {
         assert_eq!(tag.base(), Some(NodeKindTag::Control));
         assert!(tag.is_a(NodeKindTag::Control));
         assert_eq!(tag.kind().tag(), tag, "kind/tag 可逆");
@@ -302,15 +745,27 @@ fn t_sc_04_kinds_schema_and_ron_roundtrip() {
         Ok(Value::I64(512)),
         "数值提示夹紧"
     );
-    assert!(sv.validate("scroll", &Value::I64(1)).is_err(), "封闭属性：未知键拒绝");
+    assert!(
+        sv.validate("scroll", &Value::I64(1)).is_err(),
+        "封闭属性：未知键拒绝"
+    );
 
     let lv = NodeSchema::of(NodeKindTag::ListView);
     let names: Vec<&str> = lv.own_props().iter().map(|p| p.name()).collect();
-    assert_eq!(names, vec!["rows", "row_h", "selected", "text_slot", "sel_fill_slot"]);
+    assert_eq!(
+        names,
+        vec!["rows", "row_h", "selected", "text_slot", "sel_fill_slot"]
+    );
     assert_eq!(lv.default_value("row_h"), Some(&Value::I64(18)));
     assert_eq!(lv.default_value("selected"), Some(&Value::I64(-1)));
-    assert_eq!(lv.default_value("text_slot"), Some(&Value::Str("text".into())));
-    assert_eq!(lv.default_value("sel_fill_slot"), Some(&Value::Str("selected".into())));
+    assert_eq!(
+        lv.default_value("text_slot"),
+        Some(&Value::Str("text".into()))
+    );
+    assert_eq!(
+        lv.default_value("sel_fill_slot"),
+        Some(&Value::Str("selected".into()))
+    );
     // 链上聚合：Node + Control + ListView 自身 = 2 + 12 + 5（Control 含
     // S16.6 九宫格五键 + S16.7 modulate/tiling 两开关；S16.6 漏改的
     // 计数断言在 S16.7 补齐 —— 该断言在 fea4083 即红）。
@@ -318,17 +773,22 @@ fn t_sc_04_kinds_schema_and_ron_roundtrip() {
 
     let tabs = NodeSchema::of(NodeKindTag::Tabs);
     let names: Vec<&str> = tabs.own_props().iter().map(|p| p.name()).collect();
-    assert_eq!(names, vec!["tabs", "tab_w", "active", "text_slot", "sel_fill_slot"]);
+    assert_eq!(
+        names,
+        vec!["tabs", "tab_w", "active", "text_slot", "sel_fill_slot"]
+    );
     assert_eq!(tabs.default_value("tab_w"), Some(&Value::I64(64)));
     assert_eq!(tabs.default_value("active"), Some(&Value::I64(-1)));
 
     // RON 往返：非缺省专有属性 + kind 名随场景文件 round-trip。
     let mut t = SceneTree::new("root");
     let a = t.add_node(t.root(), "sv", NodeKind::ScrollView);
-    t.set_prop(a, "size", Value::Vec2(Vec2::new(64.0, 32.0))).unwrap();
+    t.set_prop(a, "size", Value::Vec2(Vec2::new(64.0, 32.0)))
+        .unwrap();
     t.set_prop(a, "step", Value::I64(24)).unwrap();
     let b = t.add_node(t.root(), "lv", NodeKind::ListView);
-    t.set_prop(b, "rows", Value::Str("alpha\nbeta".into())).unwrap();
+    t.set_prop(b, "rows", Value::Str("alpha\nbeta".into()))
+        .unwrap();
     t.set_prop(b, "row_h", Value::I64(20)).unwrap();
     t.set_prop(b, "selected", Value::I64(1)).unwrap();
     let c = t.add_node(t.root(), "tabs", NodeKind::Tabs);
@@ -348,13 +808,22 @@ fn t_sc_04_kinds_schema_and_ron_roundtrip() {
     assert_eq!(back.kind_tag(kids[1]), Some(NodeKindTag::ListView));
     assert_eq!(back.kind_tag(kids[2]), Some(NodeKindTag::Tabs));
     assert_eq!(back.prop(kids[0], "step"), Some(&Value::I64(24)));
-    assert_eq!(back.prop(kids[1], "rows"), Some(&Value::Str("alpha\nbeta".into())));
+    assert_eq!(
+        back.prop(kids[1], "rows"),
+        Some(&Value::Str("alpha\nbeta".into()))
+    );
     assert_eq!(back.prop(kids[1], "row_h"), Some(&Value::I64(20)));
     assert_eq!(back.prop(kids[1], "selected"), Some(&Value::I64(1)));
-    assert_eq!(back.prop(kids[2], "tabs"), Some(&Value::Str("x\ny\nz".into())));
+    assert_eq!(
+        back.prop(kids[2], "tabs"),
+        Some(&Value::Str("x\ny\nz".into()))
+    );
     assert_eq!(back.prop(kids[2], "tab_w"), Some(&Value::I64(40)));
     assert_eq!(back.prop(kids[2], "active"), Some(&Value::I64(2)));
     // 未覆写的链上属性落缺省（往返不丢继承缺省）。
     assert!(back.prop(kids[0], "step").is_some());
-    assert_eq!(back.prop(kids[1], "sel_fill_slot"), Some(&Value::Str("selected".into())));
+    assert_eq!(
+        back.prop(kids[1], "sel_fill_slot"),
+        Some(&Value::Str("selected".into()))
+    );
 }

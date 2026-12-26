@@ -760,6 +760,59 @@ fn cell_uv_rect(key: RenderAssetKey) -> [f32; 4] {
     ]
 }
 
+// 正文发射时记录光标位置，避免再遍历前缀和查找字形。换行占一个字符槽，
+// 越界光标停在文末；光标纵坐标沿用逐行累加，保持原有浮点舍入。
+fn layout_ttf_label(
+    label: &LabelState,
+    line_h: f32,
+    ascent: f32,
+    mut emit: impl FnMut(char, f32, f32) -> Result<f32, BackendError>,
+) -> Result<Option<(f32, f32)>, BackendError> {
+    let mut remaining = label.caret.unwrap_or(0);
+    let mut caret = (0.0, 0.0);
+    for (line_index, line) in label.text.split('\n').enumerate() {
+        if line_index != 0 && remaining != 0 {
+            remaining -= 1;
+            caret.0 = 0.0;
+            caret.1 += line_h;
+        }
+        let baseline = line_index as f32 * line_h + ascent;
+        let mut pen_x = 0.0;
+        for ch in line.chars() {
+            pen_x += emit(ch, pen_x, baseline)?;
+            if remaining != 0 {
+                remaining -= 1;
+                caret.0 = pen_x;
+            }
+        }
+    }
+    Ok(label.caret.map(|_| caret))
+}
+
+// clamp 不会消除 NaN。预装箱与排版都使用场景层的缺省字号兜底。
+fn ttf_label_size(size: f32) -> f32 {
+    if size.is_nan() {
+        16.0
+    } else {
+        size.clamp(8.0, 128.0)
+    }
+}
+
+// 行距可能小于字体格高；上沿剔除必须同时覆盖选中条与字形。
+fn list_row_extent(row_h: f32, glyph_h: f32) -> f32 {
+    row_h.max(glyph_h)
+}
+
+// 与场景层行数约定一致：空串零行，非空串保留末尾的空行。
+fn list_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').filter(move |_| !text.is_empty())
+}
+
+// 扩宽选中索引，避免长列表每隔 65536 行重复绘制一次选中条。
+fn list_row_selected(selected: Option<u16>, index: usize) -> bool {
+    selected.map(usize::from) == Some(index)
+}
+
 /// 发一行/一页签的实例（S12-3 任务 4；垂直轴与水平轴共用的发射子程序）：
 ///
 /// 1. 选中填充条（`selected` 为真时）：铺在 `band` 处，tint = `sel_fill`
@@ -805,43 +858,79 @@ fn push_list_row(
             });
         }
     }
-    // ② 字形序列。
-    let cell_us = sheet_uv[2] * font.cell.0 / font.tex.0;
-    let cell_vs = sheet_uv[3] * font.cell.1 / font.tex.1;
-    let text_tint = SpriteInstance::tint_of(text_color);
-    let glyph_scale = Affine2::scale(
-        font.cell.0 / gpu::CELL_PX as f32,
-        font.cell.1 / gpu::CELL_PX as f32,
-    );
-    for (char_index, ch) in line.chars().take(max_chars).enumerate() {
-        // 空格无墨，只推进笔位（笔位由 char_index 决定，跳过不影响后续落字）。
-        let code = ch as u32;
-        if ch == ' ' || !(font.first_char..font.first_char + font.count).contains(&code) {
-            continue;
+    BitmapRun {
+        handle,
+        world: *inv,
+        clip: item_clip,
+        font,
+        sheet_uv,
+        tile,
+        tint: SpriteInstance::tint_of(text_color),
+    }
+    .push_line(sprites, pen, line, max_chars, glyphs);
+}
+
+// Label、ListView 和 Tabs 共用位图字形的笔位、图集采样与实例生成。
+struct BitmapRun {
+    handle: ItemHandle,
+    world: Affine2,
+    clip: [f32; 4],
+    font: FontEntry,
+    sheet_uv: [f32; 4],
+    tile: u32,
+    tint: [f32; 4],
+}
+
+impl BitmapRun {
+    fn push_line(
+        &self,
+        sprites: &mut Vec<SpriteInstance>,
+        pen: (f32, f32),
+        line: &str,
+        max_chars: usize,
+        glyphs: &mut u64,
+    ) {
+        let font = self.font;
+        let sheet_uv = self.sheet_uv;
+        // 字格 UV 按**纹理实际尺寸**折算（S8.2 实证修复）：
+        // 按列数/行数除只在"紧排表"（tex == cols*cell ×
+        // rows*cell）成立 —— 真实烘焙图集 256x256 只占顶部
+        // 96px，按 rows 除会每格采样 2.67 倍高度再压进 16px
+        // 四边形，字形竖向压扁成 ~3px（面板/HUD 文字一直
+        // 过小的根因）。紧排表两式等价，行为不变。
+        let cell_us = sheet_uv[2] * font.cell.0 / font.tex.0;
+        let cell_vs = sheet_uv[3] * font.cell.1 / font.tex.1;
+        let glyph_scale = Affine2::scale(
+            font.cell.0 / gpu::CELL_PX as f32,
+            font.cell.1 / gpu::CELL_PX as f32,
+        );
+        for (char_index, ch) in line.chars().take(max_chars).enumerate() {
+            // 空格无墨，只推进笔位（笔位由 char_index 决定，跳过不影响后续落字）。
+            let Some((col, row)) = font.glyph_cell(ch) else {
+                continue;
+            };
+            let quad = self
+                .world
+                .mul(&Affine2::translation(
+                    pen.0 + char_index as f32 * font.advance,
+                    pen.1,
+                ))
+                .mul(&glyph_scale);
+            sprites.push(SpriteInstance {
+                handle: self.handle,
+                world: quad.to_array(),
+                uv_rect: [
+                    sheet_uv[0] + col as f32 * cell_us,
+                    sheet_uv[1] + row as f32 * cell_vs,
+                    cell_us,
+                    cell_vs,
+                ],
+                source: [self.tile as f32, 1.0],
+                tint: self.tint,
+                clip: self.clip,
+            });
+            *glyphs += 1;
         }
-        let index = code - font.first_char;
-        let col = index % font.cols;
-        let row = index / font.cols;
-        let quad = inv
-            .mul(&Affine2::translation(
-                pen.0 + char_index as f32 * font.advance,
-                pen.1,
-            ))
-            .mul(&glyph_scale);
-        sprites.push(SpriteInstance {
-            handle,
-            world: quad.to_array(),
-            uv_rect: [
-                sheet_uv[0] + col as f32 * cell_us,
-                sheet_uv[1] + row as f32 * cell_vs,
-                cell_us,
-                cell_vs,
-            ],
-            source: [tile as f32, 1.0],
-            tint: text_tint,
-            clip: item_clip,
-        });
-        *glyphs += 1;
     }
 }
 
@@ -1734,6 +1823,58 @@ struct FontEntry {
     line_height: f32,
 }
 
+impl FontEntry {
+    fn from_params(params: FontParams) -> Result<Self, BackendError> {
+        let FontParams {
+            width,
+            height,
+            cell_w,
+            cell_h,
+            cols,
+            first_char,
+            count,
+            advance,
+            line_height,
+        } = params;
+        if cell_w == 0 || cell_h == 0 || cols == 0 || count == 0 {
+            return Err(BackendError::ConfigMismatch(
+                "字形表参数自相矛盾：字格/列数/字符数不能为 0".to_string(),
+            ));
+        }
+        if cols > width / cell_w || count.div_ceil(cols) > height / cell_h {
+            return Err(BackendError::ConfigMismatch(format!(
+                "字形表 {width}x{height} 容不下 {count} 个 {cell_w}x{cell_h} 字格（每行 {cols} 格）"
+            )));
+        }
+        if !(advance.is_finite() && advance > 0.0 && line_height.is_finite() && line_height > 0.0) {
+            return Err(BackendError::ConfigMismatch(
+                "字距与行高必须是正的有限值".to_string(),
+            ));
+        }
+        Ok(Self {
+            tex: (width as f32, height as f32),
+            cell: (cell_w as f32, cell_h as f32),
+            cols,
+            first_char,
+            count,
+            advance,
+            line_height,
+        })
+    }
+
+    // 标签与列表共享行主序映射；先减首码点，避免计算区间上界时溢出。
+    fn glyph_cell(&self, ch: char) -> Option<(u32, u32)> {
+        if ch == ' ' {
+            return None;
+        }
+        let index = (ch as u32).checked_sub(self.first_char)?;
+        if index >= self.count {
+            return None;
+        }
+        Some((index % self.cols, index / self.cols))
+    }
+}
+
 /// 默认字体表占用的保留资源键（slot = `u32::MAX`，位编码刻意远离场景侧资产槽位；
 /// 该键在注册表里指向字形表纹理）。
 const DEFAULT_FONT_KEY: RenderAssetKey = RenderAssetKey::from_parts(u32::MAX, 1);
@@ -1920,47 +2061,11 @@ impl CommandConsumer {
         params: FontParams,
         rgba: &[u8],
     ) -> Result<u32, BackendError> {
-        let FontParams {
-            width,
-            height,
-            cell_w,
-            cell_h,
-            cols,
-            first_char,
-            count,
-            advance,
-            line_height,
-        } = params;
-        if cell_w == 0 || cell_h == 0 || cols == 0 || count == 0 {
-            return Err(BackendError::ConfigMismatch(
-                "字形表参数自相矛盾：字格/列数/字符数不能为 0".to_string(),
-            ));
-        }
-        if (cell_w * cols) > width || (cell_h * count.div_ceil(cols)) > height {
-            return Err(BackendError::ConfigMismatch(format!(
-                "字形表 {width}x{height} 容不下 {count} 个 {cell_w}x{cell_h} 字格（每行 {cols} 格）"
-            )));
-        }
-        if !(advance.is_finite() && advance > 0.0 && line_height.is_finite() && line_height > 0.0) {
-            return Err(BackendError::ConfigMismatch(
-                "字距与行高必须是正的有限值".to_string(),
-            ));
-        }
+        let font = FontEntry::from_params(params)?;
         let tile = self
             .registry
-            .register(&self.ctx, key, width, height, rgba)?;
-        self.fonts.insert(
-            key,
-            FontEntry {
-                tex: (width as f32, height as f32),
-                cell: (cell_w as f32, cell_h as f32),
-                cols,
-                first_char,
-                count,
-                advance,
-                line_height,
-            },
-        );
+            .register(&self.ctx, key, params.width, params.height, rgba)?;
+        self.fonts.insert(key, font);
         Ok(tile)
     }
 
@@ -2107,7 +2212,7 @@ impl CommandConsumer {
         fill_uv: [f32; 4],
         glyphs: &mut u64,
     ) -> Result<(), BackendError> {
-        let size_f = label.font_size.clamp(8.0, 128.0);
+        let size_f = ttf_label_size(label.font_size);
         let size_px = size_f.round() as i32;
         let metrics = self
             .ttf
@@ -2117,60 +2222,44 @@ impl CommandConsumer {
             .expect("字号 clamp 8..128 后度量不可能失败");
         let tint = SpriteInstance::tint_of(label.color);
         let line_h = metrics.line_height + label.line_spacing;
-        for (line_index, line) in label.text.split('\n').enumerate() {
-            let baseline = line_index as f32 * line_h + metrics.ascent;
-            let mut pen_x = 0.0f32;
-            for ch in line.chars() {
-                let slot = self.glyph_slot(ch, size_px)?;
-                if slot.w > 0 && slot.h > 0 {
-                    let quad = world
-                        .mul(&Affine2::translation(
-                            pen_x + slot.bearing_x,
-                            baseline - slot.bearing_y,
-                        ))
-                        .mul(&Affine2::scale(
-                            slot.w as f32 / gpu::CELL_PX as f32,
-                            slot.h as f32 / gpu::CELL_PX as f32,
-                        ));
-                    let (tile, sheet) = self
-                        .registry
-                        .sample_info(page_key(slot.page))
-                        .expect("字形页在装箱时已注册");
-                    // 页内矩形 -> 大纹理 UV：页恒为 256x256 整张注册，
-                    // sample_info 返回注册尺寸的瓦片矩形（S8.2 口径）。
-                    let page = GLYPH_PAGE_PX as f32;
-                    let uv_rect = [
-                        sheet[0] + slot.x as f32 / page * sheet[2],
-                        sheet[1] + slot.y as f32 / page * sheet[3],
-                        slot.w as f32 / page * sheet[2],
-                        slot.h as f32 / page * sheet[3],
-                    ];
-                    sprites.push(SpriteInstance {
-                        handle,
-                        world: quad.to_array(),
-                        uv_rect,
-                        source: [tile as f32, 1.0],
-                        tint,
-                        clip,
-                    });
-                    *glyphs += 1;
-                }
-                pen_x += slot.advance;
+        let caret = layout_ttf_label(label, line_h, metrics.ascent, |ch, pen_x, baseline| {
+            let slot = self.glyph_slot(ch, size_px)?;
+            if slot.w > 0 && slot.h > 0 {
+                let quad = world
+                    .mul(&Affine2::translation(
+                        pen_x + slot.bearing_x,
+                        baseline - slot.bearing_y,
+                    ))
+                    .mul(&Affine2::scale(
+                        slot.w as f32 / gpu::CELL_PX as f32,
+                        slot.h as f32 / gpu::CELL_PX as f32,
+                    ));
+                let (tile, sheet) = self
+                    .registry
+                    .sample_info(page_key(slot.page))
+                    .expect("字形页在装箱时已注册");
+                // 页内矩形 -> 大纹理 UV：页恒为 256x256 整张注册，
+                // sample_info 返回注册尺寸的瓦片矩形（S8.2 口径）。
+                let page = GLYPH_PAGE_PX as f32;
+                let uv_rect = [
+                    sheet[0] + slot.x as f32 / page * sheet[2],
+                    sheet[1] + slot.y as f32 / page * sheet[3],
+                    slot.w as f32 / page * sheet[2],
+                    slot.h as f32 / page * sheet[3],
+                ];
+                sprites.push(SpriteInstance {
+                    handle,
+                    world: quad.to_array(),
+                    uv_rect,
+                    source: [tile as f32, 1.0],
+                    tint,
+                    clip,
+                });
+                *glyphs += 1;
             }
-        }
-        // 光标：n = caret，前 n 个字符的 advance 累加（'\n' 归零换行）。
-        // 缺字形同样按 .notdef advance 推进，与正文的笔位轨迹严格一致。
-        if let Some(caret) = label.caret {
-            let mut caret_line = 0.0f32;
-            let mut caret_x = 0.0f32;
-            for ch in label.text.chars().take(usize::from(caret)) {
-                if ch == '\n' {
-                    caret_line += line_h;
-                    caret_x = 0.0;
-                    continue;
-                }
-                caret_x += self.glyph_slot(ch, size_px)?.advance;
-            }
+            Ok(slot.advance)
+        })?;
+        if let Some((caret_x, caret_line)) = caret {
             let quad = world
                 .mul(&Affine2::translation(caret_x, caret_line))
                 .mul(&Affine2::scale(
@@ -2497,7 +2586,7 @@ impl CommandConsumer {
                 if !label.font.is_nil() || self.lists.contains_key(&item.handle) {
                     continue;
                 }
-                let size_px = label.font_size.clamp(8.0, 128.0).round() as i32;
+                let size_px = ttf_label_size(label.font_size).round() as i32;
                 let text = label.text.clone();
                 for ch in text.split('\n').flat_map(str::chars) {
                     self.glyph_slot(ch, size_px)?;
@@ -2686,19 +2775,17 @@ impl CommandConsumer {
                                     // 行完全超出矩形顶/底不画（clip 会裁，
                                     // 这里省实例；continue 跳过但不影响
                                     // 后续行的下标计数）。
-                                    for (i, line) in rows.text.split('\n').enumerate() {
+                                    let extent = list_row_extent(rows.row_h, font.cell.1);
+                                    for (i, line) in list_lines(&rows.text).enumerate() {
                                         let top =
                                             rect.y + 4.0 + i as f32 * rows.row_h - rows.scroll;
                                         if top >= rect.y + rect.h {
                                             break; // 行超矩形底：其后各行更靠下。
                                         }
-                                        // 判据用 row_h 而非字形格高（S12-3 评审
-                                        // [low]：选中条带底缘 top+row_h-1 比格高
-                                        // 低 1px，临界滚动位会漏画 1px 条带）。
-                                        if top + rows.row_h <= rect.y {
+                                        if top + extent <= rect.y {
                                             continue; // 整行（含条带）已在矩形顶之上。
                                         }
-                                        let selected = rows.selected == Some(i as u16);
+                                        let selected = list_row_selected(rows.selected, i);
                                         // 选中条：列表矩形内衬边框 1px
                                         //（x+1..w-2），行带内衬 1px 高 row_h-2。
                                         let band = (
@@ -2734,12 +2821,12 @@ impl CommandConsumer {
                                     //（16px 等宽冻结口径）。
                                     let max_chars =
                                         (((rows.tab_w - 8.0) / 16.0).floor().max(0.0)) as usize;
-                                    for (i, line) in rows.text.split('\n').enumerate() {
+                                    for (i, line) in list_lines(&rows.text).enumerate() {
                                         let left = rect.x + 4.0 + i as f32 * rows.tab_w;
                                         if left >= rect.x + rect.w {
                                             break; // 页签超矩形右缘：其后更靠右。
                                         }
-                                        let selected = rows.selected == Some(i as u16);
+                                        let selected = list_row_selected(rows.selected, i);
                                         // 选中条：页签格内衬边框 1px，高同行带。
                                         let band = (
                                             left + 1.0,
@@ -2813,51 +2900,25 @@ impl CommandConsumer {
                             _ => item.world_transform(),
                         };
                         let text_tint = SpriteInstance::tint_of(label.color);
-                        // 字格 UV 按**纹理实际尺寸**折算（S8.2 实证修复）：
-                        // 按列数/行数除只在"紧排表"（tex == cols*cell ×
-                        // rows*cell）成立 —— 真实烘焙图集 256x256 只占顶部
-                        // 96px，按 rows 除会每格采样 2.67 倍高度再压进 16px
-                        // 四边形，字形竖向压扁成 ~3px（面板/HUD 文字一直
-                        // 过小的根因）。紧排表两式等价，行为不变。
-                        let cell_us = sheet_uv[2] * font.cell.0 / font.tex.0;
-                        let cell_vs = sheet_uv[3] * font.cell.1 / font.tex.1;
+                        let run = BitmapRun {
+                            handle: item.handle,
+                            world,
+                            clip: item_clip,
+                            font,
+                            sheet_uv,
+                            tile,
+                            tint: text_tint,
+                        };
                         for (line_index, line) in label.text.split('\n').enumerate() {
                             let line_y =
                                 line_index as f32 * (font.line_height + label.line_spacing);
-                            for (char_index, ch) in line.chars().enumerate() {
-                                // 空格无墨，只推进笔位（笔位由 char_index 决定，跳过不影响后续落字）。
-                                let code = ch as u32;
-                                if ch == ' '
-                                    || !(font.first_char..font.first_char + font.count)
-                                        .contains(&code)
-                                {
-                                    continue;
-                                }
-                                let index = code - font.first_char;
-                                let col = index % font.cols;
-                                let row = index / font.cols;
-                                let pen_x = char_index as f32 * font.advance;
-                                let quad = world.mul(&Affine2::translation(pen_x, line_y)).mul(
-                                    &Affine2::scale(
-                                        font.cell.0 / gpu::CELL_PX as f32,
-                                        font.cell.1 / gpu::CELL_PX as f32,
-                                    ),
-                                );
-                                sprites.push(SpriteInstance {
-                                    handle: item.handle,
-                                    world: quad.to_array(),
-                                    uv_rect: [
-                                        sheet_uv[0] + col as f32 * cell_us,
-                                        sheet_uv[1] + row as f32 * cell_vs,
-                                        cell_us,
-                                        cell_vs,
-                                    ],
-                                    source: [tile as f32, 1.0],
-                                    tint: text_tint,
-                                    clip: item_clip,
-                                });
-                                stats.glyphs += 1;
-                            }
+                            run.push_line(
+                                sprites,
+                                (0.0, line_y),
+                                line,
+                                usize::MAX,
+                                &mut stats.glyphs,
+                            );
                         }
                         // 文本光标（S12-2）：1px 宽、字格高的实心竖条，画在
                         // 笔起点 + `caret * 16px`（等宽 16px 冻结口径）；颜色
@@ -3050,6 +3111,197 @@ fn stream_terminator(commands: &[RenderCommand]) -> Result<&FrameInfo, BackendEr
 mod tests {
     use super::*;
     use nes_render_api::math::Vec2;
+
+    #[test]
+    fn bitmap_run_preserves_slots_clipping_and_padded_sheet_uv() {
+        let font = FontEntry::from_params(FontParams {
+            width: 32,
+            height: 64,
+            cell_w: 16,
+            cell_h: 16,
+            cols: 2,
+            first_char: 32,
+            count: 3,
+            advance: 12.5,
+            line_height: 18.0,
+        })
+        .unwrap();
+        let run = BitmapRun {
+            handle: ItemHandle::from_raw(1),
+            world: Affine2::translation(3.0, 7.0),
+            clip: [1.0, 2.0, 100.0, 40.0],
+            font,
+            sheet_uv: [0.25, 0.125, 0.5, 0.5],
+            tile: 2,
+            tint: [0.5, 1.0, 0.0, 1.0],
+        };
+        let mut sprites = Vec::new();
+        let mut glyphs = 0;
+        // 空格、缺字各占一格；截断按字符计，不按 UTF-8 字节或可见实例计。
+        run.push_line(&mut sprites, (4.0, 5.0), " 猫\"!", 3, &mut glyphs);
+        assert_eq!((sprites.len(), glyphs), (1, 1));
+        let cell = 16.0 / gpu::CELL_PX as f32;
+        let expected = Affine2::translation(32.0, 12.0).mul(&Affine2::scale(cell, cell));
+        assert_eq!(sprites[0].world, expected.to_array());
+        assert_eq!(sprites[0].uv_rect, [0.25, 0.25, 0.25, 0.125]);
+        assert_eq!(sprites[0].clip, run.clip);
+        assert_eq!(sprites[0].tint, run.tint);
+        assert_eq!(sprites[0].source, [2.0, 1.0]);
+    }
+
+    #[test]
+    fn bitmap_sheet_capacity_accounts_for_partial_rows_without_overflow() {
+        let base = FontParams {
+            width: 32,
+            height: 32,
+            cell_w: 16,
+            cell_h: 16,
+            cols: 2,
+            first_char: 32,
+            count: 3,
+            advance: 16.0,
+            line_height: 16.0,
+        };
+        let font = FontEntry::from_params(base).unwrap();
+        assert_eq!(font.glyph_cell('"'), Some((0, 1)));
+        assert_eq!(font.glyph_cell('#'), None);
+        for params in [
+            FontParams { width: 31, ..base },
+            FontParams { height: 31, ..base },
+            FontParams { count: 5, ..base },
+            FontParams { cols: 0, ..base },
+            FontParams { cell_h: 0, ..base },
+            FontParams { cell_w: 0, ..base },
+            FontParams { count: 0, ..base },
+            FontParams {
+                cols: 1 << 28,
+                ..base
+            },
+            FontParams {
+                count: 1 << 29,
+                ..base
+            },
+            FontParams {
+                advance: f32::NAN,
+                ..base
+            },
+            FontParams {
+                line_height: f32::INFINITY,
+                ..base
+            },
+        ] {
+            assert!(
+                matches!(
+                    FontEntry::from_params(params),
+                    Err(BackendError::ConfigMismatch(_))
+                ),
+                "unexpected result for {params:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bitmap_glyph_cells_handle_spaces_and_range_edges() {
+        let mut font = FontEntry {
+            tex: (32.0, 32.0),
+            cell: (16.0, 16.0),
+            cols: 2,
+            first_char: 32,
+            count: 4,
+            advance: 16.0,
+            line_height: 16.0,
+        };
+        assert_eq!(font.glyph_cell(' '), None);
+        assert_eq!(font.glyph_cell('!'), Some((1, 0)));
+        assert_eq!(font.glyph_cell('#'), Some((1, 1)));
+        assert_eq!(font.glyph_cell('$'), None);
+        font.first_char = '柚' as u32;
+        assert_eq!(font.glyph_cell('柚'), Some((0, 0)));
+        assert_eq!(font.glyph_cell('A'), None);
+        font.first_char = u32::MAX;
+        assert_eq!(font.glyph_cell(char::MAX), None);
+    }
+
+    #[test]
+    fn ttf_caret_matches_prefix_without_repeating_glyph_lookups() {
+        let advance = |ch| match ch {
+            '猫' => 12.5,
+            ' ' => 3.25,
+            _ => 7.0,
+        };
+        for text in ["", "猫 a😀\n\n文\n", "\n", "abc"] {
+            let mut label = LabelState::new(text, 16.0);
+            for caret in (0..=text.chars().count() as u16 + 2)
+                .map(Some)
+                .chain([None])
+            {
+                label.caret = caret;
+                let mut emitted = String::new();
+                let actual = layout_ttf_label(&label, 17.3, 12.0, |ch, _, _| {
+                    emitted.push(ch);
+                    Ok(advance(ch))
+                })
+                .unwrap();
+                let expected = caret.map(|n| {
+                    let mut pos = (0.0, 0.0);
+                    for ch in text.chars().take(usize::from(n)) {
+                        if ch == '\n' {
+                            pos = (0.0, pos.1 + 17.3);
+                        } else {
+                            pos.0 += advance(ch);
+                        }
+                    }
+                    pos
+                });
+                assert_eq!(actual, expected);
+                assert_eq!(emitted, text.replace('\n', ""));
+            }
+        }
+    }
+
+    #[test]
+    fn ttf_label_size_keeps_fractional_metrics_and_finite_cache_keys() {
+        assert_eq!(ttf_label_size(f32::NAN), 16.0);
+        assert_eq!(ttf_label_size(f32::NEG_INFINITY), 8.0);
+        assert_eq!(ttf_label_size(f32::INFINITY), 128.0);
+        assert_eq!(ttf_label_size(15.75), 15.75);
+    }
+
+    #[test]
+    fn list_top_culling_keeps_both_glyph_and_selection_overhang() {
+        // 行顶在视口上方 12px：8px 行距的 16px 字形仍有 4px 可见。
+        let visible = |top: f32, row_h, cell_h| top + list_row_extent(row_h, cell_h) > 0.0;
+        assert!(visible(-12.0, 8.0, 16.0));
+        assert!(!visible(-16.0, 8.0, 16.0));
+        // 反向情形：字形全出界，18px 行的选中条仍露出 1px。
+        assert!(visible(-16.0, 18.0, 16.0));
+        assert!(!visible(-18.0, 18.0, 16.0));
+    }
+
+    #[test]
+    fn empty_lists_have_no_selectable_rendered_row_but_keep_trailing_rows() {
+        assert_eq!(list_lines("").count(), 0);
+        assert!(!list_lines("")
+            .enumerate()
+            .any(|(i, _)| list_row_selected(Some(0), i)));
+        assert_eq!(list_lines("\n").collect::<Vec<_>>(), vec!["", ""]);
+        assert_eq!(
+            list_lines("柚子🍊\n\n").collect::<Vec<_>>(),
+            vec!["柚子🍊", "", ""]
+        );
+        assert_eq!(list_lines(" ").collect::<Vec<_>>(), vec![" "]);
+    }
+
+    #[test]
+    fn list_selection_never_wraps_at_u16_boundary() {
+        for selected in [0, 1, u16::MAX] {
+            let index = usize::from(selected);
+            assert!(list_row_selected(Some(selected), index));
+            assert!(!list_row_selected(Some(selected), index + 65536));
+            assert!(!list_row_selected(None, index));
+        }
+        assert!(!list_row_selected(None, 65536));
+    }
 
     fn frame(index: u64) -> FrameInfo {
         FrameInfo::new(index, 0.0, 0.0, Vec2::new(64.0, 64.0))

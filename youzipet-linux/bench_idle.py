@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import re
 import socket
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import threading
@@ -31,8 +32,152 @@ def capture_port_available():
     return True
 
 
-def measure(root, seconds):
-    catalog = json.loads((root / 'data/character_catalog.json').read_bytes())
+def exercise_capture(events, lines):
+    """Replay local OpenSeeFace input; require timeout before disabling capture."""
+    def expect(active):
+        deadline = time.monotonic() + 3
+        marker = f'YouZiPet perf: tracking live={str(active).lower()}'
+        while True:
+            try:
+                line = events.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise RuntimeError(f'missing {marker}: {lines[-8:]}') from None
+            if line is None:
+                raise RuntimeError(f'pet exited during tracking: {lines[-8:]}')
+            lines.append(line)
+            if line == marker:
+                return
+
+    packet = bytearray(1785)
+    struct.pack_into('<4f', packet, 12, 640, 360, 1, 1)
+    struct.pack_into('<3f', packet, 49, 180, 0, 90)
+    struct.pack_into('<12f', packet, 73 + 36 * 4, *([1] * 12))
+    struct.pack_into('<2f', packet, 345 + 30 * 8, 320, 180)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.connect(('127.0.0.1', 7901))
+        sender.send(packet)
+        expect(True)
+        # Neutral calibration, then right wink, tilt, open mouth and smile.
+        for i in range(125):
+            if i == 55:
+                struct.pack_into('<f', packet, 20, 0)
+                struct.pack_into('<3f', packet, 49, 198, 0, 98)
+                struct.pack_into('<f', packet, 1729 + 48, 0.4)
+            if i == 90:
+                struct.pack_into('<f', packet, 20, 1)
+                struct.pack_into('<f', packet, 1729 + 8, 0.8)
+            sender.send(packet)
+            time.sleep(0.016)
+        # Traffic alone must not keep a stale face alive. Keep malformed frames
+        # arriving beyond 700 ms, including complete packets without a camera.
+        no_camera = bytearray(packet)
+        struct.pack_into('<f', no_camera, 12, 0)
+        non_finite = bytearray(packet)
+        struct.pack_into('<f', non_finite, 345 + 30 * 8, float('nan'))
+        invalid_packets = (bytes(packet[:100]), bytes(no_camera), bytes(non_finite))
+        for i in range(75):
+            sender.send(invalid_packets[i % len(invalid_packets)])
+            time.sleep(0.016)
+        expect(False)
+        required = (
+            ('neutral mouth', 'ExpressionLook(Base, TrackedClosed)', 'lids=[false, false]'),
+            ('open mouth', 'ExpressionLook(Base, TrackedOpen)', 'lids=[false, false]'),
+            ('right wink', 'ExpressionLook(Base, TrackedOpen)', 'lids=[true, false]'),
+            ('smile', 'ExpressionLook(Smile, TrackedOpen)', 'lids=[false, false]'),
+        )
+        for label, look, lids in required:
+            if not any(look in line and lids in line for line in lines):
+                expressions = [line for line in lines if 'perf: expression ' in line]
+                raise RuntimeError(f'missing applied {label}: {expressions}')
+        if capture_port_available():
+            raise RuntimeError('timeout closed the listener')
+        sender.send(packet)
+        expect(True)
+
+
+def exercise_animation(pet, xid, events, lines):
+    """Check clock and submitted frame counters through the real control channel."""
+    def command(*commands):
+        pet.stdin.write("\n".join(commands) + "\n")
+        pet.stdin.flush()
+
+    def snapshot():
+        command("perf-animation-state")
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                line = events.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise RuntimeError(f"animation snapshot timed out: {lines[-8:]}") from None
+            if line is None:
+                raise RuntimeError(f"pet exited during animation replay: {lines[-8:]}")
+            lines.append(line)
+            if line.startswith("YouZiPet perf: animation "):
+                state = dict(field.split("=", 1) for field in line.split()[3:])
+                return {key: value == "true" if key in ("paused", "slow") else float(value)
+                        for key, value in state.items()}
+
+    def frozen(first, second):
+        if not first["paused"] or not second["paused"]:
+            raise RuntimeError(f"interaction cleared pause: {first}, {second}")
+        for key in ("time", "dance", "squash_age", "frames"):
+            if first[key] != second[key]:
+                raise RuntimeError(f"paused {key} changed: {first}, {second}")
+
+    bench_wardrobe.press_button(xid, 2)
+    time.sleep(0.2)
+    command("pause-animation")
+    time.sleep(0.25)
+    paused = snapshot()
+    time.sleep(0.35)
+    frozen(paused, snapshot())
+    command("slow-animation", "resume-animation")
+    before = snapshot()
+    started = time.monotonic()
+    time.sleep(0.5)
+    slow = snapshot()
+    elapsed = time.monotonic() - started
+    advance = slow["time"] - before["time"]
+    if slow["paused"] or not slow["slow"] or not 0.35 < advance / elapsed < 0.65:
+        raise RuntimeError(f"slow clock mismatch: {before}, {slow}, elapsed={elapsed}")
+    if abs((slow["dance"] - before["dance"]) - advance) > 0.0001:
+        raise RuntimeError(f"dance did not follow animation clock: {before}, {slow}")
+    if slow["frames"] <= before["frames"]:
+        raise RuntimeError("resume did not present new frames")
+    command("pause-animation")
+    time.sleep(0.15)
+    bench_wardrobe.press_button(xid, 1)
+    # Hearts use real time. Wait for those to finish before testing frozen squash.
+    time.sleep(3.0)
+    fed = snapshot()
+    if fed["squash_age"] != 0.0:
+        raise RuntimeError(f"paused feedback expired or advanced: {fed}")
+    time.sleep(0.35)
+    frozen(fed, snapshot())
+    bench_wardrobe.press_button(xid, 3)
+    time.sleep(0.2)
+    stand = snapshot()
+    if not stand["paused"] or stand["dance"] != -1.0:
+        raise RuntimeError(f"standing changed pause or retained dance: {stand}")
+    bench_wardrobe.press_button(xid, 2)
+    time.sleep(0.2)
+    switched = snapshot()
+    if switched["dance"] != 0.0:
+        raise RuntimeError(f"paused dance did not restart at its first pose: {switched}")
+    time.sleep(0.3)
+    frozen(switched, snapshot())
+    command("normal-speed", "resume-animation")
+    time.sleep(0.7)
+    resumed = snapshot()
+    if resumed["paused"] or resumed["squash_age"] != -1.0 or resumed["dance"] <= 0.0:
+        raise RuntimeError(f"resume did not complete feedback: {resumed}")
+    return dict(paused_dance=True, half_speed=True, paused_feed=True,
+                paused_switch=True, resumed=True)
+
+
+def measure(root, seconds, *, replay_face=False, replay_animation=False):
+    catalog = wardrobe.load_catalog(root)
+    catalog['presets'] = wardrobe.wardrobe_defaults(catalog)
     binary = Path(__file__).resolve().parent / 'target/release/youzipet-linux'
     cases = (
         ('breathing', {}, None),
@@ -44,14 +189,21 @@ def measure(root, seconds):
          {'YOUZIPET_NO_SWAY': '1', 'YOUZIPET_POWER_SAVER': '1'}, 1),
         ('no-sway-face-toggle', {'YOUZIPET_NO_SWAY': '1'}, 4),
     )
+    if replay_face:
+        cases = (('no-sway-face-replay', {'YOUZIPET_NO_SWAY': '1'}, 4),)
+    if replay_animation:
+        cases = (("animation-replay", {"YOUZIPET_NO_SWAY": "1",
+                  "YOUZIPET_NO_BLINK": "1", "YOUZIPET_HIDE_BUBBLE": "1"}, None),)
     results = {}
     with TemporaryDirectory(prefix='nes-idle-bench-') as temporary:
         parent = Path(temporary)
         layers = parent / 'layers'
         layers.mkdir()
-        wardrobe.write_outfit_bundle(root, catalog, catalog['presets'][0], layers)
+        wardrobe.write_outfit_bundle(root, catalog, catalog['presets'][0], layers, animate_ears=True, tracked_mouth=True)
         for name, flags, action in cases:
             if action == 4 and not capture_port_available():
+                if replay_face:
+                    raise RuntimeError('replay requires unused UDP 7901')
                 print(json.dumps({name: {'skipped': 'UDP 7901 is already in use'}}), flush=True)
                 continue
             folder = parent / name
@@ -87,6 +239,8 @@ def measure(root, seconds):
                             break
                     cpu_started = cpu_seconds(pet.pid)
                     started = time.monotonic()
+                    animation_checks = (exercise_animation(pet, xid, events, lines)
+                                        if replay_animation else None)
                     if action is not None:
                         bench_wardrobe.press_button(xid, action)
                     if action == 4:
@@ -96,6 +250,8 @@ def measure(root, seconds):
                         except subprocess.TimeoutExpired:
                             if capture_port_available():
                                 raise RuntimeError('face button did not enable the UDP listener')
+                            if replay_face:
+                                exercise_capture(events, lines)
                             bench_wardrobe.press_button(xid, 4)
                             release_deadline = time.monotonic() + 2
                             while not capture_port_available():
@@ -127,6 +283,14 @@ def measure(root, seconds):
                     result = dict(submitted_frames=int(match[1]), observed_ms=round(elapsed * 1000, 1),
                                   process_cpu_ms=round(cpu * 1000, 1), exit_code=pet.returncode)
                     # Count includes startup frames, excludes the early-return exit press.
+                    if replay_face:
+                        states = [line.split('live=')[-1] for line in lines
+                                  if line.startswith('YouZiPet perf: tracking live=')]
+                        if states != ['true', 'false', 'true', 'false']:
+                            raise RuntimeError(f'unexpected tracking transitions: {states}')
+                        result['tracking'] = states
+                    if animation_checks is not None:
+                        result["animation"] = animation_checks
                     results[name] = result
                     print(json.dumps({name: result}), flush=True)
                     progress = folder / 'config/nes-youzipet/progress.json'
@@ -145,7 +309,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('checkout', type=Path)
     parser.add_argument('--seconds', type=float, default=5.0)
+    replay = parser.add_mutually_exclusive_group()
+    replay.add_argument('--replay-animation', action='store_true',
+                        help='test Release pause, half-speed dance, frozen feed, switch and resume')
+    replay.add_argument('--replay-face', action='store_true',
+                        help='test synthetic capture, malformed traffic timeout, reconnect and toggle off')
     args = parser.parse_args()
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error('seconds must be positive and finite')
-    measure(args.checkout.resolve(), args.seconds)
+    measure(args.checkout.resolve(), args.seconds, replay_face=args.replay_face,
+            replay_animation=args.replay_animation)

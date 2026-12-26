@@ -63,14 +63,14 @@
 //! 稳定的树上跑第 N 帧与第 1 帧的容量完全相同（有测试钉住 `ScratchStats`）。
 //! 本层额外的内存动作只有映射表的增删，且只在节点/资源发生变化的帧发生。
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use nes_render_api::{
     Affine2, Camera2DState, ControlState, Flip, FrameInfo, ItemHandle, LabelState, ListAxis,
     ListState, NineSliceState, Rect, RenderAssetKey, RenderCommand, RenderServer, ScrollBar, Vec2,
 };
-use nes_scene::ui::{ThemeColors, UiStates, WidgetState, scroll_context_of, scroll_max_of};
+use nes_scene::ui::{scroll_context_of, scroll_max_of, ThemeColors, UiStates, WidgetState};
 use nes_scene::{Affine, NodeId, NodeKindTag, ResId, SceneTree, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::bridge::{affine2_of, flip_of, vec2_of};
 use crate::map::NodeItemMap;
@@ -297,6 +297,8 @@ impl RenderExtractor {
         // 交替）—— 纯渲染侧动画，不进 tick 语义，也不进任何模拟状态。
         let caret_visible = stamp / 30 % 2 == 0;
 
+        // 同父布局项的滚动祖先链完全相同。只保留最近一项，不跨帧或分配哈希表。
+        let mut last_scroll = None;
         for &node in order_nodes.iter() {
             stats.nodes_visited += 1;
 
@@ -390,8 +392,15 @@ impl RenderExtractor {
                 | Admission::List(_, layout, _) => {
                     // 仅布局项消费滚动上下文；Sprite/Label 无需逐级扫描祖先。
                     let viewport = (frame.viewport.x, frame.viewport.y);
-                    let (scroll_sum, ancestor_clip) =
-                        scroll_context_of(tree, ui_states, node, viewport);
+                    let parent = tree.parent(node);
+                    let (scroll_sum, ancestor_clip) = match last_scroll {
+                        Some((prev, context)) if prev == parent => context,
+                        _ => {
+                            let context = scroll_context_of(tree, ui_states, node, viewport);
+                            last_scroll = Some((parent, context));
+                            context
+                        }
+                    };
                     // ① 滚动烘焙：祖先 ScrollView 把内容**向上**平移
                     //    scroll 渲染（坐标约定单处实现于 nes_scene::ui），
                     //    四边 offset 折进 +(0, -scroll_y) —— P1 冻结规则：
@@ -734,12 +743,11 @@ fn admit(
     }
 }
 
-/// 槽位名属性读取（缺失/类型错 → `default`）。
-fn slot_prop(tree: &SceneTree, node: NodeId, name: &str, default: &str) -> String {
-    match tree.prop(node, name) {
-        Some(Value::Str(v)) => v.clone(),
-        _ => default.to_string(),
-    }
+/// 借用文本或主题槽位名，缺失或类型不符时沿用调用方的默认值。
+fn str_prop<'a>(tree: &'a SceneTree, node: NodeId, name: &str, default: &'a str) -> &'a str {
+    tree.prop(node, name)
+        .and_then(Value::as_str)
+        .unwrap_or(default)
 }
 
 /// 控件着色（S12.1 E-1）：`fill_slot` / `border_slot` 属性按主题解析
@@ -750,12 +758,12 @@ pub fn themed_control(
     mut layout: ControlState,
     theme: &ThemeColors,
 ) -> ControlState {
-    let fill_slot = slot_prop(tree, node, "fill_slot", "");
-    let border_slot = slot_prop(tree, node, "border_slot", "border");
+    let fill_slot = str_prop(tree, node, "fill_slot", "");
+    let border_slot = str_prop(tree, node, "border_slot", "border");
     if !fill_slot.is_empty() {
-        layout.fill = theme.slot(&fill_slot).unwrap_or(layout.fill);
+        layout.fill = theme.slot(fill_slot).unwrap_or(layout.fill);
     }
-    layout.border = theme.slot(&border_slot).unwrap_or(layout.border);
+    layout.border = theme.slot(border_slot).unwrap_or(layout.border);
     layout
 }
 
@@ -766,8 +774,8 @@ pub fn themed_label(
     mut state: LabelState,
     theme: &ThemeColors,
 ) -> LabelState {
-    let color_slot = slot_prop(tree, node, "color_slot", "text");
-    state.color = theme.slot(&color_slot).unwrap_or(state.color);
+    let color_slot = str_prop(tree, node, "color_slot", "text");
+    state.color = theme.slot(color_slot).unwrap_or(state.color);
     state
 }
 
@@ -779,13 +787,15 @@ fn button_states_of(
     theme: &ThemeColors,
     ui: Option<&UiStates>,
 ) -> (ControlState, LabelState) {
-    let st: WidgetState = ui.and_then(|u| u.widgets.get(&node).copied()).unwrap_or_default();
+    let st: WidgetState = ui
+        .and_then(|u| u.widgets.get(&node).copied())
+        .unwrap_or_default();
     let mut layout = control_state_of(tree, node);
     // 按钮缺省自带面板填充（槽位可覆写）；hover/pressed 换档。
-    let fill_slot = slot_prop(tree, node, "fill_slot", "panel");
-    let border_slot = slot_prop(tree, node, "border_slot", "border");
-    layout.fill = theme.slot(&fill_slot).unwrap_or(layout.fill);
-    layout.border = theme.slot(&border_slot).unwrap_or(layout.border);
+    let fill_slot = str_prop(tree, node, "fill_slot", "panel");
+    let border_slot = str_prop(tree, node, "border_slot", "border");
+    layout.fill = theme.slot(fill_slot).unwrap_or(layout.fill);
+    layout.border = theme.slot(border_slot).unwrap_or(layout.border);
     const ACCENT: usize = 6; // THEME_SLOTS 序：bg panel border text text_dim selected accent danger
     if st.hover {
         layout.border = theme.slots[ACCENT];
@@ -794,11 +804,8 @@ fn button_states_of(
         layout.fill = theme.slots[ACCENT];
         layout.border = theme.slots[ACCENT];
     }
-    let text = match tree.prop(node, "text") {
-        Some(Value::Str(v)) => v.clone(),
-        _ => String::new(),
-    };
-    let text_slot = slot_prop(tree, node, "text_slot", "text");
+    let text = str_prop(tree, node, "text", "");
+    let text_slot = str_prop(tree, node, "text_slot", "text");
     // 字号：`font_size` 属性（前向兼容通道写入，schema 暂未给 Button 该
     // 键），缺省 16 = 既有行为逐位不变。S12-11 壳层给工具栏按钮写 14
     //（真字体下 "RESET" 5 字 ≈38px，48px 按钮装得下；16px 会溢出 4px）。
@@ -806,7 +813,7 @@ fn button_states_of(
         text,
         f32_prop(tree, node, PROP_LABEL_FONT_SIZE, DEFAULT_LABEL_FONT_SIZE).max(0.0),
     );
-    label.color = theme.slot(&text_slot).unwrap_or(label.color);
+    label.color = theme.slot(text_slot).unwrap_or(label.color);
     (layout, label)
 }
 
@@ -832,10 +839,10 @@ fn text_input_states_of(
     let mut layout = control_state_of(tree, node);
     // 输入框缺省自带面板填充（槽位可覆写）；focused 换 accent 边框
     //（与 hover/pressed 同一槽位解析机制，不另开色源）。
-    let fill_slot = slot_prop(tree, node, "fill_slot", "panel");
-    let border_slot = slot_prop(tree, node, "border_slot", "border");
-    layout.fill = theme.slot(&fill_slot).unwrap_or(layout.fill);
-    layout.border = theme.slot(&border_slot).unwrap_or(layout.border);
+    let fill_slot = str_prop(tree, node, "fill_slot", "panel");
+    let border_slot = str_prop(tree, node, "border_slot", "border");
+    layout.fill = theme.slot(fill_slot).unwrap_or(layout.fill);
+    layout.border = theme.slot(border_slot).unwrap_or(layout.border);
     const ACCENT: usize = 6; // THEME_SLOTS 序：bg panel border text text_dim selected accent danger
     if st.focused {
         layout.border = theme.slots[ACCENT];
@@ -843,13 +850,10 @@ fn text_input_states_of(
     // 文本：有编辑会话显示草稿，否则显示已提交值。
     let session = ui.and_then(|u| u.texts.get(&node));
     let text = match session {
-        Some(ts) => ts.draft.clone(),
-        None => match tree.prop(node, "text") {
-            Some(Value::Str(v)) => v.clone(),
-            _ => String::new(),
-        },
+        Some(ts) => ts.draft.as_str(),
+        None => str_prop(tree, node, "text", ""),
     };
-    let text_slot = slot_prop(tree, node, "text_slot", "text");
+    let text_slot = str_prop(tree, node, "text_slot", "text");
     // 字号：`font_size` 属性（前向兼容通道写入，schema 暂未给 TextInput
     // 该键），缺省 16 = 既有行为逐位不变。S12-11 壳层给改名框写 14 ——
     // 与面板文字同字号，且 IME 锚点的真字宽累加与光标条渲染同源（同
@@ -858,13 +862,13 @@ fn text_input_states_of(
         text,
         f32_prop(tree, node, PROP_LABEL_FONT_SIZE, DEFAULT_LABEL_FONT_SIZE).max(0.0),
     );
-    label.color = theme.slot(&text_slot).unwrap_or(label.color);
+    label.color = theme.slot(text_slot).unwrap_or(label.color);
     // 光标：仅持焦点 + 可见半拍。字符下标口径与场景层冻结一致
     //（`chars().count()`），收进契约层的 u16（越界夹到 u16::MAX）。
     if st.focused && caret_visible {
-        label.caret = session.map(|ts| ts.caret).map(|c| {
-            u16::try_from(c).unwrap_or(u16::MAX)
-        });
+        label.caret = session
+            .map(|ts| ts.caret)
+            .map(|c| u16::try_from(c).unwrap_or(u16::MAX));
     }
     (layout, label)
 }
@@ -893,11 +897,8 @@ fn list_state_of(
         ListAxis::Vertical => ("rows", "selected"),
         ListAxis::Horizontal => ("tabs", "active"),
     };
-    let text = match tree.prop(node, text_prop) {
-        Some(Value::Str(v)) => v.clone(),
-        _ => String::new(),
-    };
-    let mut rows = ListState::new(text.as_str(), LIST_FONT_SIZE);
+    let text = str_prop(tree, node, text_prop, "");
+    let mut rows = ListState::new(text, LIST_FONT_SIZE);
     rows.axis = axis;
     rows.scroll = ui
         .and_then(|u| u.scrolls.get(&node).copied())
@@ -914,11 +915,11 @@ fn list_state_of(
             rows.tab_w = f32_prop(tree, node, "tab_w", TABS_TAB_W_DEFAULT);
         }
     }
-    let text_slot = slot_prop(tree, node, "text_slot", "text");
-    rows.text_color = theme.slot(&text_slot).unwrap_or(rows.text_color);
-    let sel_fill_slot = slot_prop(tree, node, "sel_fill_slot", "selected");
+    let text_slot = str_prop(tree, node, "text_slot", "text");
+    rows.text_color = theme.slot(text_slot).unwrap_or(rows.text_color);
+    let sel_fill_slot = str_prop(tree, node, "sel_fill_slot", "selected");
     rows.sel_fill = theme
-        .slot(&sel_fill_slot)
+        .slot(sel_fill_slot)
         .or_else(|| theme.slot("selected"))
         .unwrap_or(rows.sel_fill);
     rows
@@ -956,14 +957,12 @@ pub fn camera_state_of(tree: &SceneTree, node: NodeId, viewport: Vec2) -> Camera
 /// **输入**（文本 / 字号）按契约层形状备齐 —— 字号非负且在 `f32` 里有限，
 /// 文本为空由上方判空拦下，因此后端拿到的 [`LabelState`] 一定可排版。
 pub fn label_state_of(tree: &SceneTree, node: NodeId) -> Option<LabelState> {
-    let text = tree
-        .prop(node, PROP_LABEL_TEXT)
-        .and_then(|value| value.as_str().map(str::to_owned))?;
+    let text = str_prop(tree, node, PROP_LABEL_TEXT, "");
     if text.is_empty() {
         return None;
     }
     let font_size = f32_prop(tree, node, PROP_LABEL_FONT_SIZE, DEFAULT_LABEL_FONT_SIZE).max(0.0);
-    Some(LabelState::new(text.as_str(), font_size))
+    Some(LabelState::new(text, font_size))
 }
 
 /// 从 `Control` 节点摊出布局状态（[`RenderServer::set_rect`] 的实参）。
@@ -1049,8 +1048,7 @@ fn tuple2_prop(tree: &SceneTree, node: NodeId, name: &str, default: (f32, f32)) 
 /// 折成同一个 `None` —— 值不是 `Resource`（类型不对）、以及 `Resource(0)`
 /// （未绑定，M2 起的约定）。提取层的准入条件只看 `None`，不看原因。
 fn texture_res(tree: &SceneTree, node: NodeId) -> Option<ResId> {
-    tree.prop(node, PROP_TEXTURE)
-        .and_then(ResId::from_value)
+    tree.prop(node, PROP_TEXTURE).and_then(ResId::from_value)
 }
 
 /// 精灵相乘色（S16.1 alpha 通道）：alpha 属性乘进 tint 的 A 通道
@@ -1061,7 +1059,11 @@ fn texture_res(tree: &SceneTree, node: NodeId) -> Option<ResId> {
 /// 255/255 = 恒等，无 alpha 场景的像素逐位不变（S16.1 基线论证的根）。
 fn sprite_tint_rgba(tree: &SceneTree, node: NodeId) -> [u8; 4] {
     let a = f32_prop(tree, node, PROP_ALPHA, 1.0);
-    let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
+    let a = if a.is_finite() {
+        a.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     [255, 255, 255, (a * 255.0) as u8]
 }
 
@@ -1160,10 +1162,7 @@ fn bool_prop(tree: &SceneTree, node: NodeId, name: &str, default: bool) -> bool 
 /// 矩形求交（与 `nes_scene::ui` 命中测算的交集同式：空交 = 零尺寸
 /// 矩形）。用于 D6 自动裁剪的"自身矩形 ∩ 祖先 ScrollView 交集"；
 /// 零矩形推出去表示**全裁**（wgpu 侧零尺寸裁剪条目整条省略实例）。
-fn rect_intersect(
-    a: (f32, f32, f32, f32),
-    b: (f32, f32, f32, f32),
-) -> (f32, f32, f32, f32) {
+fn rect_intersect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let x0 = a.0.max(b.0);
     let y0 = a.1.max(b.1);
     let x1 = (a.0 + a.2).min(b.0 + b.2);
@@ -1202,10 +1201,7 @@ mod tests {
         assert!(base.is_consistent());
 
         // 每次 create 都要有出处：只改 created 就破坏自洽。
-        let bad = ExtractStats {
-            created: 3,
-            ..base
-        };
+        let bad = ExtractStats { created: 3, ..base };
         assert!(!bad.is_consistent());
     }
 }

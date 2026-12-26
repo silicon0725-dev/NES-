@@ -68,9 +68,12 @@ fn pos_of(
 fn t_scl_01_list_view_flattens_list_rect_clip() {
     let mut t = SceneTree::new("root");
     let lv = t.add_node(t.root(), "list", NodeKind::ListView);
-    t.set_prop(lv, "offset", Value::Vec2(SVec2::new(20.0, 30.0))).unwrap();
-    t.set_prop(lv, "size", Value::Vec2(SVec2::new(120.0, 98.0))).unwrap();
-    t.set_prop(lv, "rows", Value::Str("alpha\nbeta\ngamma".into())).unwrap();
+    t.set_prop(lv, "offset", Value::Vec2(SVec2::new(20.0, 30.0)))
+        .unwrap();
+    t.set_prop(lv, "size", Value::Vec2(SVec2::new(120.0, 98.0)))
+        .unwrap();
+    t.set_prop(lv, "rows", Value::Str("alpha\nbeta\ngamma".into()))
+        .unwrap();
     t.set_prop(lv, "row_h", Value::I64(18)).unwrap();
     t.set_prop(lv, "selected", Value::I64(1)).unwrap();
     t.apply_pending();
@@ -79,7 +82,9 @@ fn t_scl_01_list_view_flattens_list_rect_clip() {
     let mut ui = UiStates::new();
     ui.scrolls.insert(lv, 27.0);
     let (srv, ex, out) = extract(&mut t, Some(Rc::new(RefCell::new(ui))));
-    let h = ex.handle_of(lv).expect("ListView 恒准入（空列表也有框可点）");
+    let h = ex
+        .handle_of(lv)
+        .expect("ListView 恒准入（空列表也有框可点）");
 
     // SetList 载荷：rows 文本 / 行高 / 轴 / 选中 / 滚动当帧值 / 主题槽。
     let rows = srv.list_of(h).expect("同句柄收到 SetList").clone();
@@ -89,8 +94,16 @@ fn t_scl_01_list_view_flattens_list_rect_clip() {
     assert_eq!(rows.selected, Some(1), "selected >= 0 才 Some");
     assert_eq!(rows.scroll, 27.0, "scroll = UiStates.scrolls 当帧值");
     let dark = ThemeColors::DEFAULT_DARK;
-    assert_eq!(rows.text_color, dark.slot("text").unwrap(), "text_slot 缺省 = text 槽");
-    assert_eq!(rows.sel_fill, dark.slot("selected").unwrap(), "sel_fill_slot 缺省 = selected 槽");
+    assert_eq!(
+        rows.text_color,
+        dark.slot("text").unwrap(),
+        "text_slot 缺省 = text 槽"
+    );
+    assert_eq!(
+        rows.sel_fill,
+        dark.slot("selected").unwrap(),
+        "sel_fill_slot 缺省 = selected 槽"
+    );
 
     // 输出序冻结：SetList → SetRect → SetClip（同句柄；任务 1 序里
     // SetList 插在 SetText 之后 —— ListView 无 SetText，直接领头）。
@@ -98,9 +111,14 @@ fn t_scl_01_list_view_flattens_list_rect_clip() {
         .expect("命令流里有 SetList");
     let rect_idx = pos_of(&out, h, &|c| matches!(c, RenderCommand::SetRect { .. }))
         .expect("命令流里有 SetRect");
-    let clip_idx = pos_of(&out, h, &|c| matches!(c, RenderCommand::SetClip { rect: Some(_), .. }))
-        .expect("命令流里有 SetClip");
-    assert!(list_idx < rect_idx && rect_idx < clip_idx, "输出序 SetList → SetRect → SetClip");
+    let clip_idx = pos_of(&out, h, &|c| {
+        matches!(c, RenderCommand::SetClip { rect: Some(_), .. })
+    })
+    .expect("命令流里有 SetClip");
+    assert!(
+        list_idx < rect_idx && rect_idx < clip_idx,
+        "输出序 SetList → SetRect → SetClip"
+    );
 
     // SetClip = 自身 resolve 后矩形（无滚动祖先 + 恒裁剪类型，D6）。
     assert_eq!(
@@ -115,10 +133,13 @@ fn t_scl_01_list_view_flattens_list_rect_clip() {
 fn t_scl_02_descendant_offsets_bake_minus_scroll() {
     let mut t = SceneTree::new("root");
     let sv = t.add_node(t.root(), "scroll", NodeKind::ScrollView);
-    t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0))).unwrap();
+    t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0)))
+        .unwrap();
     let btn = t.add_node(sv, "btn", NodeKind::Button);
-    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(8.0, 70.0))).unwrap();
-    t.set_prop(btn, "size", Value::Vec2(SVec2::new(100.0, 28.0))).unwrap();
+    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(8.0, 70.0)))
+        .unwrap();
+    t.set_prop(btn, "size", Value::Vec2(SVec2::new(100.0, 28.0)))
+        .unwrap();
     t.set_prop(btn, "text", Value::Str("HI".into())).unwrap();
     t.apply_pending();
 
@@ -148,15 +169,58 @@ fn t_scl_02_descendant_offsets_bake_minus_scroll() {
     assert_eq!(own.offset_bottom, 100.0);
 }
 
+#[test]
+fn sibling_layout_context_tracks_parent_boundaries_and_new_frames() {
+    let mut t = SceneTree::new("root");
+    let sv = t.add_node(t.root(), "scroll", NodeKind::ScrollView);
+    let a = t.add_node(sv, "a", NodeKind::Button);
+    let b = t.add_node(sv, "b", NodeKind::Control);
+    let c = t.add_node(t.root(), "c", NodeKind::Button);
+    for (node, y, h) in [
+        (sv, 0.0, 60.0),
+        (a, 25.0, 30.0),
+        (b, 65.0, 30.0),
+        (c, 65.0, 30.0),
+    ] {
+        t.set_prop(node, "offset", Value::Vec2(SVec2::new(0.0, y)))
+            .unwrap();
+        t.set_prop(node, "size", Value::Vec2(SVec2::new(80.0, h)))
+            .unwrap();
+    }
+    t.apply_pending();
+    let ui = Rc::new(RefCell::new(UiStates::new()));
+    let mut ex = RenderExtractor::new();
+    ex.attach_ui(ui.clone());
+    let mut srv = NullRenderServer::new();
+    let mut out = Vec::new();
+    for dy in [20.0, 30.0] {
+        ui.borrow_mut().scrolls.insert(sv, dy);
+        let _ = ex.extract_into(&mut t, &NoAssets, &mut srv, &frame(512.0, 288.0), &mut out);
+        let ah = ex.handle_of(a).unwrap();
+        let bh = ex.handle_of(b).unwrap();
+        let ch = ex.handle_of(c).unwrap();
+        assert_eq!(srv.rect_of(ah).unwrap().offset_top, 25.0 - dy);
+        assert_eq!(srv.rect_of(bh).unwrap().offset_top, 65.0 - dy);
+        assert_eq!(
+            srv.clip_of(bh),
+            Some(&Rect::new(0.0, 65.0 - dy, 80.0, dy - 5.0))
+        );
+        assert_eq!(srv.clip_of(ch), Some(&Rect::new(0.0, 65.0, 80.0, 30.0)));
+    }
+}
+
 /// T-SCL-03：scroll_bar frac/pos 算式（构造已知 extent）。
 #[test]
 fn t_scl_03_scroll_bar_frac_pos_formula() {
     let mut t = SceneTree::new("root");
     let sv = t.add_node(t.root(), "scroll", NodeKind::ScrollView);
-    t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0))).unwrap();
+    t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0)))
+        .unwrap();
     let btn = t.add_node(sv, "btn", NodeKind::Button);
-    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(8.0, 150.0))).unwrap();
-    t.set_prop(btn, "size", Value::Vec2(SVec2::new(100.0, 28.0))).unwrap();
+    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(8.0, 150.0)))
+        .unwrap();
+    t.set_prop(btn, "size", Value::Vec2(SVec2::new(100.0, 28.0)))
+        .unwrap();
     t.apply_pending();
 
     // extent = 自身高(100) + scroll_max(后代底缘 178 − 自身底 100 = 78) = 178。
@@ -173,7 +237,11 @@ fn t_scl_03_scroll_bar_frac_pos_formula() {
         bar.frac,
         100.0 / 178.0
     );
-    assert!(approx(bar.pos, 0.5), "pos = scroll/(extent-身高)：{} vs 0.5", bar.pos);
+    assert!(
+        approx(bar.pos, 0.5),
+        "pos = scroll/(extent-身高)：{} vs 0.5",
+        bar.pos
+    );
     assert_eq!(
         bar.color,
         ThemeColors::DEFAULT_DARK.slot("border").unwrap(),
@@ -185,7 +253,8 @@ fn t_scl_03_scroll_bar_frac_pos_formula() {
     // 预期不滚同一条设计判据）。
     let mut t2 = SceneTree::new("root");
     let sv2 = t2.add_node(t2.root(), "scroll", NodeKind::ScrollView);
-    t2.set_prop(sv2, "size", Value::Vec2(SVec2::new(200.0, 100.0))).unwrap();
+    t2.set_prop(sv2, "size", Value::Vec2(SVec2::new(200.0, 100.0)))
+        .unwrap();
     t2.apply_pending();
     let (srv2, ex2, _out2) = extract(&mut t2, None);
     let sh2 = ex2.handle_of(sv2).unwrap();
@@ -203,10 +272,13 @@ fn t_scl_08_scroll_bar_only_when_overflowing() {
     let build = |child_h: f32| -> (SceneTree, nes_scene::NodeId) {
         let mut t = SceneTree::new("root");
         let sv = t.add_node(t.root(), "scroll", NodeKind::ScrollView);
-        t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0))).unwrap();
+        t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0)))
+            .unwrap();
         let btn = t.add_node(sv, "btn", NodeKind::Button);
-        t.set_prop(btn, "offset", Value::Vec2(SVec2::new(0.0, 0.0))).unwrap();
-        t.set_prop(btn, "size", Value::Vec2(SVec2::new(100.0, child_h))).unwrap();
+        t.set_prop(btn, "offset", Value::Vec2(SVec2::new(0.0, 0.0)))
+            .unwrap();
+        t.set_prop(btn, "size", Value::Vec2(SVec2::new(100.0, child_h)))
+            .unwrap();
         t.apply_pending();
         (t, sv)
     };
@@ -229,7 +301,11 @@ fn t_scl_08_scroll_bar_only_when_overflowing() {
         .unwrap()
         .scroll_bar
         .expect("溢出 1px 也发滚动条状态");
-    assert!(approx(bar.frac, 100.0 / 101.0), "frac = 100/101：{}", bar.frac);
+    assert!(
+        approx(bar.frac, 100.0 / 101.0),
+        "frac = 100/101：{}",
+        bar.frac
+    );
     assert!(approx(bar.pos, 0.0), "未滚动 = pos 0");
 }
 
@@ -238,19 +314,26 @@ fn t_scl_08_scroll_bar_only_when_overflowing() {
 fn t_scl_04_nested_scroll_view_intersection() {
     let mut t = SceneTree::new("root");
     let outer = t.add_node(t.root(), "outer", NodeKind::ScrollView);
-    t.set_prop(outer, "size", Value::Vec2(SVec2::new(200.0, 200.0))).unwrap();
+    t.set_prop(outer, "size", Value::Vec2(SVec2::new(200.0, 200.0)))
+        .unwrap();
     let inner = t.add_node(outer, "inner", NodeKind::ScrollView);
-    t.set_prop(inner, "offset", Value::Vec2(SVec2::new(150.0, 150.0))).unwrap();
-    t.set_prop(inner, "size", Value::Vec2(SVec2::new(100.0, 100.0))).unwrap();
+    t.set_prop(inner, "offset", Value::Vec2(SVec2::new(150.0, 150.0)))
+        .unwrap();
+    t.set_prop(inner, "size", Value::Vec2(SVec2::new(100.0, 100.0)))
+        .unwrap();
     // 按钮（视口矩形 100..220）：左/上被内层（150 起）收口，右/下被外层
     //（200 止）收口 —— 两层滚动矩形都参与定界。
     let btn = t.add_node(inner, "btn", NodeKind::Button);
-    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(100.0, 100.0))).unwrap();
-    t.set_prop(btn, "size", Value::Vec2(SVec2::new(120.0, 120.0))).unwrap();
+    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(100.0, 100.0)))
+        .unwrap();
+    t.set_prop(btn, "size", Value::Vec2(SVec2::new(120.0, 120.0)))
+        .unwrap();
     // 第二个按钮完全落在祖先交集（150..250 ∩ 0..200）之外 → 空交。
     let out_btn = t.add_node(inner, "out_btn", NodeKind::Button);
-    t.set_prop(out_btn, "offset", Value::Vec2(SVec2::new(0.0, 0.0))).unwrap();
-    t.set_prop(out_btn, "size", Value::Vec2(SVec2::new(40.0, 40.0))).unwrap();
+    t.set_prop(out_btn, "offset", Value::Vec2(SVec2::new(0.0, 0.0)))
+        .unwrap();
+    t.set_prop(out_btn, "size", Value::Vec2(SVec2::new(40.0, 40.0)))
+        .unwrap();
     t.apply_pending();
 
     // 无滚动（结构性判定与当前偏移值无关 —— 交集照裁）。
@@ -281,6 +364,20 @@ fn t_scl_04_nested_scroll_view_intersection() {
         Rect::new(150.0, 150.0, 50.0, 50.0),
         "内层 clip = 内层矩形 ∩ 外层矩形"
     );
+
+    // 外层滚动移动内层视口，内层自身滚动只移动按钮。
+    let mut ui = UiStates::new();
+    ui.scrolls.insert(outer, 40.0);
+    ui.scrolls.insert(inner, 10.0);
+    let (srv, ex, _) = extract(&mut t, Some(Rc::new(RefCell::new(ui))));
+    assert_eq!(
+        srv.clip_of(ex.handle_of(inner).unwrap()).copied(),
+        Some(Rect::new(150.0, 110.0, 50.0, 90.0))
+    );
+    assert_eq!(
+        srv.clip_of(ex.handle_of(btn).unwrap()).copied(),
+        Some(Rect::new(150.0, 110.0, 50.0, 60.0))
+    );
 }
 
 /// T-SCL-05：基线 —— 无滚动祖先场景的裁剪契约（D6 演进后的形状）。
@@ -288,11 +385,14 @@ fn t_scl_04_nested_scroll_view_intersection() {
 fn t_scl_05_baseline_clip_shape_unchanged_pixel_path() {
     let mut t = SceneTree::new("root");
     let btn = t.add_node(t.root(), "ok", NodeKind::Button);
-    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(32.0, 120.0))).unwrap();
-    t.set_prop(btn, "size", Value::Vec2(SVec2::new(140.0, 28.0))).unwrap();
+    t.set_prop(btn, "offset", Value::Vec2(SVec2::new(32.0, 120.0)))
+        .unwrap();
+    t.set_prop(btn, "size", Value::Vec2(SVec2::new(140.0, 28.0)))
+        .unwrap();
     t.set_prop(btn, "text", Value::Str("OK".into())).unwrap();
     let panel = t.add_node(t.root(), "panel", NodeKind::Control);
-    t.set_prop(panel, "size", Value::Vec2(SVec2::new(480.0, 256.0))).unwrap();
+    t.set_prop(panel, "size", Value::Vec2(SVec2::new(480.0, 256.0)))
+        .unwrap();
     let lbl = t.add_node(t.root(), "lbl", NodeKind::Label);
     t.set_prop(lbl, "text", Value::Str("hi".into())).unwrap();
     t.apply_pending();
@@ -303,19 +403,26 @@ fn t_scl_05_baseline_clip_shape_unchanged_pixel_path() {
     // 逐位一致 —— 文本 + 4 内衬本来在界内，全矩形 scissor 不可见。
     let bh = ex.handle_of(btn).unwrap();
     assert_eq!(
-        srv.clip_of(bh).copied().expect("Button 恒有 SetClip（D6 根修）"),
+        srv.clip_of(bh)
+            .copied()
+            .expect("Button 恒有 SetClip（D6 根修）"),
         Rect::new(32.0, 120.0, 140.0, 28.0),
         "clip = 按钮自身矩形"
     );
     let clip_count = out
         .iter()
-        .filter(|c| c.handle() == Some(bh) && matches!(c, RenderCommand::SetClip { rect: Some(_), .. }))
+        .filter(|c| {
+            c.handle() == Some(bh) && matches!(c, RenderCommand::SetClip { rect: Some(_), .. })
+        })
         .count();
     assert_eq!(clip_count, 1, "每帧每条目至多一条 SetClip");
 
     // 裸 Control（无滚动祖先、非摊平四类）：不推 SetClip —— 既有输出逐位不变。
     let ph = ex.handle_of(panel).unwrap();
-    assert!(srv.clip_of(ph).is_none(), "裸 Control 无 SetClip（基线不变）");
+    assert!(
+        srv.clip_of(ph).is_none(),
+        "裸 Control 无 SetClip（基线不变）"
+    );
 
     // 纯 Label：自由文本不裁 —— 既有观感不变。
     let lh = ex.handle_of(lbl).unwrap();
@@ -327,9 +434,12 @@ fn t_scl_05_baseline_clip_shape_unchanged_pixel_path() {
 fn t_scl_06_tabs_flatten_horizontal() {
     let mut t = SceneTree::new("root");
     let tabs = t.add_node(t.root(), "tabs", NodeKind::Tabs);
-    t.set_prop(tabs, "offset", Value::Vec2(SVec2::new(10.0, 20.0))).unwrap();
-    t.set_prop(tabs, "size", Value::Vec2(SVec2::new(300.0, 24.0))).unwrap();
-    t.set_prop(tabs, "tabs", Value::Str("File\nEdit\nView".into())).unwrap();
+    t.set_prop(tabs, "offset", Value::Vec2(SVec2::new(10.0, 20.0)))
+        .unwrap();
+    t.set_prop(tabs, "size", Value::Vec2(SVec2::new(300.0, 24.0)))
+        .unwrap();
+    t.set_prop(tabs, "tabs", Value::Str("File\nEdit\nView".into()))
+        .unwrap();
     t.set_prop(tabs, "tab_w", Value::I64(64)).unwrap();
     t.set_prop(tabs, "active", Value::I64(1)).unwrap();
     t.apply_pending();
@@ -345,7 +455,10 @@ fn t_scl_06_tabs_flatten_horizontal() {
     assert_eq!(rows.tab_w, 64.0, "tab_w 属性到达");
     assert_eq!(rows.row_h, 18.0, "行带高 = 缺省 18（Tabs 无 row_h 属性）");
     assert_eq!(rows.selected, Some(1), "active 属性 → selected");
-    assert_eq!(rows.scroll, 33.0, "scroll 照实带出（当帧值）；水平轴由渲染侧忽略");
+    assert_eq!(
+        rows.scroll, 33.0,
+        "scroll 照实带出（当帧值）；水平轴由渲染侧忽略"
+    );
 
     // clip = 自身矩形（无滚动祖先 + 恒裁剪类型）。
     assert_eq!(
@@ -361,12 +474,16 @@ fn t_scl_06_tabs_flatten_horizontal() {
 fn t_scl_07_clip_cleared_on_structural_exit() {
     let mut t = SceneTree::new("root");
     let sv = t.add_node(t.root(), "sv", NodeKind::ScrollView);
-    t.set_prop(sv, "offset", Value::Vec2(SVec2::new(0.0, 0.0))).unwrap();
-    t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0))).unwrap();
+    t.set_prop(sv, "offset", Value::Vec2(SVec2::new(0.0, 0.0)))
+        .unwrap();
+    t.set_prop(sv, "size", Value::Vec2(SVec2::new(200.0, 100.0)))
+        .unwrap();
     // panel 故意超出容器（10+300 > 200），交集才真正收窄。
     let panel = t.add_node(sv, "panel", NodeKind::Control);
-    t.set_prop(panel, "offset", Value::Vec2(SVec2::new(10.0, 10.0))).unwrap();
-    t.set_prop(panel, "size", Value::Vec2(SVec2::new(300.0, 200.0))).unwrap();
+    t.set_prop(panel, "offset", Value::Vec2(SVec2::new(10.0, 10.0)))
+        .unwrap();
+    t.set_prop(panel, "size", Value::Vec2(SVec2::new(300.0, 200.0)))
+        .unwrap();
     t.apply_pending();
 
     // 帧 1：panel 在 ScrollView 内 → clip = 自身 ∩ 容器（Some，收窄）。

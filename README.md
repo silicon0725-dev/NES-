@@ -64,6 +64,10 @@ cargo run --example subscene_reload    # 子场景热重载（改文件 -> 整�
 
 ## 文档
 
+长期架构提案：[ARC-0002｜多语言引擎架构（Polyglot Engine Architecture）](ARC-0002-polyglot-engine-architecture.md)（Proposed）。区分现有依赖与运行时契约、原生适配层和未来扩展 ABI。
+
+能力规划：[NES-CAPABILITY-MATRIX](NES-CAPABILITY-MATRIX.md)（Proposed，候选能力与验证优先级，不代表已实现）；GUI 规划：[NES-GUI-ARCHITECTURE](NES-GUI-ARCHITECTURE.md)（Proposed，框架集成边界与原型路线）。
+
 里程碑交付文档在本目录（`NES2.0_*.md`）：接口草案、M4 渲染接入各阶段、
 M5 引擎组装层、S6 系列（窗口/Surface、tick 接线、序列化闭环、暂停与时间
 缩放、子场景嵌套/热重载/实例级覆盖/diff 回写/结构性覆盖）。每份文档含

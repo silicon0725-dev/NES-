@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import launch  # Adds the workspace asset tools to sys.path.
 import wardrobe
+from preview_youzipet import appearance_payload
 
 
 def measure(root, warm_ms, *, pet=False, pet_pipe=None):
@@ -61,12 +62,12 @@ def measure(root, warm_ms, *, pet=False, pet_pipe=None):
             if not save.get_sensitive() or not preview.get_mapped() or preview.get_pixbuf() is None:
                 return True
             combo = next(w for w in widgets if isinstance(w, Gtk.ComboBoxText)
-                         and w.get_name() != 'wardrobe-category')
+                         and w.get_name() == 'wardrobe-preset')
             commit = next(w for w in widgets if w.get_style_context().has_class('commit'))
             window.connect('destroy', lambda _: stamps.update(closed=perf_counter()))
             jobs.clear()
             stamps['start'] = perf_counter()
-            for index in (2, 3, 4):
+            for index in (2, 4, 3):
                 combo.set_active(index)
             stamps['submit'] = perf_counter()
             commit.clicked()
@@ -149,13 +150,14 @@ def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
     import queue
     import signal
     import threading
-    catalog = json.loads((root / 'data/character_catalog.json').read_bytes())
-    first, last = catalog['presets'][0], catalog['presets'][3]
+    catalog = wardrobe.load_catalog(root)
+    catalog['presets'] = wardrobe.wardrobe_defaults(catalog)
+    first, last = catalog['presets'][0], catalog['presets'][2]
     binary = launch.HERE / 'target/release/youzipet-linux'
     with TemporaryDirectory(prefix='nes-pet-bench-') as tmp:
         layers = Path(tmp) / 'layers'
         layers.mkdir()
-        wardrobe.write_outfit_bundle(root, catalog, first, layers)
+        wardrobe.write_outfit_bundle(root, catalog, first, layers, animate_ears=True, tracked_mouth=True)
         for i in range(runs):
             folder = Path(tmp) / str(i)
             folder.mkdir(mode=0o700)
@@ -219,7 +221,7 @@ def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
                 if saved.exists():
                     raise ValueError('startup benchmark unexpectedly saved an outfit')
                 continue
-            if json.loads(saved.read_bytes()) != {k: last[k] for k in ('selected', 'colors')}:
+            if saved.read_bytes() != appearance_payload(last):
                 raise ValueError('wrong preset saved')
             names = ('closed', 'publishing', 'received', 'loading', 'presented')
             for a, b in [*zip(names, names[1:]), ('closed', 'presented')]:
@@ -227,14 +229,15 @@ def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
 
 
 def benchmark(root, runs, warm_ms):
-    catalog = json.loads((root / 'data/character_catalog.json').read_bytes())
+    catalog = wardrobe.load_catalog(root)
+    catalog['presets'] = wardrobe.wardrobe_defaults(catalog)
     if len(catalog['presets']) < 4:
         raise ValueError('benchmark requires at least four presets')
-    last = catalog['presets'][3]
+    last = catalog['presets'][2]
     with TemporaryDirectory(prefix='nes-wardrobe-bench-') as tmp:
         reference = Path(tmp) / 'reference'
         reference.mkdir()
-        count, _ = wardrobe.write_outfit_bundle(root, catalog, last, reference)
+        count, _ = wardrobe.write_outfit_bundle(root, catalog, last, reference, animate_ears=True, tracked_mouth=True)
         expected = {p.name: p.read_bytes() for p in reference.iterdir()}
         for index in range(runs):
             folder = Path(tmp) / str(index)
@@ -248,7 +251,7 @@ def benchmark(root, runs, warm_ms):
                             str(root), str(warm_ms)], cwd=Path(__file__).resolve().parent, env=env,
                            timeout=30 + warm_ms / 1000, check=True)
             saved = (folder / 'config/nes-youzipet/appearance.json').read_bytes()
-            if json.loads(saved) != {key: last[key] for key in ('selected', 'colors')}:
+            if saved != appearance_payload(last):
                 raise ValueError('wrong preset saved')
             if not ready.exists():
                 print('correct save; background reload required', flush=True)

@@ -454,8 +454,9 @@ impl TtfFont {
         let ascent = f32::from(self.ascender) * scale;
         let descent = f32::from(self.descender) * scale;
         // lineGap 可为负（罕见），行高钳到不小于 ascent - descent（即 |两段| 之和）。
-        let line_height = (f32::from(self.ascender - self.descender + self.line_gap) * scale)
-            .max(ascent - descent);
+        // 三个 i16 的组合可能越界；先转 f32，整个整数和仍可精确表示。
+        let units = f32::from(self.ascender) - f32::from(self.descender) + f32::from(self.line_gap);
+        let line_height = (units * scale).max(ascent - descent);
         Ok(FontMetrics {
             ascent,
             descent,
@@ -1299,6 +1300,17 @@ mod tests {
         assert_eq!(bm.bearing_y, 1, "顶缘在基线上方 0.48px 取整为 1");
         assert_eq!(bm.advance, 4.8);
         assert!(bm.coverage.iter().any(|&c| c > 0), "方块中心像素有覆盖");
+    }
+
+    #[test]
+    fn large_vertical_metrics_keep_positive_line_gap() {
+        let mut font = TtfFont::parse(&build_minimal_font()).unwrap();
+        font.ascender = 24000;
+        font.descender = -12000;
+        font.line_gap = 4000;
+        assert_eq!(font.metrics(10.0).unwrap().line_height, 400.0);
+        font.line_gap = -4000;
+        assert_eq!(font.metrics(10.0).unwrap().line_height, 360.0);
     }
 
     #[test]
