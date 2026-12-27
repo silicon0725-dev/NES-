@@ -45,6 +45,48 @@ class WardrobeWindowTest(unittest.TestCase):
         parts.mkdir(parents=True)
         Image.new('RGBA', (20, 30), 'white').save(parts / 'sample.png')
 
+    def test_dropdown_surfaces_follow_theme_across_studios(self):
+        Gtk = self.Gtk
+        settings = Gtk.Settings.get_default()
+        animations = settings.get_property('gtk-enable-animations')
+        self.addCleanup(settings.set_property, 'gtk-enable-animations', animations)
+        settings.set_property('gtk-enable-animations', False)
+
+        def check(c, commit, widgets):
+            tools = c['wardrobe-create'].get_popup()
+            menus = [tools, c['wardrobe-layer-drag'].get_popover()]
+            combos = [w for w in widgets if isinstance(w, Gtk.ComboBox)]
+            dialogs = []
+            for entry in tools.get_children():
+                entry.activate()
+                dialog = next(w for w in Gtk.Window.list_toplevels()
+                              if w.get_name().startswith('studio-') and w not in dialogs)
+                dialogs.append(dialog)
+                children = [dialog]
+                for child in children:
+                    if isinstance(child, Gtk.ComboBox):
+                        combos.append(child)
+                    elif isinstance(child, Gtk.Container):
+                        children.extend(child.get_children())
+            self.assertGreaterEqual(len(combos), 20)
+            for combo in combos:
+                menus.extend(Gtk.Menu.get_for_attach_widget(combo))
+            for panel, hover in [('rgb(255,253,245)', 'rgb(230,249,246)'),
+                                 ('rgb(57,55,45)', 'rgb(37,77,69)')]:
+                for menu in menus:
+                    style = menu.get_style_context()
+                    self.assertEqual(style.get_property('background-color', Gtk.StateFlags.NORMAL).to_string(), panel)
+                    if isinstance(menu, Gtk.Menu) and menu.get_children():
+                        item = menu.get_children()[0].get_style_context()
+                        self.assertEqual(item.get_property('background-color', Gtk.StateFlags.PRELIGHT).to_string(), hover)
+                c['wardrobe-theme'].clicked()
+            for dialog in reversed(dialogs):
+                dialog.destroy()
+            commit.clicked()
+            return True
+
+        self.exercise([check])
+
     def test_studio_menu_register_and_wear_without_restart(self):
         import parts_studio
         Gtk = self.Gtk

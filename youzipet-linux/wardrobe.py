@@ -960,6 +960,47 @@ def theme_css(dark):
     #nes-wardrobe button.commit:hover {{ background-color: #3dd4c6; }}
     #nes-wardrobe button.commit:active {{ background-color: #16b6a8; box-shadow: 0 1px 0 {shadow}; }}
     #nes-wardrobe button.commit label {{ color: #173c34; }}
+
+    /* Combo menus are separate popup windows, including those in the studios. */
+    .island-studio, .island-studio viewport {{ background-color: {bg}; color: {ink}; }}
+    .island-studio label {{ color: {ink}; }}
+    .island-studio combobox, .island-popup, menu#gtk-combobox-popup-menu {{
+        font-family: "Nunito", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
+    }}
+    #nes-wardrobe combobox button, .island-studio combobox button, #nes-wardrobe button.island-drop {{
+        background: {panel}; color: {ink}; border: 1px solid {border}; border-radius: 15px;
+        padding: 4px 10px; min-height: 22px; text-shadow: none;
+        box-shadow: 0 2px 0 alpha({border}, 0.45);
+        transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
+    }}
+    #nes-wardrobe combobox button:hover, .island-studio combobox button:hover,
+    #nes-wardrobe button.island-drop:hover, #nes-wardrobe combobox button:checked,
+    .island-studio combobox button:checked, #nes-wardrobe button.island-drop:checked {{
+        background-color: {hover}; border-color: {mint}; box-shadow: inset 0 0 0 1px alpha({mint}, 0.35);
+    }}
+    .island-studio combobox button:focus {{ outline: 2px solid {focus}; outline-offset: -3px; }}
+    #nes-wardrobe combobox arrow, .island-studio combobox arrow {{
+        color: {mint}; min-width: 12px; min-height: 12px; -gtk-icon-shadow: none;
+    }}
+    #nes-wardrobe combobox:disabled, .island-studio combobox:disabled {{ opacity: 0.55; }}
+    menu#gtk-combobox-popup-menu, menu.island-popup, popover.island-popup {{
+        background: {panel}; border: 1px solid {border}; border-radius: 14px;
+        padding: 5px; color: {ink}; box-shadow: 0 3px 9px rgba(48, 37, 20, 0.15);
+    }}
+    menu#gtk-combobox-popup-menu menuitem, menu.island-popup menuitem {{
+        background: transparent; color: {ink}; border-radius: 10px; padding: 5px 10px;
+        min-height: 21px; text-shadow: none;
+        transition: background-color 110ms ease-out, box-shadow 110ms ease-out;
+    }}
+    menu#gtk-combobox-popup-menu menuitem:hover, menu.island-popup menuitem:hover {{
+        background-color: {hover}; box-shadow: inset 3px 0 {mint}; color: {ink};
+    }}
+    menu.island-popup menuitem label, menu#gtk-combobox-popup-menu menuitem label {{ color: {ink}; }}
+    menu.island-popup menuitem:disabled, menu#gtk-combobox-popup-menu menuitem:disabled {{ opacity: 0.5; }}
+    popover.island-popup treeview.view {{ background: {panel}; color: {ink}; border-radius: 9px; }}
+    popover.island-popup treeview.view:hover, popover.island-popup treeview.view:selected {{
+        background-color: {hover}; color: {ink}; box-shadow: inset 3px 0 {mint};
+    }}
     #nes-wardrobe button:disabled label {{ opacity: 0.5; }}
     #nes-wardrobe button:focus, #nes-wardrobe entry:focus {{
         outline: 2px solid {focus}; outline-offset: -3px;
@@ -1250,6 +1291,8 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     layer_header.pack_start(drag_menu, False, False, 0)
     drag_panel = Gtk.Popover.new(drag_menu)
     drag_menu.set_popover(drag_panel)
+    drag_menu.get_style_context().add_class('island-drop')
+    drag_panel.get_style_context().add_class('island-popup')
     drag_scroll = Gtk.ScrolledWindow()
     drag_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
     drag_scroll.set_size_request(220, 240)
@@ -1458,6 +1501,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     files.pack_start(png_button, True, True, 0)
     create = Gtk.MenuButton(label=tr('创作工具 ▴'))
     create.set_name('wardrobe-create')
+    create.get_style_context().add_class('island-drop')
     files.pack_start(create, False, False, 0)
     buttons.pack_start(random_button, True, True, 0)
     buttons.pack_start(clear_button, True, True, 0)
@@ -3125,6 +3169,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         dialog = Gtk.Window(title=entry.get_label(), transient_for=window, modal=True,
                             destroy_with_parent=True)
         dialog.set_name('studio-' + kind)
+        dialog.get_style_context().add_class('island-studio')
         dialog.set_default_size(720, 560)
         view = Gtk.ScrolledWindow()
         dialog.add(view)
@@ -3156,6 +3201,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         dialog.present()
 
     tools = Gtk.Menu()
+    tools.get_style_context().add_class('island-popup')
     for kind, title in [('audio', tr('音乐与音效工作台')), ('meme', tr('Meme / 表情编辑')),
                         ('parts', tr('自定义部件'))]:
         entry = Gtk.MenuItem(label=title)
