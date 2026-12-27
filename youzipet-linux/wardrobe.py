@@ -24,7 +24,7 @@ from preview_youzipet import (appearance_rgb, load_appearance, load_catalog, out
                               STACK_CATEGORIES, selected_ids, stack_limit, accessory_offset,
                               accessory_flipped, accessory_rotation, transform_accessory,
                               posed_ear_halves, clip_tail, paired_tail, tail_sides, layer_order_ids, editor_layers,
-                              normalize_appearance_parts, skin_settings, skin_linked, legacy_wardrobe_slots,
+                              normalize_appearance_parts, skin_settings, skin_linked, skin_overrides_dye, legacy_wardrobe_slots,
                               load_free_colors, register_free_color, _free_color, _replace_save,
                               _disk_colors, _palette_lock,
                               wardrobe_defaults, initial_wardrobe_look, side_hair_source, dominant_opaque_color)
@@ -57,7 +57,10 @@ def load_source_rgba(path):
 def _source_key(path):
     path = Path(path).resolve()
     stat = path.stat()
-    return str(path), stat.st_mtime_ns, stat.st_size
+    # Asset updates can preserve both size and mtime. Track atomic replacements
+    # by file identity and in-place rewrites by the Linux change timestamp.
+    return (str(path), stat.st_mtime_ns, stat.st_size,
+            stat.st_dev, stat.st_ino, stat.st_ctime_ns)
 
 
 @lru_cache(maxsize=64)
@@ -203,7 +206,10 @@ def wardrobe_groups(catalog):
 
 
 def wearable_ids(group, items):
-    return [key for key in group['ids'] if key in items and key != FANG_ID and not items[key].get('skin')]
+    category = group['key']
+    return [key for key in group['ids']
+            if key in items and key != FANG_ID and not items[key].get('skin')
+            and items[key].get('category', category) == category]
 
 
 def linked_colors(colors, key, value, enabled):
@@ -226,7 +232,7 @@ def load_sleeve_link(appearance_path):
     try:
         value = json.loads(sleeve_link_path(appearance_path).read_text(encoding='utf-8'))
         return value.get('linkSleeves') is not False if isinstance(value, dict) else True
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return True
 
 
@@ -254,7 +260,11 @@ def wardrobe_presets_path(appearance_path):
 
 def _preset_name(text):
     # HTML maxlength counts UTF-16 units. Never leave a split surrogate in GTK or JSON.
-    return text.strip().encode('utf-16-le', errors='ignore')[:32].decode('utf-16-le', errors='ignore').strip()
+    # JavaScript trim() also removes U+FEFF, including mixed whitespace runs.
+    whitespace = ('\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007'
+                  '\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff')
+    units = text.strip(whitespace).encode('utf-16-le', errors='ignore')[:32]
+    return units.decode('utf-16-le', errors='ignore').strip(whitespace)
 
 
 def load_wardrobe_presets(path, defaults, *, catalog=None):
@@ -506,9 +516,13 @@ def select_part(selected, key, item_id):
             selected['top'] = 'l43'
 
 
+class _EditStatus(str):
+    """Generated name, preserved across undo but serialized as an ordinary string."""
+
+
 def randomize_appearance(catalog, appearance, rng):
     candidate = deepcopy(appearance)
-    candidate['name'] = '随机换了一身！（未保存）'
+    candidate['name'] = _EditStatus('随机换了一身！（未保存）')
     items = {item['id']: item for item in catalog['items']}
     for group in wardrobe_groups(catalog):
         if not group['ids']:
@@ -541,10 +555,18 @@ def clear_appearance(catalog, appearance):
         colors[key] = 0
     selected['eyes'] = 'l51'
     selected['mouth'] = 'l58'
-    for key in ('front', 'back'):
-        group = next((group for group in catalog['groups'] if group['key'] == key), None)
-        if group and group.get('ids'):
-            selected[key] = group['ids'][0]
+    # Android clears to l51/l58 and the first hair IDs, then normalizes
+    # against each group. Partial packs may omit those defaults.
+    items = {item['id']: item for item in catalog.get('items', ())}
+    for group in catalog['groups']:
+        key = group['key']
+        if key not in ('front', 'back', 'eyes', 'mouth'):
+            continue
+        choices = group.get('ids', [])
+        if 'items' in catalog and choices:
+            choices = wearable_ids(group, items)
+        if selected[key] not in choices:
+            selected[key] = choices[0] if choices else ''
     candidate.update({
         'allowEmptyWear': True,
         'selected': selected,
@@ -770,9 +792,17 @@ def cached_preview_rig_frame(rig, elapsed_seconds):
     return available[nearest]
 
 
+def _cancel_preview_rig(rig):
+    rig['cancel'].set()
+    if 'warm_allowed' in rig:
+        rig['warm_allowed'].set()  # Wake a paused worker so it can observe cancellation.
+
+
 def warm_preview_rig(rig, start_seconds):
     start_key = _preview_frame_key(start_seconds)
     cancel = rig['cancel']
+    allowed = rig['warm_allowed'] = threading.Event()
+    allowed.set()
 
     def build():
         try:
@@ -782,13 +812,14 @@ def warm_preview_rig(rig, start_seconds):
         except (AttributeError, OSError):
             pass
         for offset in range(PREVIEW_PHASE_FRAMES):
+            allowed.wait()
             if cancel.is_set():
                 break
             key = (start_key + offset) % PREVIEW_PHASE_FRAMES
             if key not in rig['frames']:
                 elapsed = key * (4.0 * 60.0 / (PREVIEW_PHASE_FRAMES * 88.0))
                 render_preview_rig_frame(rig, elapsed)
-            time.sleep(0.005)
+            cancel.wait(0.005)
 
     worker = threading.Thread(target=build, name='wardrobe-preview-cache', daemon=True)
     worker.start()
@@ -883,50 +914,77 @@ def render_thumbnail(root, sprites, item, size=(200, 150)):
     return canvas
 
 
+def theme_ink(dark):
+    return '#f9efd6' if dark else '#725d42'
+
+
 def theme_css(dark):
-    bg, panel, ink, hover, border = (
-        ('#211c1f', '#2b2528', '#f2e7eb', '#3a3135', '#3d3339') if dark else
-        ('#f7edeb', '#ffffff', '#3d2f35', '#fbe3e8', '#f0dcd8'))
+    ink = theme_ink(dark)
+    bg, panel, hover, border, mint, focus, shadow, stage = (
+        ('#292821', '#39372d', '#254d45', '#5c5644', '#61dfcc', '#ffdb71', '#15665d', '#333428') if dark else
+        ('#f8f8f0', '#fffdf5', '#e6f9f6', '#e1d7be', '#13877c', '#ce9116', '#118076', '#f1efd9'))
     return f"""
     #nes-wardrobe {{ background-color: {bg}; color: {ink}; }}
     #nes-wardrobe, #nes-wardrobe * {{
-        font-family: "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
+        font-family: "Nunito", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
     }}
     #nes-wardrobe label {{ color: {ink}; }}
-    #nes-wardrobe, #nes-wardrobe label, #nes-wardrobe button {{
-        transition: background-color 160ms ease-out, border-color 130ms ease-out,
-                    color 160ms ease-out, box-shadow 120ms ease-out;
+    #nes-wardrobe headerbar {{ background-image: none; background-color: {panel};
+                               color: {ink}; border-color: {border}; }}
+    #nes-wardrobe headerbar button {{ color: {ink}; -gtk-icon-shadow: none; }}
+    #nes-wardrobe checkbutton check {{ border-radius: 6px; border-color: {border}; }}
+    #nes-wardrobe checkbutton check:checked {{ background-image: none; background-color: {mint};
+                                             color: {bg}; border-color: {mint}; }}
+    #nes-wardrobe, #nes-wardrobe button, #nes-wardrobe entry, #wardrobe-preview {{
+        transition: background-color 180ms ease-out, border-color 150ms ease-out,
+                    color 160ms ease-out, box-shadow 150ms ease-out;
     }}
-    #nes-wardrobe button {{ background-image: none; background-color: {panel};
-                            color: {ink}; border-color: {border}; border-radius: 9px; }}
-    #nes-wardrobe button:hover {{ background-color: {hover}; }}
+    #nes-wardrobe button, #nes-wardrobe entry {{
+        background-image: none; background-color: {panel}; color: {ink};
+        border-color: {border}; border-radius: 50px; box-shadow: none; text-shadow: none;
+    }}
+    #nes-wardrobe button:hover, #nes-wardrobe button:checked {{
+        background-color: {hover}; border-color: {mint};
+    }}
+    #wardrobe-preview {{ background-color: {stage}; border-radius: 20px; }}
     #wardrobe-part, #wardrobe-part flowboxchild {{ background-color: {bg}; padding: 0; }}
-    #wardrobe-part button {{ padding: 4px 6px; border-radius: 6px;
-                             border: 2px solid {border}; }}
-    #wardrobe-part button:checked {{ background-color: {hover}; border-color: #d06e8a; }}
-    #nes-wardrobe button:active {{ box-shadow: inset 0 2px 4px rgba(94, 34, 58, 0.22); }}
-    #nes-wardrobe button:focus {{ border-color: #d06e8a; }}
-    #wardrobe-part button:checked {{ box-shadow: inset 0 0 0 1px rgba(208, 110, 138, 0.24); }}
+    #wardrobe-part button {{ padding: 4px 6px; border-radius: 14px; border: 2px solid {border}; }}
     #nes-wardrobe button.swatch {{ min-width: 22px; min-height: 24px;
-                                  padding: 2px 3px; border: 2px solid {border};
-                                  border-radius: 6px; }}
-    #nes-wardrobe button.swatch:checked {{ border-color: #d06e8a; background-color: {hover}; }}
-    #nes-wardrobe button.commit {{ background-color: #b3476b; font-weight: 600; }}
-    #nes-wardrobe button.commit:hover {{ background-color: #a1385c; }}
-    #nes-wardrobe button.commit label {{ color: #ffffff; }}
+                                  padding: 2px 3px; border: 2px solid {border}; border-radius: 12px; }}
+    #wardrobe-part button:checked, #nes-wardrobe button.swatch:checked {{
+        border-color: {mint}; background-color: {hover}; box-shadow: inset 0 0 0 1px {mint};
+    }}
+    #nes-wardrobe button:active {{ box-shadow: inset 0 2px 3px rgba(65, 50, 25, 0.18); }}
+    #nes-wardrobe button.commit {{ background-color: #19c8b9; border-color: #19c8b9;
+        font-weight: 700; box-shadow: 0 3px 0 {shadow}; }}
+    #nes-wardrobe button.commit:hover {{ background-color: #3dd4c6; }}
+    #nes-wardrobe button.commit:active {{ background-color: #16b6a8; box-shadow: 0 1px 0 {shadow}; }}
+    #nes-wardrobe button.commit label {{ color: #173c34; }}
     #nes-wardrobe button:disabled label {{ opacity: 0.5; }}
+    #nes-wardrobe button:focus, #nes-wardrobe entry:focus {{
+        outline: 2px solid {focus}; outline-offset: -3px;
+    }}
     """.encode('ascii')
 
 
 def ordered_layer_ids(catalog, appearance):
     """Bottom to top; insert newly visible pieces without disturbing saved slots."""
-    owners = {sid: it['id'] for it in catalog['items'] for sid in it['sprites']}
+    owners = None
     ranks = {}
     for sprite, _, _, rank in editor_layers(catalog, appearance):
-        key = sprite.get('itemId') or owners.get(sprite['id'])
+        key = sprite.get('itemId')
+        if not key:
+            # Only legacy sprites need a reverse index over the whole pack.
+            if owners is None:
+                owners = {sid: it['id'] for it in catalog['items'] for sid in it['sprites']}
+            key = owners.get(sprite['id'])
         if key:
             ranks.setdefault(key, rank)
     result = [key for key in layer_order_ids(appearance) if key in ranks]
+    if not result:
+        return sorted(ranks, key=ranks.get)
+    if len(result) == len(ranks):
+        return result
     for key in sorted(ranks, key=ranks.get):
         if key not in result:
             at = next((i for i, other in enumerate(result) if ranks[other] > ranks[key]), len(result))
@@ -1012,8 +1070,11 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     gi.require_version('GdkPixbuf', '2.0')
     from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
+    import language as i18n
+    language = i18n.current_language()
+    tr = i18n.translator(language)
     if not Gtk.init_check()[0]:
-        raise RuntimeError('无法打开 GTK 显示')
+        raise RuntimeError(tr('无法打开 GTK 显示'))
     catalog = load_catalog(root)
     load_free_colors(catalog['palettes'], saved)
     default_presets = wardrobe_defaults(catalog)
@@ -1022,7 +1083,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     preset_catalog = catalog.copy()
     presets = load_wardrobe_presets(preset_file, default_presets, catalog=preset_catalog)
     catalog['presets'] = presets
-    window = Gtk.Window(title='YouZiPet Linux — 换装')
+    window = Gtk.Window(title=tr('YouZiPet Linux — 换装'))
     window.set_name('nes-wardrobe')
     provider = Gtk.CssProvider()
     screen = window.get_screen()
@@ -1040,11 +1101,27 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             return False
 
     dark = read_theme()
+    action_icons = []
+
+    def refresh_icons():
+        # Keep labels usable even on GTK installations without the SVG loader.
+        ink = theme_ink(dark).encode('ascii')
+        for button, svg in action_icons:
+            try:
+                loader = GdkPixbuf.PixbufLoader.new_with_type('svg')
+                loader.set_size(16, 16)
+                loader.write(svg.replace(b'currentColor', ink))
+                loader.close()
+                button.set_image(Gtk.Image.new_from_pixbuf(loader.get_pixbuf()))
+                button.set_always_show_image(True)
+            except GLib.Error:
+                button.set_image(None)
 
     def apply_theme():
+        refresh_icons()
         provider.load_from_data(theme_css(dark))
-        theme.set_label('日间' if dark else '夜间')
-        theme.set_tooltip_text('切换到浅色模式' if dark else '切换到深色模式')
+        theme.set_label(tr('日间') if dark else tr('夜间'))
+        theme.set_tooltip_text(tr('切换到浅色模式') if dark else tr('切换到深色模式'))
 
     def toggle_theme(_):
         nonlocal dark
@@ -1064,38 +1141,68 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     window.add(box)
     combo = Gtk.ComboBoxText()
     combo.set_name('wardrobe-preset')
-    combo.append_text('选择原版预设…')
+    combo.append_text(tr('选择原版预设…'))
     for preset in presets:
         combo.append_text(preset['name'])
     combo.set_active(0)
     toolbar = Gtk.Box(spacing=8)
     toolbar.pack_start(combo, True, True, 0)
-    manage_presets = Gtk.ToggleButton(label='管理预设')
+    manage_presets = Gtk.ToggleButton(label=tr('管理预设'))
     manage_presets.set_name('wardrobe-preset-manage')
     toolbar.pack_start(manage_presets, False, False, 0)
-    commit = Gtk.Button(label='保存并关闭')
+    commit = Gtk.Button(label=tr('保存并关闭'))
     commit.get_style_context().add_class('commit')
     commit.set_sensitive(False)
     toolbar.pack_end(commit, False, False, 0)
     toolbar.pack_end(theme, False, False, 0)
+    languages = Gtk.ComboBoxText()
+    languages.set_name('wardrobe-language')
+    languages.get_accessible().set_name('语言 / 言語 / Language')
+    languages.set_tooltip_text(tr('重启桌宠后生效'))
+    for code, label in i18n.LANGUAGES.items():
+        languages.append(code, label)
+    # The running pet may still use the previous language until restart.
+    selected_language = i18n.saved_language(language)
+    languages.set_active_id(selected_language)
+
+    def choose_language(widget):
+        nonlocal selected_language
+        code = widget.get_active_id()
+        if not code or code == selected_language:
+            return
+        try:
+            i18n.save_language(code)
+        except OSError as exc:
+            widget.set_active_id(selected_language)
+            status.set_text(tr('无法保存：{exc}', exc=exc))
+            return
+        selected_language = code
+        status.set_text(i18n.translator(code)('重启桌宠后生效'))
+
+    languages.connect('changed', choose_language)
+    toolbar.pack_end(languages, False, False, 0)
     box.pack_start(toolbar, False, False, 0)
     preset_actions = Gtk.Box(spacing=8)
     preset_actions.set_no_show_all(True)
-    save_slot_button = Gtk.Button(label='保存当前到槽位')
+    save_slot_button = Gtk.Button(label=tr('保存当前到槽位'))
     save_slot_button.set_name('wardrobe-preset-save')
-    rename_slot_button = Gtk.Button(label='改名')
+    rename_slot_button = Gtk.Button(label=tr('改名'))
     rename_slot_button.set_name('wardrobe-preset-rename')
-    reset_slot_button = Gtk.Button(label='恢复默认')
+    reset_slot_button = Gtk.Button(label=tr('恢复默认'))
     reset_slot_button.set_name('wardrobe-preset-reset')
     for slot_button in (save_slot_button, rename_slot_button, reset_slot_button):
         preset_actions.pack_start(slot_button, True, True, 0)
+        slot_button.show()
     box.pack_start(preset_actions, False, False, 0)
-    groups = wardrobe_groups(catalog)
+    # Reuse the category counts' scan; saved off-grid items stay outfit-specific.
+    category_parts = {}
     items = {item['id']: item for item in catalog['items']}
     category = Gtk.ComboBoxText()
     category.set_name('wardrobe-category')
-    for group in groups:
-        category.append(group['key'], f"{group['name']}  {len(wearable_ids(group, items))}")
+    for group in wardrobe_groups(catalog):
+        choices = tuple(wearable_ids(group, items))
+        category_parts[group['key']] = group, choices, frozenset(choices)
+        category.append(group['key'], f"{tr(group['name'])}  {len(choices)}")
     category.set_active(0)
     window.set_default_size(854, 640)
     studio = Gtk.Box(spacing=12)
@@ -1117,7 +1224,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     part.set_row_spacing(4)
     part.set_valign(Gtk.Align.START)
     scroll.add(part)
-    layer_panel = Gtk.Expander(label='图层（从上到下）')
+    layer_panel = Gtk.Expander(label=tr('图层（从上到下）'))
     layer_panel.set_name('wardrobe-layers')
     browser.pack_start(layer_panel, False, False, 0)
     layer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -1128,9 +1235,9 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     layer_header = Gtk.Box(spacing=4)
     layer_box.pack_start(layer_header, False, False, 0)
     layer_header.pack_start(layer_choice, True, True, 0)
-    drag_menu = Gtk.MenuButton(label='拖动排序')
+    drag_menu = Gtk.MenuButton(label=tr('拖动排序'))
     drag_menu.set_name('wardrobe-layer-drag')
-    drag_menu.set_tooltip_text('拖动图层调整顺序（上方在前）')
+    drag_menu.set_tooltip_text(tr('拖动图层调整顺序（上方在前）'))
     layer_header.pack_start(drag_menu, False, False, 0)
     drag_panel = Gtk.Popover.new(drag_menu)
     drag_menu.set_popover(drag_panel)
@@ -1143,13 +1250,13 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     drag_view.set_reorderable(True)
     drag_view.set_headers_visible(False)
     drag_view.set_tooltip_column(0)
-    drag_view.append_column(Gtk.TreeViewColumn('图层', Gtk.CellRendererText(
+    drag_view.append_column(Gtk.TreeViewColumn(tr('图层'), Gtk.CellRendererText(
         ellipsize=Pango.EllipsizeMode.END, ypad=6), text=0))
     drag_scroll.add(drag_view)
     drag_scroll.show_all()
     layer_buttons = {}
-    for actions in [(('up', '上移'), ('down', '下移')), (('top', '置顶'), ('bottom', '置底')),
-                    (('reset', '恢复默认顺序'),)]:
+    for actions in [(('up', tr('上移')), ('down', tr('下移'))), (('top', tr('置顶')), ('bottom', tr('置底'))),
+                    (('reset', tr('恢复默认顺序')),)]:
         row = Gtk.Box(spacing=4, homogeneous=True)
         layer_box.pack_start(row, False, False, 0)
         for action, label in actions:
@@ -1199,11 +1306,20 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     accessory = Gtk.ComboBoxText()
     accessory.set_name('wardrobe-accessory')
     accessory.set_no_show_all(True)
-    accessory.get_accessible().set_name('选择要调整的配饰')
-    box.pack_start(accessory, False, False, 0)
+    accessory.get_accessible().set_name(tr('选择要调整的配饰'))
+    accessory_bar = Gtk.Box(spacing=5)
+    accessory_bar.set_no_show_all(True)
+    box.pack_start(accessory_bar, False, False, 0)
+    accessory_bar.pack_start(accessory, True, True, 0)
+    position_toggle = Gtk.ToggleButton(label=tr('位置微调'))
+    position_toggle.set_name('wardrobe-position-toggle')
+    accessory_bar.pack_end(position_toggle, False, False, 0)
+    position_toggle.show()
     focused_item = None
     position_row = Gtk.Box(spacing=5)
     position_row.set_no_show_all(True)
+    position_toggle.connect('toggled', lambda button: position_row.set_visible(
+        accessory_bar.get_visible() and button.get_active()))
     box.pack_start(position_row, False, False, 0)
     position_label = Gtk.Label()
     position_row.pack_start(position_label, False, False, 0)
@@ -1216,18 +1332,23 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     picker_rgb = (196, 180, 205)
     skin_picker = Gtk.ColorButton()
     skin_picker.set_name('wardrobe-custom-skin')
-    skin_picker.set_title('自定义肤色')
-    skin_picker.set_tooltip_text('自定义肤色')
-    for label, control in [('染色', color), ('肤色', skin)]:
+    skin_picker.set_title(tr('自定义肤色'))
+    skin_picker.set_tooltip_text(tr('自定义肤色'))
+    for label, control in [(tr('染色'), color), (tr('肤色'), skin)]:
         row = Gtk.Box(spacing=8)
         caption = Gtk.Label(label=label)
         caption.set_mnemonic_widget(control)
         row.pack_start(caption, False, False, 0)
         if control is color:
+            dye_row = row
+            dye_caption = caption
+            dye_caption.set_name('wardrobe-dye-caption')
+            dye_caption.set_ellipsize(Pango.EllipsizeMode.END)
+            dye_caption.set_max_width_chars(12)
             strip = Gtk.ScrolledWindow()
             strip.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
             strip_content = Gtk.Box(spacing=4)
-            save_color = Gtk.Button(label='保存颜色')
+            save_color = Gtk.Button(label=tr('保存颜色'))
             save_color.set_name('wardrobe-save-color')
             favorite_row = Gtk.Box(spacing=4)
             favorite_row.set_name('wardrobe-favorites')
@@ -1241,69 +1362,84 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         row.pack_end(skin_picker if control is skin else free_picker, False, False, 0)
         box.pack_start(row, False, False, 0)
     link_sleeves = load_sleeve_link(saved)
-    sleeve_link = Gtk.CheckButton(label='衣袖跟随上衣配色')
+    sleeve_link = Gtk.CheckButton(label=tr('衣袖跟随上衣配色'))
     sleeve_link.set_name('wardrobe-link-sleeves')
     sleeve_link.set_active(link_sleeves)
     options = Gtk.Box(spacing=6)
     box.pack_start(options, False, False, 0)
     options.pack_start(sleeve_link, False, False, 0)
-    skin_link = Gtk.CheckButton(label='随肤色一起变化')
+    skin_link = Gtk.CheckButton(label=tr('随肤色一起变化'))
     skin_link.set_name('wardrobe-link-skin')
     skin_link.set_no_show_all(True)
     options.pack_start(skin_link, False, False, 0)
-    side_link = Gtk.CheckButton(label='侧发跟随前发配色')
+    side_link = Gtk.CheckButton(label=tr('侧发跟随前发配色'))
     side_link.set_name('wardrobe-link-side-hair')
     side_link.set_no_show_all(True)
     options.pack_start(side_link, False, False, 0)
     tail_buttons = {}
-    for side, label in [('left', '左马尾'), ('right', '右马尾')]:
+    for side, label in [('left', tr('左马尾')), ('right', tr('右马尾'))]:
         button = Gtk.CheckButton(label=label)
         button.set_name('wardrobe-ponytail-' + side)
         button.set_no_show_all(True)
         options.pack_start(button, False, False, 0)
         tail_buttons[side] = button
-    fang_toggle = Gtk.CheckButton(label='虎牙（仅元气笑口）')
+    fang_toggle = Gtk.CheckButton(label=tr('虎牙（仅元气笑口）'))
     fang_toggle.set_name('wardrobe-fang')
     fang_toggle.set_no_show_all(True)
     options.pack_start(fang_toggle, False, False, 0)
-    white_toggle = Gtk.CheckButton(label='启用眼白')
+    white_toggle = Gtk.CheckButton(label=tr('启用眼白'))
     white_toggle.set_name('wardrobe-eye-white')
     white_toggle.set_no_show_all(True)
     options.pack_start(white_toggle, False, False, 0)
     dual_fields = {'eyes': 'heterochromia', 'pupil': 'pupilHeterochromia'}
-    dual_toggle = Gtk.CheckButton(label='异瞳')
-    dual_side = Gtk.ToggleButton(label='画面左眼')
+    dual_toggle = Gtk.CheckButton(label=tr('异瞳'))
+    dual_side = Gtk.ToggleButton(label=tr('画面左眼'))
     for name, widget in [('enabled', dual_toggle), ('side', dual_side)]:
         widget.set_name('wardrobe-dual-' + name)
         widget.set_no_show_all(True)
         options.pack_start(widget, False, False, 0)
-    gradient_toggle = Gtk.CheckButton(label='头发渐变')
-    gradient_stop = Gtk.ToggleButton(label='起点')
-    gradient_swap = Gtk.Button(label='交换')
-    gradient_direction = Gtk.Button(label='垂直')
-    directions = {'vertical': '垂直', 'horizontal': '水平', 'tips': '发梢'}
+    gradient_toggle = Gtk.CheckButton(label=tr('头发渐变'))
+    gradient_stop = Gtk.ToggleButton(label=tr('起点'))
+    gradient_swap = Gtk.Button(label=tr('交换'))
+    gradient_direction = Gtk.Button(label=tr('垂直'))
+    directions = {'vertical': tr('垂直'), 'horizontal': tr('水平'), 'tips': tr('发梢')}
     gradient_controls = {'enabled': gradient_toggle, 'stop': gradient_stop,
                          'swap': gradient_swap, 'direction': gradient_direction}
     for name, widget in gradient_controls.items():
         widget.set_name('wardrobe-gradient-' + name)
         widget.set_no_show_all(True)
         options.pack_start(widget, False, False, 0)
+    def display_name(appearance):
+        name = appearance['name']
+        return tr(name) if isinstance(name, _EditStatus) else name
+
     status = Gtk.Label(wrap=True, max_width_chars=46)
+    status.set_name('wardrobe-status')
     box.pack_start(status, False, False, 0)
     buttons = Gtk.Box(spacing=8)
     box.pack_start(buttons, False, False, 0)
-    import_button = Gtk.Button(label='导入原版存档…')
-    export_button = Gtk.Button(label='导出搭配…')
-    png_button = Gtk.Button(label='导出透明 PNG…')
-    random_button = Gtk.Button(label='随机搭配')
-    clear_button = Gtk.Button(label='清空穿搭')
+    import_button = Gtk.Button(label=tr('导入原版存档…'))
+    export_button = Gtk.Button(label=tr('导出搭配…'))
+    png_button = Gtk.Button(label=tr('导出透明 PNG…'))
+    random_button = Gtk.Button(label=tr('随机搭配'))
+    random_button.set_name('wardrobe-random')
+    clear_button = Gtk.Button(label=tr('清空穿搭'))
     clear_button.set_name('wardrobe-clear')
-    clear_button.set_tooltip_text('卸下服饰与配件，保留默认前后发')
+    clear_button.set_tooltip_text(tr('卸下服饰与配件，保留默认前后发'))
     clear_button.set_sensitive(False)
-    undo_button = Gtk.Button(label='↶ 撤销')
+    undo_button = Gtk.Button(label=tr('撤销'))
     undo_button.set_name('wardrobe-undo')
     undo_button.set_sensitive(False)
-    save_button = Gtk.Button(label='保存为启动装扮')
+    icon_dir = Path(__file__).parent / 'icons' / 'lucide'
+    for button, icon in ((random_button, 'shuffle'), (clear_button, 'eraser'), (undo_button, 'undo-2'),
+                         (import_button, 'file-input'), (export_button, 'file-output'), (png_button, 'image-down')):
+        try:
+            action_icons.append((button, (icon_dir / f'{icon}.svg').read_bytes()))
+        except OSError:
+            continue
+    refresh_icons()
+    save_button = Gtk.Button(label=tr('保存为启动装扮'))
+    save_button.set_name('wardrobe-save-default')
     save_button.set_sensitive(False)
     # Separate file actions from outfit edits so their minimum widths don't add up.
     files = Gtk.Box(spacing=8)
@@ -1323,6 +1459,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     preview_pending = False
     close_after_preview = False
     preview_rig = None
+    last_valid_appearance = None
     preview_started = time.monotonic()
     preview_displayed = None
     preview_size = None
@@ -1332,6 +1469,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     prefetch_cancel = threading.Event()
     prefetch_candidates = iter(presets[:PREVIEW_CACHE_ENTRIES])
     editor_parts = None
+    accessory_rows = None
     deferred_thumbnails = []
     syncing = False
     preview_generation = 0
@@ -1362,14 +1500,28 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     timer_source = None
 
     def paint_swatch(button, rgb, name):
-        button.set_tooltip_text(name)
-        button.get_accessible().set_name(name)
+        # Position and layer edits also sync the palette. Keep unchanged pixels.
+        state = (rgb, name)
+        if getattr(button, '_swatch_state', None) == state:
+            return
+        image = button.get_image()
         if rgb is None:
-            button.set_label('原色')
+            if image is not None:
+                button.set_image(None)
+            button.set_label(tr('原色'))
         else:
             pixels = bytes((*rgb, 255)) * (20 * 20)
-            button.set_image(Gtk.Image.new_from_pixbuf(pixbuf_data(pixels, 20, 20)))
-            button.set_always_show_image(True)
+            pixbuf = pixbuf_data(pixels, 20, 20)
+            if image is None:
+                if button.get_label():
+                    button.set_label('')
+                button.set_image(Gtk.Image.new_from_pixbuf(pixbuf))
+                button.set_always_show_image(True)
+            else:
+                image.set_from_pixbuf(pixbuf)
+        button.set_tooltip_text(name)
+        button.get_accessible().set_name(name)
+        button._swatch_state = state
 
     tint_widgets = {}
     tint_mode = 'normal'
@@ -1446,7 +1598,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             widget.set_visible(visible if name == 'enabled' else active)
         # Android routes swatches to the selected side hair before gradient stops.
         gradient_stop.set_visible(active and dye_target(key) is None)
-        gradient_stop.set_label('终点' if gradient_stop.get_active() else '起点')
+        gradient_stop.set_label(tr('终点') if gradient_stop.get_active() else tr('起点'))
         direction = normalized_direction(gradient_values())
         gradient_direction.set_label(directions[direction])
 
@@ -1457,10 +1609,10 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     def sync_dual(key):
         enabled = dual_values(key).get('enabled') is True
         dual_toggle.set_visible(key in dual_fields)
-        dual_toggle.set_label('瞳孔异色' if key == 'pupil' else '异瞳')
+        dual_toggle.set_label(tr('瞳孔异色') if key == 'pupil' else tr('异瞳'))
         dual_toggle.set_active(enabled)
         dual_side.set_visible(enabled)
-        dual_side.set_label('画面右眼' if dual_side.get_active() else '画面左眼')
+        dual_side.set_label(tr('画面右眼') if dual_side.get_active() else tr('画面左眼'))
         if 0 in tint_widgets:
             tint_widgets[0].set_sensitive(not enabled)
 
@@ -1469,6 +1621,30 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         buttons, custom = controls
         # Numeric IDs in imported appearances use the same palette as the renderer.
         target = dye_target(key)
+        if controls is tints:
+            label = (target.get('label') or target.get('name') or focused_item) if target else None
+            title = tr('{label}的颜色', label=label) if label else tr('染色')
+            # Never turn an unavailable single-item dye into a category edit.
+            blocked = None
+            stacked = key in STACK_CATEGORIES
+            selected_id = focused_item if stacked else current['selected'].get(key)
+            item = items.get(selected_id) if isinstance(selected_id, str) else None
+            # A saved ID from another category has no individual dye target.
+            # Never fall back to recoloring the whole stack in that case.
+            if stacked and selected_id and (item is None or item.get('category') != key):
+                blocked = tr('配饰缺失')
+            elif item and item.get('category') == key:
+                # Single slots such as humanEars also follow explicit skin tones.
+                if skin_overrides_dye(item, current):
+                    blocked = tr('随肤色一起变化')
+                elif stacked and item.get('fixedColor') is True:
+                    blocked = tr('固定颜色')
+            dye_row.set_sensitive(blocked is None)
+            if blocked:
+                title = blocked
+            dye_caption.set_text(title)
+            dye_caption.set_tooltip_text(title if label else None)
+            color.get_accessible().set_name(title)
         index = _item_color_index(target, current, catalog['palettes']) if target else None
         color_key = 'front' if key == 'sideHair' and side_link.get_active() else key
         value = current['colors'].get(color_key, '') if index is None else index
@@ -1487,10 +1663,10 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             skin_picker.set_rgba(Gdk.RGBA(r / 255, g / 255, b / 255, 1.0))
         else:
             picker_rgb = rgb or (196, 180, 205)
-            paint_swatch(free_picker, picker_rgb, '自由选色 · HEX / RGB')
+            paint_swatch(free_picker, picker_rgb, tr('自由选色 · HEX / RGB'))
         selected = buttons.get(rgb)
         if selected is None or selected.get_no_show_all():
-            paint_swatch(custom, rgb, '存档配色（自定义）')
+            paint_swatch(custom, rgb, tr('存档配色（自定义）'))
             custom.show()
             selected = custom
         else:
@@ -1628,15 +1804,14 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
 
     def refresh_editor():
         nonlocal syncing, thumbnail_generation, thumbnail_cancel, thumbnail_future, editor_parts
-        nonlocal deferred_thumbnails, focused_item
+        nonlocal deferred_thumbnails, focused_item, accessory_rows
         if current is None:
             return
         key = category.get_active_id()
-        group = next((g for g in groups if g['key'] == key), None)
+        group, ids, known = category_parts.get(key, (None, (), ()))
         chosen = current['selected'].get(key, '') if group else ''
-        ids = wearable_ids(group, items) if group else []
         equipped = selected_ids(key, chosen)
-        orphans = tuple(entry for entry in equipped if entry not in ids)
+        orphans = tuple(entry for entry in equipped if entry not in known)
         syncing = True
         try:
             refresh_layers()
@@ -1656,36 +1831,52 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                     child.destroy()
                 part.set_sensitive(group is not None)
                 # An off-grid radio keeps incomplete saves from selecting the first item.
-                add_tile('', '无', visible=removable)
-                for item_id in ids + list(orphans):
+                add_tile('', tr('无'), visible=removable)
+                for item_id in ids + orphans:
                     label = items.get(item_id, {}).get('label', item_id)
                     if item_id in orphans:
-                        label += '（存档）'
+                        label += tr('（存档）')
                     add_tile(item_id, label)
                     if item_id in items and item_id not in thumbnails:
                         deferred_thumbnails.append(item_id)
                 part.show_all()
                 scroll.get_vadjustment().set_value(0)
-            accessory.remove_all()
+            # Catalog labels and language are fixed for the window's lifetime.
+            rows = (key, tuple(equipped)) if key in STACK_CATEGORIES else None
+            if rows != accessory_rows:
+                accessory.remove_all()
+                if rows is not None:
+                    for entry in equipped:
+                        label = items.get(entry, {}).get('label', entry)
+                        accessory.append(entry, tr('单独调整：{label}（{count}/{limit}）',
+                                                   label=label, count=len(equipped), limit=stack_limit(key)))
+                accessory_rows = rows
             if key in STACK_CATEGORIES:
                 for entry, (button, _) in part_tiles.items():
                     button.set_active(entry in equipped if entry else not equipped)
                 if focused_item not in equipped:
                     focused_item = next(iter(equipped), None)
-                for entry in equipped:
-                    label = items.get(entry, {}).get('label', entry)
-                    accessory.append(entry, f'单独调整：{label}（{len(equipped)}/{stack_limit(key)}）')
-                if focused_item:
+                if focused_item and accessory.get_active_id() != focused_item:
                     accessory.set_active_id(focused_item)
             else:
                 part_tiles[chosen][0].set_active(True)
             accessory.set_visible(key in STACK_CATEGORIES and len(equipped) > 1)
             movable = (key in STACK_CATEGORIES and focused_item in equipped
                        and items.get(focused_item, {}).get('category') == key)
-            position_row.set_visible(movable)
+            # An unavailable saved item must not hide the way back to a valid one.
+            position_toggle.set_visible(movable)
+            accessory_bar.set_visible(movable or accessory.get_visible())
+            if not movable:
+                position_toggle.set_active(False)
+            position_row.set_visible(movable and position_toggle.get_active())
             if movable:
+                title = tr('位置微调')
+                if key == 'faceAcc':
+                    label = items[focused_item].get('label') or ''
+                    title = tr('调整痣') if '痣' in label else tr('调整配饰')
+                position_toggle.set_label(title)
                 x, y = accessory_offset(current, focused_item)
-                position_label.set_text(f'位置 ({x:g}, {y:g})')
+                position_label.set_text(tr('位置 ({x:g}, {y:g})', x=x, y=y))
                 flip_button.set_active(accessory_flipped(current, focused_item))
                 angle = accessory_rotation(current, focused_item)
                 rotation.set_value(angle - math.copysign(360, angle) if abs(angle) > 180 else angle)
@@ -1740,7 +1931,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if image is not None:
             part_tiles[item_id][1].set_from_pixbuf(image)
         if error and preview_valid:
-            status.set_text(f'缩略图不可用：{error}')
+            status.set_text(tr('缩略图不可用：{error}', error=error))
         return False
 
     def show(appearance, *, record_undo=False, reconcile_layers=False):
@@ -1758,33 +1949,37 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if handoff_future is not None:
             handoff_future.cancel()
             handoff_future = None
+        # A failed preview stays editable for retry, but must not become an
+        # undo target. Keep intermediate edits within a pending burst intact.
+        previous = current if preview_pending or preview_valid else last_valid_appearance
         preview_valid = False
         preview_pending = True
         thumbnails_allowed.clear()
         close_after_preview = False
         if preview_rig is not None:
-            preview_rig['cancel'].set()
+            _cancel_preview_rig(preview_rig)
         preview_cancel.set()
         if preview_future is not None:
             preview_future.cancel()
         preview_cancel = threading.Event()
         preview_generation += 1
         preview_rig = None
+        sync_preview_motion()
         preview_pixbufs.clear()
-        commit.set_label('保存并关闭')
+        commit.set_label(tr('保存并关闭'))
         commit.set_sensitive(current is not None)
         undo_button.set_sensitive(False)
         # Android's final preset handler restores independent dyes. Only a dye
         # edit or explicitly enabling the link should synchronize the sleeves.
         next_appearance = deepcopy(appearance)
-        if record_undo and current is not None:
+        if record_undo and previous is not None:
             # A drag or key repeat may cancel previews indefinitely. Bound distinct
             # snapshots immediately, but publish only after successful validation.
-            push_undo_snapshot(pending_undo_snapshots, current, next_appearance,
+            push_undo_snapshot(pending_undo_snapshots, previous, next_appearance,
                                catalog['palettes'], items=items)
         current = next_appearance
         save_button.set_sensitive(False)
-        status.set_text(f"{appearance['name']}（预览载入中）")
+        status.set_text(tr('{name}（预览载入中）', name=display_name(appearance)))
         refresh_editor()
         # Keep controls synchronous, but submit only the last selection in this input burst.
         if preview_source is None:
@@ -1939,9 +2134,41 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     # the previous target, starting at the last painted frame, not its endpoint.
     transitions = {}
 
+    def stop_transition(widget, *, finish=False):
+        active = transitions.pop(widget, None)
+        if active is not None:
+            callback, paint = active
+            widget.remove_tick_callback(callback)
+            if finish:
+                paint(1.0)
+
+    def sync_preview_motion(*_):
+        nonlocal timer_source
+        motion = not closed and window.get_mapped() and motion_settings.props.gtk_enable_animations
+        if not motion:
+            # Unmapped widgets have no frame ticks to finish an in-flight fade.
+            for widget in tuple(transitions):
+                stop_transition(widget, finish=not closed)
+        if not motion or preview_rig is None:
+            if preview_rig is not None and 'warm_allowed' in preview_rig and not preview_rig['cancel'].is_set():
+                preview_rig['warm_allowed'].clear()
+            if timer_source is not None:
+                GLib.source_remove(timer_source)
+                timer_source = None
+            return
+        if 'warm_allowed' in preview_rig:
+            preview_rig['warm_allowed'].set()
+        else:
+            warm_preview_rig(preview_rig, 0.0)
+        if timer_source is None:
+            timer_source = GLib.timeout_add(33, animate_preview)
+
+    motion_settings = window.get_settings()
+    motion_handler = motion_settings.connect('notify::gtk-enable-animations', sync_preview_motion)
+    window.connect('destroy', lambda _: motion_settings.disconnect(motion_handler))
+
     def transition(widget, duration_ms, paint):
-        if widget in transitions:
-            widget.remove_tick_callback(transitions.pop(widget))
+        stop_transition(widget)
         if not widget.get_mapped() or not widget.get_settings().props.gtk_enable_animations:
             paint(1.0)
             return
@@ -1955,7 +2182,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             return t < 1.0
 
         paint(0.0)
-        transitions[widget] = widget.add_tick_callback(tick)
+        transitions[widget] = (widget.add_tick_callback(tick), paint)
 
     preview.transitioning = False
 
@@ -1963,8 +2190,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         previous = preview_displayed
         if immediate or previous is None or previous is frame or previous.size != frame.size:
             preview.transitioning = False
-            if preview in transitions:
-                preview.remove_tick_callback(transitions.pop(preview))
+            stop_transition(preview)
             display_frame(frame)
             return
         # Premultiplied alpha avoids dark fringes around disappearing accessories.
@@ -1984,7 +2210,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
 
     def apply_preview(generation, appearance_key, rig, frame, error):
         nonlocal preview_rig, preview_started, preview_valid, preview_pending
-        nonlocal close_after_preview, pending_undo_restore
+        nonlocal close_after_preview, pending_undo_restore, last_valid_appearance
         if generation != preview_generation or preview_cancel.is_set():
             return False
         preview_pending = False
@@ -1992,6 +2218,8 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         close_after_preview = False
         commit.set_sensitive(True)
         if error is not None:
+            # Don't let a held arrow overwrite the failed edit before a retry.
+            stop_move()
             preview_cancel.set()
             thumbnails_allowed.set()
             if pending_undo_restore is not None:
@@ -1999,10 +2227,11 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 pending_undo_restore = None
             pending_undo_snapshots.clear()
             undo_button.set_sensitive(bool(undo_history))
-            status.set_text(f'无法预览，未保存：{error}')
-            commit.set_label('重试预览')
+            status.set_text(tr('无法预览，未保存：{error}', error=error))
+            commit.set_label(tr('重试预览'))
             return False
         preview_valid = True
+        last_valid_appearance = deepcopy(current)
         clear_button.set_sensitive(True)
         if pending_undo_restore is not None:
             pending_undo_restore = None
@@ -2021,10 +2250,10 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         preview_started = time.monotonic()
         change_preview(frame, immediate=should_close)
         if not should_close:  # Preserve the save error while showing the new preview.
-            status.set_text(current['name'])
+            status.set_text(display_name(current))
         thumbnails_allowed.set()
         if window.get_visible():
-            warm_preview_rig(rig, 0.0)
+            sync_preview_motion()
         elif show_pipe is not None:
             prefetch_next()
         return False
@@ -2055,6 +2284,9 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         apply_dye(value, index)
 
     def apply_dye(value, index):
+        if not dye_row.get_sensitive():
+            refresh_editor()
+            return
         key = category.get_active_id()
         target = dye_target(key)
         if dual_values(key).get('enabled') is True:
@@ -2071,13 +2303,13 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     tones = make_palette(skin, catalog['skinPalettes'])
 
     def choose_free_color(rgb):
-        if closed or syncing or current is None:
+        if closed or syncing or current is None or not dye_row.get_sensitive():
             return
         palette = catalog['palettes']
         try:
             index = register_free_color(palette, saved, '#%02x%02x%02x' % rgb)
         except OSError as exc:
-            status.set_text(f'无法加入色板：{exc}')
+            status.set_text(tr('无法加入色板：{exc}', exc=exc))
             refresh_editor()
             return
         # Reuse the current-color preview instead of allocating a radio button
@@ -2085,13 +2317,13 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         apply_dye(palette[index]['color'], index)
 
     def open_rgb(_button):
-        if current is None or syncing:
+        if current is None or syncing or not dye_row.get_sensitive():
             return
-        dialog = Gtk.Dialog(title='自由选色', transient_for=window, modal=True,
+        dialog = Gtk.Dialog(title=tr('自由选色'), transient_for=window, modal=True,
                             destroy_with_parent=True)
         dialog.set_name('wardrobe-rgb-dialog')
-        dialog.add_button('保存颜色', Gtk.ResponseType.APPLY)
-        dialog.add_button('完成', Gtk.ResponseType.OK)
+        dialog.add_button(tr('保存颜色'), Gtk.ResponseType.APPLY)
+        dialog.add_button(tr('完成'), Gtk.ResponseType.OK)
         grid = Gtk.Grid(column_spacing=12, row_spacing=8, margin=12)
         dialog.get_content_area().add(grid)
         preview = Gtk.Image()
@@ -2183,11 +2415,11 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         try:
             updated = update_favorite_color(favorites_path, value, remove=remove)
         except OSError as exc:
-            status.set_text(f'无法更新收藏：{exc}')
+            status.set_text(tr('无法更新收藏：{exc}', exc=exc))
             return
         favorites[:] = updated
         render_favorites()
-        status.set_text('颜色已删除' if remove else '颜色已保存')
+        status.set_text(tr('颜色已删除') if remove else tr('颜色已保存'))
 
     def save_current_color(_button):
         update_favorites('#%02x%02x%02x' % picker_rgb)
@@ -2195,7 +2427,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     def favorite_button(value):
         button = Gtk.Button()
         button.get_style_context().add_class('swatch')
-        paint_swatch(button, tuple(bytes.fromhex(value[1:])), f'已保存颜色 {value} · 长按删除')
+        paint_swatch(button, tuple(bytes.fromhex(value[1:])), tr('已保存颜色 {value} · 长按删除', value=value))
         timer = None
         held = False
 
@@ -2204,8 +2436,8 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             timer = None
             held = True
             dialog = Gtk.MessageDialog(transient_for=window, modal=True, destroy_with_parent=True,
-                                       text='删除这个颜色？', secondary_text=value)
-            dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '删除', Gtk.ResponseType.OK)
+                                       text=tr('删除这个颜色？'), secondary_text=value)
+            dialog.add_buttons(tr('取消'), Gtk.ResponseType.CANCEL, tr('删除'), Gtk.ResponseType.OK)
             dialog.set_default_response(Gtk.ResponseType.CANCEL)
 
             def respond(control, response):
@@ -2286,7 +2518,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 entry = offsets[focused_item] = {}
             entry.update(x=x + dx, y=y + dy)
             if accessory_offset(candidate, focused_item) != (x + dx, y + dy):
-                status.set_text('已达到配饰移动范围上限')
+                status.set_text(tr('已达到配饰移动范围上限'))
                 return
         apply_edit(candidate)
         return True
@@ -2319,26 +2551,32 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         move_timer = GLib.timeout_add(90, repeat)
         return False  # GTK still delivers the normal click on release.
 
-    for name, label, dx, dy in [('left', '←', -10, 0), ('up', '↑', 0, -10),
-                                ('down', '↓', 0, 10), ('right', '→', 10, 0),
-                                ('reset', '位置复原', 0, 0)]:
+    for name, label, dx, dy, title in [
+            ('left', '←', -10, 0, tr('向左移动')),
+            ('up', '↑', 0, -10, tr('向上移动')),
+            ('down', '↓', 0, 10, tr('向下移动')),
+            ('right', '→', 10, 0, tr('向右移动')),
+            ('reset', tr('位置复原'), 0, 0, None)]:
         move = Gtk.Button(label=label)
         move.set_name('wardrobe-move-' + name)
         move.connect('clicked', move_accessory, dx, dy)
+        if title:
+            move.get_accessible().set_name(title)
+            move.set_tooltip_text(title)
         if dx or dy:
             move.connect('button-press-event', start_move, dx, dy)
             for signal in ('button-release-event', 'leave-notify-event', 'grab-broken-event', 'unmap'):
                 move.connect(signal, stop_move)
         position_row.pack_start(move, False, False, 0)
-    flip_button = Gtk.ToggleButton(label='水平翻转')
+    flip_button = Gtk.ToggleButton(label=tr('水平翻转'))
     flip_button.set_name('wardrobe-flip')
     flip_button.connect('toggled', move_accessory, 0, 0)
     position_row.pack_start(flip_button, False, False, 0)
     rotation = Gtk.SpinButton.new_with_range(-180, 180, 1)
     rotation.set_name('wardrobe-rotation')
-    rotation.get_accessible().set_name('配饰旋转角度')
+    rotation.get_accessible().set_name(tr('配饰旋转角度'))
     rotation.connect('value-changed', move_accessory, 0, 0)
-    position_row.pack_start(Gtk.Label(label='旋转°'), False, False, 0)
+    position_row.pack_start(Gtk.Label(label=tr('旋转°')), False, False, 0)
     position_row.pack_start(rotation, False, False, 0)
     for child in position_row.get_children():
         child.show()
@@ -2356,7 +2594,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             if item_id and item_id not in equipped:
                 if len(equipped) >= stack_limit(key):
                     refresh_editor()
-                    status.set_text(f'这一类最多 {stack_limit(key)} 件，请先取消一件')
+                    status.set_text(tr('这一类最多 {limit} 件，请先取消一件', limit=stack_limit(key)))
                     return
                 focused_item = item_id
         elif not button.get_active():
@@ -2463,13 +2701,13 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     gradient_direction.connect('clicked', cycle_direction)
 
     def apply_edit(candidate):
-        candidate['name'] = '自定义装扮（未保存）'
+        candidate['name'] = _EditStatus('自定义装扮（未保存）')
         try:
             changed_parts = candidate['selected'] != current['selected']
             show(candidate, record_undo=True, reconcile_layers=changed_parts)
         except (OSError, ValueError, KeyError) as exc:
             refresh_editor()
-            status.set_text(f'无法预览：{exc}')
+            status.set_text(tr('无法预览：{exc}', exc=exc))
 
     def toggle_sleeve_link(button):
         nonlocal link_sleeves, syncing
@@ -2482,7 +2720,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             syncing = True
             button.set_active(link_sleeves)
             syncing = False
-            status.set_text(f'无法保存衣袖配色偏好：{exc}')
+            status.set_text(tr('无法保存衣袖配色偏好：{exc}', exc=exc))
             return
         link_sleeves = enabled
         if enabled and current is not None:
@@ -2491,7 +2729,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             try:
                 show(candidate, record_undo=True)
             except (OSError, ValueError, KeyError) as exc:
-                status.set_text(f'无法预览：{exc}')
+                status.set_text(tr('无法预览：{exc}', exc=exc))
 
     sleeve_link.connect('toggled', toggle_sleeve_link)
 
@@ -2519,7 +2757,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         nonlocal syncing
         syncing = True
         combo.remove_all()
-        combo.append_text('选择目标槽位…' if manage_presets.get_active() else '选择预设…')
+        combo.append_text(tr('选择目标槽位…') if manage_presets.get_active() else tr('选择预设…'))
         for preset in presets:
             combo.append_text(preset['name'])
         combo.set_active(active_index + 1 if active_index is not None else 0)
@@ -2534,10 +2772,12 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
 
     def toggle_preset_management(button):
         active = button.get_active()
-        button.set_label('完成' if active else '管理预设')
+        button.set_label(tr('完成') if active else tr('管理预设'))
         if active:
             refresh_preset_combo(selected_slot())
-            preset_actions.show_all()
+            # no_show_all protects this row during window startup, including
+            # recursive show_all() calls on the row itself. Show it explicitly.
+            preset_actions.show()
         else:
             preset_actions.hide()
             # A save target is not a try-on. Reflect only a matching outfit on exit.
@@ -2546,37 +2786,46 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 key = appearance_key(current, catalog['palettes'], items=items)
                 match = matching_slot(key)
             refresh_preset_combo(match)
-        enabled = selected_slot() is not None
-        for action in (save_slot_button, rename_slot_button, reset_slot_button):
-            action.set_sensitive(enabled)
-        status.set_text('选择槽位保存或改名；恢复默认会重置该槽位。' if active
-                        else current['name'] if current is not None else '')
+        slot_changed(combo)
+        status.set_text(tr('选择槽位保存或改名；恢复默认会重置该槽位。') if active
+                        else display_name(current) if current is not None else '')
 
-    def slot_changed(widget):
-        enabled = selected_slot() is not None
-        for action in (save_slot_button, rename_slot_button, reset_slot_button):
-            action.set_sensitive(enabled)
+    def slot_changed(_widget):
+        index = selected_slot()
+        buttons = (save_slot_button, rename_slot_button, reset_slot_button)
+        if index is None:
+            labels = [button.get_label() for button in buttons]
+        else:
+            name = presets[index]['name']
+            labels = (tr('保存当前搭配到{name}', name=name), tr('改名{name}', name=name),
+                      tr('恢复{name}默认搭配', name=default_presets[index]['name']))
+        for button, label in zip(buttons, labels):
+            button.set_sensitive(index is not None)
+            button.get_accessible().set_name(label)
+            button.set_tooltip_text(label if index is not None else None)
 
     def save_current_to_slot(_button):
         index = selected_slot()
         if index is None or current is None or preview_pending or not preview_valid:
-            status.set_text('先选择一个预设槽位，并等待当前预览完成。')
+            status.set_text(tr('先选择一个预设槽位，并等待当前预览完成。'))
             return
         value = deepcopy(current)
         value['name'] = presets[index]['name']
+        # Android slot save replaces the previous outfit hint; rename keeps it.
+        value['hint'] = '我的搭配 · 随时再穿'
         try:
             persist_slot(index, value)
-            status.set_text(f'已保存到「{value["name"]}」。')
+            status.set_text(tr('已保存到「{name}」。', name=value["name"]))
         except (OSError, ValueError, TypeError) as exc:
-            status.set_text(f'无法保存预设：{exc}')
+            status.set_text(tr('无法保存预设：{exc}', exc=exc))
 
     def rename_slot(_button):
         index = selected_slot()
         if index is None:
             return
-        dialog = Gtk.Dialog(title='给搭配改名', transient_for=window, modal=True)
-        dialog.add_button('取消', Gtk.ResponseType.CANCEL)
-        dialog.add_button('保存名字', Gtk.ResponseType.ACCEPT)
+        dialog = Gtk.Dialog(title=tr('给搭配改名'), transient_for=window, modal=True)
+        dialog.add_button(tr('取消'), Gtk.ResponseType.CANCEL)
+        dialog.add_button(tr('保存名字'), Gtk.ResponseType.ACCEPT)
         entry = Gtk.Entry()
         entry.set_max_length(16)
         entry.set_activates_default(True)
@@ -2604,9 +2853,9 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         value['name'] = name
         try:
             persist_slot(index, value)
-            status.set_text('预设名称已保存。')
+            status.set_text(tr('预设名称已保存。'))
         except (OSError, ValueError, TypeError) as exc:
-            status.set_text(f'无法保存预设名称：{exc}')
+            status.set_text(tr('无法保存预设名称：{exc}', exc=exc))
 
     def reset_slot(_button):
         index = selected_slot()
@@ -2614,9 +2863,9 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             return
         try:
             persist_slot(index, default_presets[index])
-            status.set_text(f'已恢复「{default_presets[index]["name"]}」默认搭配。')
+            status.set_text(tr('已恢复「{name}」默认搭配。', name=default_presets[index]["name"]))
         except (OSError, ValueError, TypeError) as exc:
-            status.set_text(f'无法恢复预设：{exc}')
+            status.set_text(tr('无法恢复预设：{exc}', exc=exc))
 
     def choose_preset(widget):
         if syncing or manage_presets.get_active():
@@ -2627,7 +2876,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 show(presets[index], record_undo=True)
             except (OSError, ValueError, KeyError) as exc:
                 widget.set_active(0)
-                status.set_text(f'无法预览：{exc}')
+                status.set_text(tr('无法预览：{exc}', exc=exc))
 
     manage_presets.connect('toggled', toggle_preset_management)
     combo.connect('changed', slot_changed)
@@ -2644,35 +2893,35 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         show(pending_undo_restore)
 
     def export_file(_):
-        dialog = Gtk.FileChooserDialog(title='导出装扮 JSON', transient_for=window,
+        dialog = Gtk.FileChooserDialog(title=tr('导出装扮 JSON'), transient_for=window,
                                        action=Gtk.FileChooserAction.SAVE)
         dialog.set_do_overwrite_confirmation(True)
         dialog.set_current_name('youzipet-outfit.json')
-        dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '保存', Gtk.ResponseType.ACCEPT)
+        dialog.add_buttons(tr('取消'), Gtk.ResponseType.CANCEL, tr('保存'), Gtk.ResponseType.ACCEPT)
         try:
             if dialog.run() == Gtk.ResponseType.ACCEPT:
                 export_appearance(Path(dialog.get_filename()), current)
-                status.set_text('搭配 JSON 已导出。')
+                status.set_text(tr('搭配 JSON 已导出。'))
         except (OSError, ValueError) as exc:
-            status.set_text(f'无法导出：{exc}')
+            status.set_text(tr('无法导出：{exc}', exc=exc))
         finally:
             dialog.destroy()
 
     def export_png(_):
         nonlocal png_future
         if current is None or not preview_valid:
-            status.set_text('请等待当前搭配预览完成后再导出。')
+            status.set_text(tr('请等待当前搭配预览完成后再导出。'))
             return
-        dialog = Gtk.FileChooserDialog(title='导出透明 PNG', transient_for=window,
+        dialog = Gtk.FileChooserDialog(title=tr('导出透明 PNG'), transient_for=window,
                                        action=Gtk.FileChooserAction.SAVE)
         dialog.set_do_overwrite_confirmation(True)
         dialog.set_current_name('棉糖搭配.png')
         png_filter = Gtk.FileFilter()
-        png_filter.set_name('PNG 图片')
+        png_filter.set_name(tr('PNG 图片'))
         png_filter.add_mime_type('image/png')
         png_filter.add_pattern('*.png')
         dialog.add_filter(png_filter)
-        dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '保存', Gtk.ResponseType.ACCEPT)
+        dialog.add_buttons(tr('取消'), Gtk.ResponseType.CANCEL, tr('保存'), Gtk.ResponseType.ACCEPT)
         try:
             if dialog.run() == Gtk.ResponseType.ACCEPT:
                 target = Path(dialog.get_filename())
@@ -2681,7 +2930,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 snapshot = deepcopy(current)
                 elapsed = time.monotonic() - preview_started
                 png_button.set_sensitive(False)
-                status.set_text('正在生成透明 PNG…')
+                status.set_text(tr('正在生成透明 PNG…'))
                 png_future = png_executor.submit(
                     export_transparent_png, target, root, catalog, snapshot, elapsed)
 
@@ -2690,28 +2939,28 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                         return not closed
                     try:
                         png_future.result()
-                        status.set_text('透明 PNG 已导出。')
+                        status.set_text(tr('透明 PNG 已导出。'))
                     except Exception as exc:
-                        status.set_text(f'无法导出透明 PNG：{exc}')
+                        status.set_text(tr('无法导出透明 PNG：{exc}', exc=exc))
                     finally:
                         png_button.set_sensitive(preview_valid and not closed)
                     return False
 
                 GLib.timeout_add(40, finish_export)
         except (OSError, ValueError, KeyError) as exc:
-            status.set_text(f'无法导出透明 PNG：{exc}')
+            status.set_text(tr('无法导出透明 PNG：{exc}', exc=exc))
         finally:
             dialog.destroy()
 
     def choose_file(_):
-        dialog = Gtk.FileChooserDialog(title='导入原版装扮', transient_for=window,
+        dialog = Gtk.FileChooserDialog(title=tr('导入原版装扮'), transient_for=window,
                                        action=Gtk.FileChooserAction.OPEN)
-        dialog.add_buttons('取消', Gtk.ResponseType.CANCEL, '打开', Gtk.ResponseType.ACCEPT)
+        dialog.add_buttons(tr('取消'), Gtk.ResponseType.CANCEL, tr('打开'), Gtk.ResponseType.ACCEPT)
         try:
             if dialog.run() == Gtk.ResponseType.ACCEPT:
                 show(load_appearance(Path(dialog.get_filename()), catalog=catalog), record_undo=True)
         except (OSError, ValueError, KeyError) as exc:
-            status.set_text(f'无法导入：{exc}')
+            status.set_text(tr('无法导入：{exc}', exc=exc))
         finally:
             dialog.destroy()
 
@@ -2726,10 +2975,10 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 saved_bytes = save_appearance(saved, current)
                 stored_key = key
                 saved_changed = True
-            status.set_text('已保存。关闭换装窗口后应用。')
+            status.set_text(tr('已保存。关闭换装窗口后应用。'))
             return True
         except (OSError, ValueError) as exc:
-            status.set_text(f'无法保存：{exc}')
+            status.set_text(tr('无法保存：{exc}', exc=exc))
             return False
 
     def save_before_close(_window, _event):
@@ -2737,7 +2986,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if preview_pending:
             close_after_preview = True
             commit.set_sensitive(False)
-            status.set_text('正在完成预览并保存…')
+            status.set_text(tr('正在完成预览并保存…'))
             return True
         return preview_valid and not persist()
 
@@ -2775,6 +3024,14 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         preview_pixbufs.move_to_end(key)
         preview.set_from_pixbuf(preview_pixbufs[key])
 
+    def resize_static_preview(widget, allocation):
+        # Reduced motion stops the periodic redraw, not layout updates.
+        if (not closed and preview_displayed is not None
+                and not motion_settings.props.gtk_enable_animations):
+            display_frame(preview_displayed)
+
+    preview.connect('size-allocate', resize_static_preview)
+
     def animate_preview():
         if closed:
             return False
@@ -2785,23 +3042,27 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         display_frame(frame)
         return True
 
-    def randomize(_):
+    def replace_outfit(make_candidate, *args):
         if current is None:
             return
         try:
-            show(randomize_appearance(catalog, current, random), record_undo=True, reconcile_layers=True)
+            candidate = make_candidate(catalog, current, *args)
+            # Packs with only optional sprites can lose their last layer on
+            # clear or randomize. Keep the current outfit and undo history.
+            if not catalog['skinIds'] and not outfit_layers(catalog, candidate):
+                return
+            show(candidate, record_undo=True, reconcile_layers=True)
         except (OSError, ValueError, KeyError) as exc:
-            status.set_text(f'无法预览：{exc}')
+            status.set_text(tr('无法预览：{exc}', exc=exc))
+
+    def randomize(_):
+        replace_outfit(randomize_appearance, random)
 
     def clear_current(_button):
-        if current is None:
-            return
-        try:
-            show(clear_appearance(catalog, current), record_undo=True, reconcile_layers=True)
-        except (OSError, ValueError, KeyError) as exc:
-            status.set_text(f'无法预览：{exc}')
+        replace_outfit(clear_appearance)
 
     def change_category(_):
+        position_toggle.set_active(False)
         refresh_editor()
         start = min(part.get_opacity(), 0.65)
         transition(part, 130, lambda t: part.set_opacity(start + (1 - start) * t))
@@ -2856,19 +3117,28 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         if thumbnail_future is not None:
             thumbnail_future.cancel()
         if preview_rig is not None:
-            preview_rig['cancel'].set()
+            _cancel_preview_rig(preview_rig)
         preview_executor.shutdown(wait=False, cancel_futures=True)
         png_executor.shutdown(wait=False, cancel_futures=True)
         thumbnail_executor.shutdown(wait=False, cancel_futures=True)
         Gtk.main_quit()
 
+    def map_preview(_window):
+        # A hidden edit may have replaced the rig without painting its first
+        # frame. Reduced motion has no periodic redraw to repair stale pixels.
+        if preview_rig is not None:
+            display_frame(preview_rig['frames'][0])
+        sync_preview_motion()
+
+    window.connect('map', map_preview)
+    window.connect('unmap', sync_preview_motion)
     window.connect('destroy', close_window)
     def read_initial():
         try:
             return load_appearance(saved, catalog=catalog)
         except (OSError, ValueError, KeyError) as exc:
             if not isinstance(exc, FileNotFoundError):
-                status.set_text(f'无法读取已存装扮，正在显示默认预设：{exc}')
+                status.set_text(tr('无法读取已存装扮，正在显示默认预设：{exc}', exc=exc))
             return initial_wardrobe_look(default_presets, presets)
 
     trial_path = os.environ.get('YOUZIPET_TRIAL_APPEARANCE')
@@ -2910,7 +3180,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             return False
 
         def reveal(pipe, _condition):
-            nonlocal show_pipe, pipe_source, initial_appearance, stored_key, timer_source, dark
+            nonlocal show_pipe, pipe_source, initial_appearance, stored_key, dark
             nonlocal realize_source
             pipe_source = None
             if realize_source is not None:
@@ -2926,7 +3196,6 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                 apply_theme()
             window.show_all()
             window.present()
-            timer_source = GLib.timeout_add(33, animate_preview)
             latest = initial_appearance if trial_path else read_initial()
             latest_key = appearance_key(latest, catalog['palettes'], items=items)
             if latest_key != stored_key:
@@ -2936,14 +3205,11 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
                     show(latest)
             else:
                 refresh_editor()
-                if preview_rig is not None:
-                    display_frame(preview_rig['frames'][0])
-                    warm_preview_rig(preview_rig, 0.0)
+
             return False
 
         if show_pipe is None:
             window.show_all()
-            timer_source = GLib.timeout_add(33, animate_preview)
         else:
             pipe_source = GLib.io_add_watch(show_pipe, GLib.PRIORITY_DEFAULT,
                                            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, reveal)

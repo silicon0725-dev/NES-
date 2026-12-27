@@ -10,6 +10,101 @@
 use nes_render_api::input::{InputCollector, InputEvent, Key, MouseButton};
 use nes_render_api::math::Vec2;
 
+#[test]
+fn malformed_vectors_do_not_erase_valid_samples_or_shift_the_mouse_baseline() {
+    let mut c = InputCollector::new();
+    c.push(InputEvent::MouseMove { x: f32::NAN, y: 1.0 });
+    c.frame();
+    c.push(InputEvent::MouseMove { x: 5.0, y: 7.0 });
+    c.push(InputEvent::MouseMove { x: 6.0, y: f32::INFINITY });
+    c.push(InputEvent::Wheel { x: 1.0, y: 2.0 });
+    c.push(InputEvent::Wheel { x: f32::NEG_INFINITY, y: 1.0 });
+    c.push(InputEvent::Wheel { x: 9.0, y: f32::NAN });
+    c.push(InputEvent::Wheel { x: 0.5, y: -1.0 });
+    let first = c.frame();
+    assert_eq!(first.wheel, Vec2::new(1.5, 1.0));
+    assert_eq!(first.mouse, Vec2::new(5.0, 7.0));
+    assert_eq!(first.mouse_delta, Vec2::new(0.0, 0.0));
+    c.push(InputEvent::MouseMove { x: 8.0, y: 6.0 });
+    assert_eq!(c.frame().mouse_delta, Vec2::new(3.0, -1.0));
+}
+
+#[test]
+fn extreme_finite_samples_keep_snapshot_arithmetic_finite() {
+    let mut c = InputCollector::new();
+    let (x, y) = (f32::MAX, f32::MIN);
+    c.push(InputEvent::MouseMove { x: y, y: x });
+    c.frame();
+    c.push(InputEvent::MouseMove { x, y });
+    c.push(InputEvent::Wheel { x, y });
+    c.push(InputEvent::Wheel { x, y });
+    let frame = c.frame();
+    assert_eq!(frame.mouse_delta, Vec2::new(x, y));
+    assert_eq!(frame.wheel, Vec2::new(x, y));
+    assert_eq!(c.frame().wheel, Vec2::new(0.0, 0.0));
+}
+
+#[test]
+fn trace_inline_comments_keep_physical_line_numbers() {
+    use nes_render_api::input::parse_trace;
+    let trace = parse_trace("# header\n3 char 104 char 105 # text\n5 wheel 0 1.5 # scroll").unwrap();
+    assert_eq!(trace[0].events, [InputEvent::Char(104), InputEvent::Char(105)]);
+    assert_eq!(trace[1].events, [InputEvent::Wheel { x: 0.0, y: 1.5 }]);
+    let err = parse_trace("\n# header\n1 wheel 0 # missing Y").unwrap_err();
+    assert!(err.contains("第 3 行") && err.contains("缺 Y"));
+}
+
+#[test]
+fn trace_rejects_nonfinite_coordinates_before_replay() {
+    use nes_render_api::input::parse_trace;
+    for event in ["mouse_move", "wheel"] {
+        for bad in ["NaN", "inf", "-inf", "1e99"] {
+            for (axis, args) in [("X", format!("{bad} 1")), ("Y", format!("1 {bad}"))] {
+                let text = format!("0 char 65\n# next sample\n0 {event} {args}");
+                let err = parse_trace(&text).unwrap_err();
+                assert!(err.contains(&format!("第 3 行：{event} {axis}")), "{err}");
+            }
+        }
+    }
+    let trace = parse_trace("0 mouse_move -1.25 2e2 wheel 0 -0.25").unwrap();
+    assert_eq!(trace[0].events, [
+        InputEvent::MouseMove { x: -1.25, y: 200.0 },
+        InputEvent::Wheel { x: 0.0, y: -0.25 },
+    ]);
+}
+
+#[test]
+fn trace_checks_each_line_when_reusing_the_previous_batch() {
+    use nes_render_api::input::parse_trace;
+    let mut text = "7 char 65 char 66\n".repeat(4096);
+    let trace = parse_trace(&text).unwrap();
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].events.len(), 8192);
+    assert!(trace[0].events.chunks_exact(2).all(|pair| {
+        pair == [InputEvent::Char(65), InputEvent::Char(66)]
+    }));
+    text.push_str("7 # no events");
+    assert_eq!(parse_trace(&text).unwrap_err(), "第 4097 行：帧 7 无事件");
+}
+
+#[test]
+fn trace_merges_many_interleaved_frames_in_source_order() {
+    use nes_render_api::input::parse_trace;
+    use std::fmt::Write;
+    let mut text = String::new();
+    for unit in 65..69 {
+        for frame in (0..2048).rev() {
+            writeln!(text, "{frame} char {unit}").unwrap();
+        }
+    }
+    let trace = parse_trace(&text).unwrap();
+    assert_eq!(trace.len(), 2048);
+    for (frame, batch) in trace.iter().enumerate() {
+        assert_eq!(batch.frame, frame as u64);
+        assert_eq!(batch.events, [65, 66, 67, 68].map(InputEvent::Char));
+    }
+}
+
 /// T-In-C01：键盘边缘与重发幂等。
 #[test]
 fn t_in_c01_key_edges_and_repeat_idempotent() {

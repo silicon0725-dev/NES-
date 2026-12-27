@@ -3,8 +3,8 @@ NES-GUI-ARCHITECTURE
 NES 游戏引擎 GUI 子系统架构设计
 
 文档编号： NES-GUI-ARCHITECTURE
-版本： v0.2
-状态： Phase 0 implemented — framework-neutral API and host prototype
+版本： v0.5
+状态： Phase 0/1 implemented — framework-neutral host, input routing and overlay prototypes
 适用项目： NES Game Engine
 主要实现语言： Rust
 兼容语言： C / C++
@@ -19,7 +19,7 @@ NES 游戏引擎 GUI 子系统架构设计
 
 当前仓库已经有 NES 自己的场景 UI 状态、输入和 2D 渲染提取路径，但没有通用 GUI Backend 插件系统。现有 nes-render-api 是渲染契约，不应被 GUI 框架直接改写；窗口平台实现也不是跨平台统一抽象。Headless 运行和窗口编译仍需按目标平台分别验证。
 
-Phase 0 实现状态（2026-12-26）：已创建零第三方依赖的 nes-gui-api 和 nes-gui 独立 crate。前者冻结窗口上下文、输入事件、按类别消费响应、后端生命周期和后端无关的基础绘制输出，并支持窗口尺寸/DPI 更新和非有限帧时间防护；后者提供 NES-owned 的多后端生命周期、按输入类别逆序路由、正序绘制合并、先更新全部后端再准备绘制数据的明确帧阶段、帧时钟推进、动态增删后端、初始化失败回滚和安全关闭。渲染输出在合并前验证有限坐标/颜色、有效尺寸（包含有限右/下边界）、非负圆角和成对裁剪命令；非法输出返回 BackendFailure，避免污染下游绘制状态。鼠标坐标和滚轮增量必须有限，Host/Manager 在入口丢弃 NaN/无穷事件且不调用后端。API 与 manager crate 当前分别通过 13 项和 13 项单元测试；累计帧时钟对有限 delta 求和溢出时饱和到 f32::MAX，backend 移除时即使 shutdown 报错也不会再次关闭已移除实例。依赖方向守卫 15/15 通过。尚未接入 egui/RmlUi，也未改写现有 nes-render-api；这是有意的，先证明共享语义，再选择具体 adapter。
+Phase 0/1 实现状态（2026-12-27）：nes-gui-api/nes-gui 定义窗口上下文、类别化输入消费、多层生命周期、输入逆序路由与正序绘制合并。Host/Manager 拒绝非有限指针和滚轮值；backend render output 在合并前验证几何、颜色、圆角、文字和成对裁剪。初始化失败回滚、异常 shutdown 后终止关闭、动态增删 backend 与安全 Drop 均有覆盖。nes-gui-input 提供每窗口 InputBridge、ordered event route/dispatch、客户区像素位置、滚轮格数、UTF-16 文本码元配对和失焦清理；它复用 nes-render-api 输入类型，不修改事件定义。nes-gui-render 提供 Overlay 矩形、标签和裁剪原语，调用既有 RenderServer 控件接口，并有 headless 像素测试；目前没有圆角原语。GUI crates 各有独立测试，但尚未接入运行时窗口 surface、真实 GUI toolkit 或端到端交互；WGPU 像素验证需要匹配动态库。依赖方向守卫 15/15 通过。
 
 GUI 集成必须先选择集成模式：
 

@@ -1,14 +1,9 @@
 //! Transparent desktop pet shared by the Linux application and NES preview.
 
 #[cfg(target_os = "linux")]
-const PET_BUTTONS: [&str; 5] = ["W", "F", "D", "I", "X"];
+const PET_BUTTONS: [&str; 5] = crate::brain::locale::EN.buttons;
 #[cfg(target_os = "linux")]
-const PET_BUTTONS_CJK: [&str; 5] = ["衣", "喂", "舞", "站", "X"];
-#[cfg(target_os = "linux")]
-const TIPS_CJK: [&str; PET_BUTTONS.len()] = ["捏脸换装", "投喂", "跳舞", "站好", "退出（保存）"];
-#[cfg(target_os = "linux")]
-const TIPS_ASCII: [&str; PET_BUTTONS.len()] =
-    ["Wardrobe", "Feed", "Dance", "Stand", "Save and quit"];
+const TIPS_ASCII: [&str; PET_BUTTONS.len()] = crate::brain::locale::EN.tips;
 #[cfg(target_os = "linux")]
 const TIP_FONT_SIZE: f32 = 13.0;
 #[cfg(target_os = "linux")]
@@ -324,13 +319,19 @@ impl DialogueBubble {
         }
     }
 
-    fn visible(&self, now: std::time::Instant, enabled: bool, app: bool) -> Option<&'static str> {
+    fn visible(
+        &self,
+        now: std::time::Instant,
+        enabled: bool,
+        app: bool,
+        hello: &'static str,
+    ) -> Option<&'static str> {
         if !enabled {
             return None;
         }
         match self.0 {
             Some((line, until)) if !app || now < until => Some(line),
-            _ if !app => Some("你好呀！"),
+            _ if !app => Some(hello),
             _ => None,
         }
     }
@@ -340,21 +341,76 @@ impl DialogueBubble {
 const DIALOGUE_SIZE: [f32; 2] = [184.0, 44.0];
 
 #[cfg(target_os = "linux")]
-fn dialogue_metrics(
-    line: Option<&str>,
-    font: Option<&nes_render_wgpu::ttf::TtfFont>,
-) -> (f32, u64) {
+struct DialogueFonts {
+    primary: nes_render_wgpu::ttf::TtfFont,
+    latin: Option<nes_render_wgpu::ttf::TtfFont>,
+}
+
+#[cfg(target_os = "linux")]
+impl DialogueFonts {
+    fn select(
+        primary: nes_render_wgpu::ttf::TtfFont,
+        ui: &crate::brain::locale::Text,
+    ) -> Option<Self> {
+        if !ui
+            .buttons
+            .iter()
+            .flat_map(|s| s.chars())
+            .filter(|ch| !ch.is_ascii()) // X may come from the Latin fallback.
+            .chain(ui.hello.chars().filter(|ch| !ch.is_ascii()))
+            .all(|ch| primary.glyph_index(ch).is_some())
+        {
+            return None;
+        }
+        let mut faces = Self {
+            primary,
+            latin: None,
+        };
+        let covers = |fonts: &Self| {
+            PET_BUTTONS
+                .iter()
+                .chain(&TIPS_ASCII)
+                .flat_map(|s| s.chars())
+                .chain('0'..='9')
+                .all(|ch| fonts.glyph(ch).is_some())
+        };
+        if covers(&faces) {
+            return Some(faces);
+        }
+        for path in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ] {
+            faces.latin = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| nes_render_wgpu::ttf::TtfFont::parse_owned(bytes).ok());
+            if covers(&faces) {
+                return Some(faces);
+            }
+        }
+        None
+    }
+
+    fn glyph(&self, ch: char) -> Option<(&nes_render_wgpu::ttf::TtfFont, u16)> {
+        std::iter::once(&self.primary)
+            .chain(&self.latin)
+            .find_map(|face| face.glyph_index(ch).map(|id| (face, id)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dialogue_metrics(line: Option<&str>, font: Option<&DialogueFonts>) -> (f32, u64) {
     use nes_render_wgpu::ttf::TtfFont;
 
     let mut advance = 0.0;
     let mut glyphs = 0;
     for ch in line.unwrap_or_default().chars() {
         let supported = if let Some(font) = font {
-            let id = font.glyph_index(ch);
-            advance += font
-                .advance(id.unwrap_or(TtfFont::NOTDEF), 10.0)
-                .unwrap_or(0.0);
-            id.is_some()
+            let glyph = font.glyph(ch);
+            let (face, id) = glyph.unwrap_or((&font.primary, TtfFont::NOTDEF));
+            advance += face.advance(id, 10.0).unwrap_or(0.0);
+            glyph.is_some()
         } else {
             advance += 16.0;
             ('!'..='~').contains(&ch)
@@ -364,6 +420,16 @@ fn dialogue_metrics(
         }
     }
     (advance, glyphs)
+}
+
+#[cfg(target_os = "linux")]
+fn dialogue_scale(advance: f32) -> f32 {
+    let available = DIALOGUE_SIZE[0] - 12.0;
+    if advance > available {
+        available / advance
+    } else {
+        1.0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2345,18 +2411,57 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut bubble = DialogueBubble::default();
-        assert_eq!(bubble.visible(start, true, true), None);
-        assert_eq!(bubble.visible(start, true, false), Some("你好呀！"));
+        let hello = crate::brain::locale::ZH.hello;
+        assert_eq!(bubble.visible(start, true, true, hello), None);
+        assert_eq!(bubble.visible(start, true, false, hello), Some("你好呀！"));
         bubble.say("first", start);
-        assert_eq!(bubble.visible(at(2599), true, true), Some("first"));
+        assert_eq!(bubble.visible(at(2599), true, true, hello), Some("first"));
         bubble.say("", at(2000));
-        assert_eq!(bubble.visible(at(2600), true, true), None);
+        assert_eq!(bubble.visible(at(2600), true, true, hello), None);
         bubble.say("first", at(2000));
-        assert_eq!(bubble.visible(at(2600), false, true), None);
-        assert_eq!(bubble.visible(at(4599), true, true), Some("first"));
-        assert_eq!(bubble.visible(at(4600), true, true), None);
+        assert_eq!(bubble.visible(at(2600), false, true, hello), None);
+        assert_eq!(bubble.visible(at(4599), true, true, hello), Some("first"));
+        assert_eq!(bubble.visible(at(4600), true, true, hello), None);
     }
 
+    #[test]
+    #[ignore = "requires Droid Sans Fallback and a supported Latin font"]
+    fn dialogue_metrics_use_the_rendered_face_for_mixed_text() {
+        let bytes =
+            std::fs::read("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf").unwrap();
+        let primary = nes_render_wgpu::ttf::TtfFont::parse_owned(bytes).unwrap();
+        assert!(primary.glyph_index('N').is_none());
+        let fonts = super::DialogueFonts::select(primary, &crate::brain::locale::ZH).unwrap();
+        let latin = fonts.latin.as_ref().unwrap();
+        let expected: f32 = "柚N 7"
+            .chars()
+            .map(|ch| {
+                let face = if matches!(ch, '柚' | ' ') {
+                    &fonts.primary
+                } else {
+                    latin
+                };
+                face.advance(face.glyph_index(ch).unwrap(), 10.).unwrap()
+            })
+            .sum();
+        assert_eq!(
+            super::dialogue_metrics(Some("柚N 7"), Some(&fonts)),
+            (expected, 3)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dialogue_keeps_six_pixel_margins_for_bitmap_and_ttf() {
+        use super::{dialogue_scale, DIALOGUE_SIZE};
+        let available = DIALOGUE_SIZE[0] - 12.0;
+        for advance in [0.0, 150.0, available, 176.0, 184.0, 512.0] {
+            let scaled = advance * dialogue_scale(advance);
+            assert!((scaled - advance.min(available)).abs() < 0.001);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn dialogue_metrics_keep_spacing_without_counting_missing_glyphs() {
         use super::dialogue_metrics;
@@ -4160,12 +4265,18 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         },
         &rgba,
     )?;
+    let lang = std::env::var("YOUZIPET_LANG").ok();
+    let ui = crate::brain::locale::select(lang.as_deref());
     let mut font_paths: Vec<std::path::PathBuf> = std::env::var_os("YOUZIPET_FONT")
         .map(std::path::PathBuf::from)
         .into_iter()
         .collect();
+    if ui.hello.is_ascii() {
+        font_paths.push("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into());
+    }
     font_paths.extend(
         [
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
             "/usr/share/fonts/truetype/arphic/ukai.ttc",
             "/usr/share/fonts/truetype/arphic/uming.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
@@ -4182,28 +4293,25 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 return None;
             }
         };
-        if ![
-            'W', 'F', 'D', 'I', 'C', 'X', '中', '衣', '喂', '舞', '站', '捕',
-        ]
-        .into_iter()
-        .chain(
-            TIPS_ASCII
-                .iter()
-                .flat_map(|tip| tip.chars())
-                .filter(|&ch| ch != ' '),
-        )
-        .all(|ch| font.glyph_index(ch).is_some())
-        {
+        let Some(faces) = DialogueFonts::select(font, ui) else {
             eprintln!("Dialogue font {} lacks Latin/CJK coverage", path.display());
             return None;
+        };
+        consumer.set_parsed_ttf_default(faces.primary.clone());
+        if let Some(latin) = &faces.latin {
+            consumer.add_parsed_ttf_fallback(latin.clone());
         }
-        consumer.set_parsed_ttf_default(font.clone());
         eprintln!("Loaded dialogue font: {}", path.display());
-        Some(font)
+        Some(faces)
     });
-    if dialogue_font.is_none() {
-        eprintln!("No supported CJK font found; using the ASCII bitmap fallback.");
-    }
+    // The bitmap face cannot draw Chinese or Japanese. Select the same English
+    // interaction variants as the toolbar instead of replacing every line with dots.
+    let ui = if app && dialogue_font.is_none() {
+        eprintln!("No supported dialogue font found; using English bitmap text.");
+        &crate::brain::locale::EN
+    } else {
+        ui
+    };
     startup_phase("font loading");
     let mut server = WgpuRenderServer::new();
     let mut sprite = |id, w, h, z, pixels: Vec<u8>| -> Result<_, BackendError> {
@@ -4296,7 +4404,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut button_items = Vec::new();
     let button_text = if app && dialogue_font.is_some() {
-        PET_BUTTONS_CJK
+        ui.buttons
     } else {
         PET_BUTTONS
     };
@@ -4414,7 +4522,14 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         let mut state = LabelState::new(*label, 16.0);
         state.color = [255, 255, 255, 255];
         server.set_text(item, &state);
-        button_labels.push(item);
+        // The Latin fallback's X is narrower than a full-width CJK cell.
+        // Resolve once, not on every animation frame.
+        let advance = dialogue_font
+            .as_ref()
+            .and_then(|fonts| fonts.glyph(label.chars().next()?))
+            .and_then(|(face, id)| face.advance(id, state.font_size).ok())
+            .unwrap_or(16.0);
+        button_labels.push((item, ((PET_BUTTON_WIDTH - advance) * 0.5).round()));
     }
     let tip_label = tip_background.map(|background| {
         let label = server.create_item(RenderAssetKey::NIL);
@@ -4424,12 +4539,13 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         label
     });
     let tips = std::array::from_fn::<_, { PET_BUTTONS.len() }, _>(|index| {
-        let cjk = TIPS_CJK[index];
+        let localized = ui.tips[index];
         let message = if dialogue_font.as_ref().is_some_and(|font| {
-            cjk.chars()
-                .all(|ch| ch == ' ' || font.glyph_index(ch).is_some())
+            localized
+                .chars()
+                .all(|ch| ch == ' ' || font.glyph(ch).is_some())
         }) {
-            cjk
+            localized
         } else {
             TIPS_ASCII[index]
         };
@@ -4439,8 +4555,8 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 message
                     .chars()
                     .map(|ch| {
-                        font.glyph_index(ch)
-                            .and_then(|id| font.advance(id, TIP_FONT_SIZE).ok())
+                        font.glyph(ch)
+                            .and_then(|(face, id)| face.advance(id, TIP_FONT_SIZE).ok())
                             .unwrap_or(TIP_FONT_SIZE)
                     })
                     .sum()
@@ -4514,6 +4630,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
     let animation_origin = clock.anchor;
     let mut no_blink = tray_flag("YOUZIPET_NO_BLINK");
     let mut no_sway = tray_flag("YOUZIPET_NO_SWAY");
+    let home_idle = app && std::env::var("YOUZIPET_IDLE").as_deref() == Ok("home");
     let mut mirror = tray_flag("YOUZIPET_MIRROR");
     let mut power_saver = tray_flag("YOUZIPET_POWER_SAVER");
     let mut next_frame = Instant::now();
@@ -4528,6 +4645,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut lift_position = (0.0f32, 0.0f32);
     let mut lift_bank = LiftBank::default();
     let mut selected_motion = MotionSelection::default();
+    let mut presented_dance = "none";
     let mut mood_until = None::<Instant>;
     let mut face_capture = None::<crate::face_capture::FaceCapture>;
     let mut face_tracker = crate::tracker_process::TrackerProcess::default();
@@ -4603,7 +4721,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 Ok(None) => Some(now + Duration::from_millis(250)),
                 Ok(Some(status)) => {
                     eprintln!("OpenSeeFace helper exited ({status}); still listening on UDP 7901");
-                    dialogue.say("面捕助手已退出，仍在监听 UDP 7901", now);
+                    dialogue.say(ui.tracker_exit, now);
                     repaint = true;
                     None
                 }
@@ -4704,7 +4822,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                             let squash_age = squash_started.map_or(-1.0, |(start, _)| {
                                 time.saturating_sub(start).as_secs_f64()
                             });
-                            eprintln!("YouZiPet perf: animation frames={index} paused={} slow={} time={:.6} dance={dance:.6} squash_age={squash_age:.6}",
+                            eprintln!("YouZiPet perf: animation frames={index} paused={} slow={} time={:.6} dance={dance:.6} squash_age={squash_age:.6} presented_dance={presented_dance}",
                                 clock.paused, clock.slow, time.as_secs_f64());
                         }
                         "pause-animation" | "resume-animation" => {
@@ -5045,7 +5163,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default()
                 .as_nanos() as u64;
             let roll = entropy ^ index.wrapping_mul(0x9e3779b97f4a7c15);
-            if let Some(line) = brain.maybe_idle_chat(roll) {
+            if let Some(line) = brain.maybe_idle_chat(roll, ui) {
                 dialogue.say(line, now);
                 repaint = true;
             }
@@ -5056,7 +5174,9 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             mood_until = None;
         }
         let sampled_motion = selected_motion;
-        let dance_phase = selected_motion.phase(motion_time);
+        let dance_phase = selected_motion
+            .started
+            .map(|start| motion_time.saturating_sub(start));
         let dance_index = selected_motion.index;
         let still_pose = selected_motion.still;
         let dancing = dance_phase.is_some();
@@ -5084,20 +5204,25 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         let animated =
             !idle_pose || interaction_active || (idle_blink_active && !has_idle_blink_sheet);
         let draw_due = frame_due(now, next_frame, repaint, animated);
-        let motion_t = if dancing {
-            dance_phase.unwrap_or_default()
+        let elapsed = if let Some(phase) = dance_phase {
+            phase
         } else if static_pose || no_sway || still_pose {
-            0.0
+            Duration::ZERO
         } else {
-            t as f32
+            motion_time
         };
+        let motion_t = elapsed.as_secs_f32();
         let dance = if dancing {
-            Some(crate::motion::sample(
+            Some(crate::motion::sample_at(
                 crate::motion::MOTIONS[dance_index],
-                motion_t,
+                elapsed,
             ))
         } else if !still_pose && !static_pose && !no_sway {
-            Some(crate::motion::sample("breath", motion_t))
+            Some(if home_idle {
+                crate::motion::home_pose(elapsed)
+            } else {
+                crate::motion::sample_at("breath", elapsed)
+            })
         } else {
             None
         };
@@ -5392,7 +5517,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                         selected_motion.on_button(button, motion_time);
                         match button {
                             0 => {
-                                dialogue.say(crate::brain::Brain::on_dress(roll), now);
+                                dialogue.say(crate::brain::Brain::on_dress(roll, ui), now);
                                 if let (Some(checkout), Some(launcher)) = (&checkout, &launcher) {
                                     use std::io::Write;
                                     prewarm_at = None;
@@ -5421,12 +5546,12 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                             break;
                                         }
                                         Err(error) => {
-                                            dialogue.say("换装窗口启动失败", now);
+                                            dialogue.say(ui.dress_failed, now);
                                             eprintln!("cannot launch wardrobe: {error}");
                                         }
                                     }
                                 } else {
-                                    dialogue.say("换装路径未配置", now);
+                                    dialogue.say(ui.dress_missing, now);
                                     eprintln!(
                                         "wardrobe requires YOUZIPET_CHECKOUT and YOUZIPET_LAUNCHER"
                                     );
@@ -5436,14 +5561,14 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                 let until = now + Duration::from_millis(1600);
                                 mood_until = Some(until);
                                 expressions.react(ExpressionLook(Eyes::Smile, Mouth::Open), until);
-                                dialogue.say(brain.on_feed(roll), now);
+                                dialogue.say(brain.on_feed(roll, ui), now);
                                 squash_started =
                                     Some((motion_time, InteractionSquash::Rebound(0.7)));
                                 hearts.spawn(now, heart_origin(heart_canvas, heart_anchor, roll));
                             }
                             2 => {
                                 mood_until = None;
-                                dialogue.say(brain.on_dance(), now);
+                                dialogue.say(brain.on_dance(ui), now);
                             }
                             3 => {
                                 mood_until = None;
@@ -5514,7 +5639,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                             let until = now + Duration::from_millis(2500);
                             mood_until = Some(until);
                             expressions.react(ExpressionLook(Eyes::Smile, Mouth::Open), until);
-                            dialogue.say(brain.on_pat(roll), now);
+                            dialogue.say(brain.on_pat(roll, ui), now);
                             hearts.spawn(now, heart_origin(heart_canvas, heart_anchor, roll));
                         }
                         repaint = true;
@@ -5545,15 +5670,15 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                     ExpressionLook(Eyes::Smile, Mouth::Open),
                                     now + Duration::from_millis(1400),
                                 );
-                                dialogue.say(brain.on_pat(roll), now);
+                                dialogue.say(brain.on_pat(roll, ui), now);
                                 squash_started = Some((motion_time, InteractionSquash::Pet));
                             }
                             HeadPetRelease::Satisfied => {
-                                dialogue.say("呼噜呼噜……好舒服", now);
+                                dialogue.say(ui.purr, now);
                                 squash_started = Some((motion_time, InteractionSquash::Pet));
                             }
                             HeadPetRelease::More => {
-                                dialogue.say("再摸一会儿嘛", now);
+                                dialogue.say(ui.more, now);
                                 squash_started = Some((motion_time, InteractionSquash::Pet));
                             }
                         },
@@ -5568,7 +5693,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                                 .unwrap_or_default()
                                 .as_nanos() as u64
                                 ^ index;
-                            if let Some(line) = brain.on_drop(roll) {
+                            if let Some(line) = brain.on_drop(roll, ui) {
                                 dialogue.say(line, now);
                             }
                         }
@@ -5614,13 +5739,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                     .count()
             );
         }
-        let visible_dialogue = dialogue.visible(now, show_bubble, app).map(|line| {
-            if app && dialogue_font.is_none() && !line.is_ascii() {
-                "..."
-            } else {
-                line
-            }
-        });
+        let visible_dialogue = dialogue.visible(now, show_bubble, app, ui.hello);
         if visible_dialogue != shown_dialogue {
             for item in [bubble, tail, text] {
                 server.set_visible(item, visible_dialogue.is_some());
@@ -5663,19 +5782,27 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
         next_frame = now + Duration::from_millis(if power_saver { 67 } else { 16 });
         if visible_dialogue.is_some() {
             let [width, height] = DIALOGUE_SIZE;
+            let scale_x = if app {
+                dialogue_scale(dialogue_advance)
+            } else {
+                1.0
+            };
             let (x, y, label_x, label_y) = if app {
                 let anchor = interaction_bounds.map_or(Vec2::new(144.0, 76.0), |bounds| {
                     Vec2::new(bounds.head_center_x(), bounds.head[1])
                 });
                 let (x, y) = dialogue_position(heart_canvas.apply(anchor), w as f32);
-                let advance = dialogue_advance;
+                let advance = dialogue_advance * scale_x;
                 (x, y, x + (width - advance).max(0.0) * 0.5, y + 14.0)
             } else {
                 (ox + 52.0, oy + 5.0, ox + 69.0, oy + 22.0)
             };
             server.set_transform(bubble, sprite_rect(x, y, width, height));
             server.set_transform(tail, sprite_rect(x + 82.0, y + 43.0, 20.0, 12.0));
-            server.set_transform(text, Affine2::translation(label_x, label_y));
+            server.set_transform(
+                text,
+                Affine2::translation(label_x, label_y).mul(&Affine2::scale(scale_x, 1.0)),
+            );
         }
         if !using_local {
             server.set_transform(
@@ -5691,7 +5818,9 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
                 server.set_transform(item, character.mul(&sprite_rect(x, y, w, h)));
             }
         }
-        for (index, (&button, &label)) in button_items.iter().zip(&button_labels).enumerate() {
+        for (index, (&button, &(label, inset))) in
+            button_items.iter().zip(&button_labels).enumerate()
+        {
             let (x, y) = pet_button_position(index, app, w as f32, h as f32);
             let (x, y) = if app { (x, y) } else { (ox + x, oy + y) };
             server.set_transform(
@@ -5700,10 +5829,7 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             );
             server.set_transform(
                 label,
-                Affine2::translation(
-                    x + (PET_BUTTON_WIDTH - 16.0) * 0.5,
-                    y + (PET_BUTTON_HEIGHT - 16.0) * 0.5,
-                ),
+                Affine2::translation(x + inset, y + (PET_BUTTON_HEIGHT - 16.0) * 0.5),
             );
         }
         if let (Some(index), Some(background), Some(label)) =
@@ -5784,6 +5910,13 @@ pub fn run(app: bool) -> Result<(), Box<dyn std::error::Error>> {
             {
                 // Buttons are handled after pose sampling. A frozen selection needs
                 // one more frame to present the new dance or standing pose.
+                if perf {
+                    presented_dance = if sampled_motion.started.is_some() {
+                        crate::motion::MOTIONS[sampled_motion.index]
+                    } else {
+                        "none"
+                    };
+                }
                 repaint = sampled_motion != selected_motion || sampled_squash != squash_started;
                 if outfit_pending_present {
                     wardrobe_stamp("presented");

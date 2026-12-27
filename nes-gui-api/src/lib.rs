@@ -71,6 +71,19 @@ impl GuiContext {
             time_seconds: 0.0,
         }
     }
+
+    /// Sanitize caller-provided fields before any backend sees the window.
+    /// Invalid metrics have no previous value at startup: use an empty viewport and 1x DPI.
+    pub fn normalized_for_host(self) -> Self {
+        let mut context = Self::new(self.window_id, Rect::default(), 1.0);
+        context.update_window_metrics(self.viewport, self.dpi_scale);
+        context.frame_index = self.frame_index;
+        if self.time_seconds.is_finite() && self.time_seconds >= 0.0 {
+            context.time_seconds = self.time_seconds;
+        }
+        context
+    }
+
     pub fn next_frame(&mut self, delta_seconds: f32) {
         self.frame_index = self.frame_index.saturating_add(1);
         let delta_seconds = if delta_seconds.is_finite() {
@@ -168,6 +181,18 @@ pub struct GuiInputResponse {
 }
 
 impl GuiInputResponse {
+    /// Only consumption of the current event's category stops propagation.
+    pub fn consumes(self, input: &GuiInput) -> bool {
+        match input {
+            GuiInput::PointerMoved { .. }
+            | GuiInput::PointerButton { .. }
+            | GuiInput::Scroll { .. } => self.consumed_pointer,
+            GuiInput::Keyboard { .. } | GuiInput::TextInput { .. } => self.consumed_keyboard,
+            // Focus changes affect both navigation and pointer focus; either category
+            // consuming the transition should prevent lower layers from duplicating it.
+            GuiInput::FocusChanged { .. } => self.consumed_pointer || self.consumed_keyboard,
+        }
+    }
     pub const NONE: Self = Self {
         consumed_pointer: false,
         consumed_keyboard: false,
@@ -339,7 +364,7 @@ impl<B: GuiBackend> GuiHost<B> {
     pub fn new(backend: B, context: GuiContext) -> Self {
         Self {
             backend,
-            context,
+            context: context.normalized_for_host(),
             initialized: false,
         }
     }
@@ -638,6 +663,22 @@ mod tests {
         assert_eq!(host.shutdown(), Err(GuiError::BackendFailure));
         assert_eq!(host.backend().shutdowns, 1);
         assert_eq!(host.shutdown(), Err(GuiError::NotInitialized));
+    }
+
+    #[test]
+    fn host_repairs_invalid_initial_context_before_initialize() {
+        let mut context = GuiContext::new(WindowId(7), Rect::new(0.0, 0.0, -1.0, 5.0), f32::NAN);
+        context.time_seconds = -1.0;
+        context.frame_index = 9;
+        let mut gui = GuiHost::new(Probe::default(), context);
+        assert_eq!(gui.context().viewport, Rect::default());
+        assert_eq!(gui.context().dpi_scale, 1.0);
+        assert_eq!(gui.context().time_seconds, 0.0);
+        assert_eq!(gui.context().window_id, WindowId(7));
+        assert_eq!(gui.context().frame_index, 9);
+        gui.initialize().unwrap();
+        gui.frame(0.25).unwrap();
+        assert_eq!(gui.context().time_seconds, 0.25);
     }
 
     #[test]

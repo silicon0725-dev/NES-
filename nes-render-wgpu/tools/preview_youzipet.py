@@ -823,12 +823,7 @@ def _gradient_parameters(setting, palettes):
     return start, end, gradient_direction(setting)
 
 
-def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
-    """Apply Android's outfit-wide hair gradient to native source pixels."""
-    setting = _hair_gradient_setting(item, appearance)
-    if setting is None:
-        return None
-    start, end, direction = _gradient_parameters(setting, palettes)
+def _selected_hair_sprites(appearance, catalog):
     selected_ids = set()
     for category in ('front', 'back', 'ponytail', 'tuft', 'sideHair'):
         value = appearance.get('selected', {}).get(category, '')
@@ -836,8 +831,16 @@ def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
             selected_ids.update(entry for entry in value if entry)
         elif isinstance(value, str) and value:
             selected_ids.add(value)
-    selected_sprites = [entry for entry in catalog['sprites']
-                        if entry.get('itemId') in selected_ids]
+    return (entry for entry in catalog['sprites'] if entry.get('itemId') in selected_ids)
+
+
+def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
+    """Apply Android's outfit-wide hair gradient to native source pixels."""
+    setting = _hair_gradient_setting(item, appearance)
+    if setting is None:
+        return None
+    start, end, direction = _gradient_parameters(setting, palettes)
+    selected_sprites = list(_selected_hair_sprites(appearance, catalog))
     if not selected_sprites:
         return None
     left = min(entry['x'] for entry in selected_sprites)
@@ -865,6 +868,8 @@ def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
         scale = float(sprite.get('h', height)) / max(1, height)
     pixels = bytearray(image.tobytes())
     words = memoryview(pixels).cast('I')
+    previous_t = None
+    shaded = {}
     for line in range(count):
         t = (origin + line * scale - start_at) / span
         if direction == 'tips':
@@ -872,8 +877,12 @@ def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
         t = max(0.0, min(1.0, t))
         if (t == 0 and start is None) or (t == 1 and end is None):
             continue
+        # In tips mode all rows through 55% of the outfit's hair height
+        # share the start color. Drop the table as soon as the blend changes.
+        if t != previous_t:
+            shaded.clear()
+            previous_t = t
         t = t * t * (3.0 - 2.0 * t)
-        shaded = {}
         begin = line * stride
         for index in range(begin, begin + length * step, step):
             offset = index * 4
@@ -893,8 +902,9 @@ def _hair_gradient_rgba(image, sprite, item, appearance, palettes, catalog):
                 second = (source * 0.08 + (end[channel] + shade) * 0.92
                           if end is not None else source)
                 pixels[offset + channel] = max(0, min(255, round(first * (1 - t) + second * t)))
-            if len(shaded) < 4096:
-                shaded[original] = words[index]
+            if len(shaded) >= 4096:
+                shaded.clear()
+            shaded[original] = words[index]
     return Image.frombytes('RGBA', image.size, bytes(pixels))
 
 
@@ -982,6 +992,15 @@ def normalize_appearance_parts(data, *, catalog=None):
         if not isinstance(key, str):
             data['selected'][category] = selected_ids(category, key)
     selected = data['selected']
+    # Android normalize() keeps top accessories, unlike manually selecting a
+    # dress. Never discard separates for a missing dress in a partial pack.
+    dress = selected.get('dress')
+    if catalog is not None and dress and (selected.get('top') or selected.get('bottom')):
+        group = next((g for g in catalog.get('groups', ()) if g['key'] == 'dress'), None)
+        if (group is None or dress in group['ids']) and any(
+                item['id'] == dress and item.get('category') == 'dress' and not item.get('skin')
+                for item in catalog['items']):
+            selected.update(top='', bottom='')
     # Android migrateHeadwearInput moved the short wig out of the back-hair slot.
     wig = 'p57_007'
     if selected.get('back') == wig:
@@ -1006,20 +1025,29 @@ def normalize_appearance_parts(data, *, catalog=None):
 
 
 def parse_appearance(payload, name, *, catalog=None):
-    data = json.loads(payload.decode('utf-8-sig'))
+    try:
+        data = json.loads(payload.decode('utf-8-sig'))
+    except RecursionError as exc:
+        raise ValueError('appearance nesting is too deep') from exc
     if not isinstance(data, dict) or not isinstance(data.get('selected'), dict):
         raise ValueError('appearance must contain a selected object')
     colors = data.get('colors', {})
     if not isinstance(colors, dict):
         raise ValueError('appearance colors must be an object')
     normalize_appearance_parts(data, catalog=catalog)
-    appearance = {'name': name, 'selected': data['selected'], 'colors': colors}
+    appearance = {'selected': data['selected'], 'colors': colors}
     for key in _OPTIONAL_APPEARANCE_FIELDS:
         if key in data:
             appearance[key] = data[key]
     if 'layerOrder' in data:
         appearance['layerOrder'] = data['layerOrder']
-    return appearance
+    # Validate only retained fields. JSON decoding accepts lone surrogates and
+    # nonfinite numbers that the UTF-8 save format cannot represent.
+    try:
+        json.dumps(appearance, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except RecursionError as exc:
+        raise ValueError('appearance nesting is too deep') from exc
+    return {'name': name, **appearance}
 
 
 def layer_order_ids(appearance):
@@ -1070,8 +1098,10 @@ def _mouth_variant(item, fang, appearance):
 def _foreground_rank(catalog, sprites):
     """Android compresses foreground ranks before adding tiny hair detail offsets."""
     def item_order(item):
+        if 'order' in item:
+            return float(item['order'])
         first = next(iter(item.get('sprites', ())), None)
-        return float(item.get('order', sprites.get(first, {}).get('order', 0)))
+        return float(sprites.get(first, {}).get('order', 0))
 
     count = catalog.get('sourceLayerCount')
     start = min((item_order(it) for it in catalog['items'] if it['category'] == 'sideHair'),
@@ -1087,33 +1117,32 @@ def _foreground_rank(catalog, sprites):
 
 def _equipped_items(catalog, appearance):
     selected = appearance['selected']
-    equipped = Counter(catalog['skinIds'])
+    # Old saves may reference the same ID from multiple slots. Composite
+    # each catalog item once, retaining its sprites and catalog draw order.
+    equipped = set(catalog['skinIds'])
     for key, value in selected.items():
         if key != 'skin':
             equipped.update(selected_ids(key, value))
-    return [item for item in catalog['items'] for _ in range(equipped[item['id']])]
+    return [item for item in catalog['items'] if item['id'] in equipped]
 
 
 def _default_rank(catalog, appearance, sprites, items, rank, item_order, anchors):
     selected = appearance['selected']
-    dress = next((item for item in catalog['items'] if item['id'] == selected.get('dress')), None)
+    dress_id = selected.get('dress')
+    dress = next((item for item in items if item['id'] == dress_id), None) if dress_id else None
     first_dress_sprite = sprites.get(dress['sprites'][0]) if dress and dress['sprites'] else None
     dress_order = float(first_dress_sprite.get('order', 0)) if first_dress_sprite else -1
     eyes = next((item for item in items if item['category'] == 'eyes'), {})
-    eye_top = max((rank(item_order(it)) for it in catalog['items'] if it['category'] == 'eyes'), default=0)
-    # Include unselected hairstyles and every sprite of multi-part bangs.
-    front_top = max((rank(float(sprites[key].get('order', 0))) for it in catalog['items']
-                     if it['category'] == 'front' for key in it['sprites'] if key in sprites),
-                    default=float('-inf'))
-    head_top = max((rank(item_order(it)) for it in catalog['items'] if it['category'] == 'headwear'),
-                   default=float('-inf')) + 1
+    # Compute each catalog-wide anchor only if a sprite or manual slot uses it.
+    eye_top = front_top = head_top = None
     top = next((it for it in items if it['id'] == selected.get('top')), None)
     candidates = items + anchors
     if any(it['category'] == 'topAcc' for it in candidates):
         bows = {it['id'] for it in catalog['items'] if it['category'] == 'topAcc'
                 and (it['id'] == 'n062' or re.search('蝴蝶.*结|领结', it.get('label') or ''))}
-        dress_floor = min((item_order(it) for it in catalog['items'] if it['category'] == 'dress'),
-                          default=float('inf'))
+        if dress:
+            dress_floor = min((item_order(it) for it in catalog['items'] if it['category'] == 'dress'),
+                              default=float('inf'))
         bow_front = None
     # Android uses every garment sprite, including unselected multi-sheet outfits.
     # Legacy catalogs without a PSD layer count retain their original dress-relative order.
@@ -1123,7 +1152,7 @@ def _default_rank(catalog, appearance, sprites, items, rank, item_order, anchors
                          if it['category'] in ('top', 'dress') for sid in it['sprites'] if sid in sprites]
 
     def default(item, raw):
-        nonlocal bow_front
+        nonlocal bow_front, eye_top, front_top, head_top
         base = item.get('sourceTemplate') or item['id']
         cape_anchor = None
         if item.get('rearCape') or base == 'u171_cape':
@@ -1157,11 +1186,21 @@ def _default_rank(catalog, appearance, sprites, items, rank, item_order, anchors
             offset = {'p66_071': .05, 'p66_072': .051}.get(base, .10 + (raw % 1) * .001)
             order = 2 * (rank(item_order(eyes)) + offset)
         elif item['category'] == 'eyeHighlight':
+            if eye_top is None:
+                eye_top = max((rank(item_order(it)) for it in catalog['items']
+                               if it['category'] == 'eyes'), default=0)
             order = max(order, 2 * eye_top + .5) + (raw % 1) * .002
         elif item['category'] in ('streak', 'hairHighlight'):
+            if front_top is None:
+                front_top = max((rank(float(sprites[sid].get('order', 0)))
+                                 for it in catalog['items'] if it['category'] == 'front'
+                                 for sid in it['sprites'] if sid in sprites), default=float('-inf'))
             offset = .00002 if item['category'] == 'hairHighlight' else .00001
             order = max(order, 2 * (front_top + offset + raw * .00000001))
         elif item['category'] == 'tuft':
+            if head_top is None:
+                head_top = max((rank(item_order(it)) for it in catalog['items']
+                                if it['category'] == 'headwear'), default=float('-inf')) + 1
             order = max(order, 2 * head_top + order * .0001)
         elif item['category'] == 'sleeves':
             if dress_order >= 0:
@@ -1294,6 +1333,10 @@ def _ranked_layers(catalog, appearance, *, inspecting=False, expression_items=No
                 continue
             if item['category'] == 'eyeHighlight' and closed:
                 continue
+            # Android skips drawing a paired ponytail with both sides hidden.
+            # Keep its editor slot and rank anchors, but avoid decoding its sheets.
+            if item['category'] == 'ponytail' and paired_tail(item) and not any(tail_sides(appearance, item['id'])):
+                continue
         for key in item['sprites']:
             sprite = sprites[key]
             raw = item_order(item) if inspecting else float(sprite.get('order', 0))
@@ -1335,6 +1378,15 @@ def skin_linked(item, appearance):
     return override if isinstance(override, bool) else bool(item.get('skinLinked'))
 
 
+def skin_overrides_dye(item, appearance):
+    """Explicit Android skin settings override dyes, including original tone 0."""
+    if not skin_linked(item, appearance):
+        return False
+    links = appearance.get('skinLinks')
+    return ('skinTone' in appearance or 'customSkinColor' in appearance
+            or (isinstance(links, dict) and links.get(item.get('id')) is True))
+
+
 def skin_rgba(image, color, *, body, reference=None):
     """Android skinImage: preserve half the RGB difference from the opaque mode."""
     if reference is None:
@@ -1359,6 +1411,11 @@ def render_sprite_rgba(sprite, item, appearance, catalog, tint, front_color,
     """
     item_id = item.get('id', sprite.get('itemId'))
 
+    def scaled_source():
+        if load_scaled is not None:
+            return load_scaled(source, size)
+        return resize_rgba(load_native(source), size)
+
     def dyed(kind, parameters, paint):
         if share_dye is None:
             return paint()
@@ -1369,7 +1426,7 @@ def render_sprite_rgba(sprite, item, appearance, catalog, tint, front_color,
                geometry, tuple(parameters))
         return share_dye(source, key, paint)
 
-    if skin_linked(item, appearance):
+    if skin_overrides_dye(item, appearance):
         tone, custom, _ = skin_settings(appearance)
         color = appearance_rgb(custom or tone, catalog.get('skinPalettes', []))
         if color is not None:
@@ -1384,14 +1441,9 @@ def render_sprite_rgba(sprite, item, appearance, catalog, tint, front_color,
             return resize_rgba(dyed('skin', color, paint_skin), size)
         # Explicit Android original skin suppresses category dyes. Legacy NES
         # outfits without tone fields retain their colors.skin multiplier.
-        links = appearance.get('skinLinks')
-        if ('skinTone' in appearance or 'customSkinColor' in appearance
-                or (isinstance(links, dict) and links.get(item_id) is True)):
-            if load_scaled is not None:
-                return load_scaled(source, size)
-            return resize_rgba(load_native(source), size)
+        return scaled_source()
     if item_id == 'l53' or item.get('fixedColor') is True:
-        return resize_rgba(load_native(source), size)
+        return scaled_source()
 
     palettes = catalog['palettes']
     item_color = _item_color_index(item, appearance, palettes)
@@ -1404,12 +1456,21 @@ def render_sprite_rgba(sprite, item, appearance, catalog, tint, front_color,
         return resize_rgba(dyed('linked', front_color, lambda: linked_side_rgba(
             load_native(source), front_color)), size)
     if item_color is not None:
-        colored = load_native(source) if item_color == 0 else dyed(
+        if item_color == 0:
+            return scaled_source()
+        colored = dyed(
             'item', (item_color,), lambda: _item_color_rgba(
                 load_native(source), sprite, item, item_color, palettes))
         return resize_rgba(colored, size)
 
-    if _hair_gradient_setting(item, appearance) is not None:
+    setting = _hair_gradient_setting(item, appearance)
+    if setting is not None:
+        # Android blends the original with itself at 0 → 0. A valid gradient
+        # still overrides the category tint; missing hair keeps the fallback.
+        if gradient_indices(setting, palettes) == (0, 0):
+            if next(_selected_hair_sprites(appearance, catalog), None) is not None:
+                return scaled_source()
+            return tint_rgba(scaled_source(), tint)
         gradient = dyed('gradient', (), lambda: _hair_gradient_rgba(
             load_native(source), sprite, item, appearance, palettes, catalog))
         if gradient is not None:
@@ -1428,9 +1489,7 @@ def render_sprite_rgba(sprite, item, appearance, catalog, tint, front_color,
         if item_id == FANG_ID:
             return resize_rgba(tint_fang(load_native(source), tint), size)
 
-    if load_scaled is not None:
-        return tint_rgba(load_scaled(source, size), tint)
-    return tint_rgba(resize_rgba(load_native(source), size), tint)
+    return tint_rgba(scaled_source(), tint)
 
 
 def write_outfit_bundle(root, catalog, preset, scratch, *, canceled=lambda: False,

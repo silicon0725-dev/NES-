@@ -314,8 +314,11 @@ fn invalid_wheel_does_not_poison_later_scrolls() {
     for (delta, expected) in [
         (1.0, None),
         (f32::NAN, None),
+        (f32::NEG_INFINITY, None),
         (-1.0, Some(18.0)),
         (f32::NAN, Some(18.0)),
+        (f32::INFINITY, Some(18.0)),
+        (f32::NEG_INFINITY, Some(18.0)),
         (-1.0, Some(20.0)),
         (2.0, Some(0.0)),
     ] {

@@ -110,6 +110,12 @@ pub(crate) struct GlyphAtlas {
 }
 
 impl GlyphAtlas {
+    /// Retry missing glyphs after adding a fallback. Empty slots (including
+    /// spaces) own no atlas area, so existing placements remain valid.
+    pub(crate) fn retry_empty_slots(&mut self) {
+        self.cache.retain(|_, slot| slot.w != 0 && slot.h != 0);
+    }
+
     /// 缓存查询（命中返回落位记录）。
     pub(crate) fn cached(&self, ch: char, size_px: i32) -> Option<GlyphSlot> {
         self.cache.get(&(ch, size_px)).copied()

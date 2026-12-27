@@ -15,6 +15,9 @@ pub(crate) struct TrackerProcess {
 
 #[cfg(target_os = "linux")]
 impl TrackerProcess {
+    // The face action is temporarily hidden. Keep the launcher covered by
+    // lifecycle tests without enabling a helper in normal desktop sessions.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(&mut self, program: &OsStr) -> io::Result<()> {
         self.spawn(Command::new(program))
     }

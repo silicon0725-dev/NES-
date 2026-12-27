@@ -30,7 +30,7 @@ pub struct GuiManager {
 impl GuiManager {
     pub fn new(context: GuiContext) -> Self {
         Self {
-            context,
+            context: context.normalized_for_host(),
             layers: Vec::new(),
             next_id: 1,
             initialized: false,
@@ -42,7 +42,7 @@ impl GuiManager {
         backend: B,
     ) -> Result<GuiLayerId, GuiError> {
         let id = GuiLayerId(self.next_id);
-        self.next_id = self
+        let next_id = self
             .next_id
             .checked_add(1)
             .ok_or(GuiError::LayerIdExhausted)?;
@@ -57,6 +57,7 @@ impl GuiManager {
             }
         }
         self.layers.push(layer);
+        self.next_id = next_id;
         Ok(id)
     }
 
@@ -75,8 +76,7 @@ impl GuiManager {
         if self.initialized {
             return Err(GuiError::AlreadyInitialized);
         }
-        let mut initialized = 0;
-        for layer in &mut self.layers {
+        for (initialized, layer) in self.layers.iter_mut().enumerate() {
             if let Err(error) = layer.backend.initialize(&self.context) {
                 let _ = layer.backend.shutdown();
                 for previous in self.layers[..initialized].iter_mut().rev() {
@@ -84,7 +84,6 @@ impl GuiManager {
                 }
                 return Err(error);
             }
-            initialized += 1;
         }
         self.initialized = true;
         Ok(())
@@ -99,7 +98,7 @@ impl GuiManager {
         for layer in self.layers.iter_mut().rev() {
             let response = layer.backend.handle_input(input)?;
             combined = combined.merge(response);
-            if Self::consumes_input(input, response) {
+            if response.consumes(input) {
                 return Ok(combined);
             }
         }
@@ -128,7 +127,12 @@ impl GuiManager {
             if layer_output.cursor.is_some() {
                 output.cursor = layer_output.cursor;
             }
-            output.primitives.extend(layer_output.primitives);
+            // Adopt the first drawing layer's allocation, not its cursor/redraw state.
+            if output.primitives.is_empty() {
+                output.primitives = layer_output.primitives;
+            } else {
+                output.primitives.extend(layer_output.primitives);
+            }
         }
         Ok(output)
     }
@@ -159,20 +163,6 @@ impl GuiManager {
     }
     pub fn is_initialized(&self) -> bool {
         self.initialized
-    }
-
-    fn consumes_input(input: &GuiInput, response: GuiInputResponse) -> bool {
-        match input {
-            GuiInput::PointerMoved { .. }
-            | GuiInput::PointerButton { .. }
-            | GuiInput::Scroll { .. } => response.consumed_pointer,
-            GuiInput::Keyboard { .. } | GuiInput::TextInput { .. } => response.consumed_keyboard,
-            // Focus changes affect both navigation and pointer focus; either category
-            // consuming the transition should prevent lower layers from duplicating it.
-            GuiInput::FocusChanged { .. } => {
-                response.consumed_pointer || response.consumed_keyboard
-            }
-        }
     }
 
     fn require_initialized(&self) -> Result<(), GuiError> {
@@ -210,6 +200,7 @@ mod tests {
         fail_initialize: bool,
         fail_shutdown: bool,
         invalid_render: bool,
+        prepared: Option<GuiRenderOutput>,
     }
     impl Probe {
         fn new(name: &'static str, consume: bool, calls: Rc<RefCell<Vec<&'static str>>>) -> Self {
@@ -221,6 +212,7 @@ mod tests {
                 fail_initialize: false,
                 fail_shutdown: false,
                 invalid_render: false,
+                prepared: None,
             }
         }
 
@@ -268,6 +260,9 @@ mod tests {
         }
         fn prepare_render(&mut self, _: &GuiContext) -> Result<GuiRenderOutput, GuiError> {
             self.calls.borrow_mut().push("prepare");
+            if let Some(output) = self.prepared.take() {
+                return Ok(output);
+            }
             Ok(GuiRenderOutput {
                 primitives: if self.invalid_render {
                     vec![GuiPrimitive::ClipPop]
@@ -482,6 +477,22 @@ mod tests {
     }
 
     #[test]
+    fn manager_repairs_invalid_initial_context_before_initialize() {
+        let mut context = GuiContext::new(WindowId(7), Rect::new(0.0, 0.0, -1.0, 5.0), f32::NAN);
+        context.time_seconds = f32::INFINITY;
+        context.frame_index = 9;
+        let mut gui = GuiManager::new(context);
+        assert_eq!(gui.context().viewport, Rect::default());
+        assert_eq!(gui.context().dpi_scale, 1.0);
+        assert_eq!(gui.context().time_seconds, 0.0);
+        assert_eq!(gui.context().window_id, WindowId(7));
+        assert_eq!(gui.context().frame_index, 9);
+        gui.initialize().unwrap();
+        gui.frame(0.25).unwrap();
+        assert_eq!(gui.context().time_seconds, 0.25);
+    }
+
+    #[test]
     fn manager_updates_metrics_without_accepting_invalid_dpi() {
         let mut manager = manager();
         manager.update_window_metrics(Rect::new(2.0, 3.0, 40.0, 50.0), 2.0);
@@ -489,6 +500,35 @@ mod tests {
         assert_eq!(manager.context().dpi_scale, 2.0);
         manager.update_window_metrics(Rect::default(), f32::INFINITY);
         assert_eq!(manager.context().dpi_scale, 2.0);
+    }
+
+    #[test]
+    fn frame_reuses_first_nonempty_buffer_without_losing_lower_layer_requests() {
+        let mut manager = manager();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut lower = Probe::new("lower", false, Rc::clone(&calls));
+        lower.prepared = Some(GuiRenderOutput {
+            request_redraw: true,
+            cursor: Some(Vec2::default()),
+            ..Default::default()
+        });
+        let mut upper = Probe::new("upper", false, calls);
+        let primitives = vec![
+            GuiPrimitive::ClipPush(Rect::new(0.0, 0.0, 1.0, 1.0)),
+            GuiPrimitive::ClipPop,
+        ];
+        let buffer = primitives.as_ptr();
+        upper.prepared = Some(GuiRenderOutput {
+            primitives,
+            ..Default::default()
+        });
+        manager.add_backend(lower).unwrap();
+        manager.add_backend(upper).unwrap();
+        manager.initialize().unwrap();
+        let output = manager.frame(0.016).unwrap();
+        assert!(output.request_redraw);
+        assert_eq!(output.cursor, Some(Vec2::default()));
+        assert_eq!(output.primitives.as_ptr(), buffer);
     }
 
     #[test]
@@ -537,6 +577,36 @@ mod tests {
             .unwrap();
         manager.initialize().unwrap();
         assert_eq!(manager.frame(0.01), Err(GuiError::BackendFailure));
+    }
+
+    #[test]
+    fn failed_dynamic_add_preserves_last_available_layer_id() {
+        let mut manager = manager();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        manager
+            .add_backend(Probe::new("base", false, Rc::clone(&calls)))
+            .unwrap();
+        manager.initialize().unwrap();
+        manager.next_id = u64::MAX - 1;
+        calls.borrow_mut().clear();
+        assert_eq!(
+            manager
+                .add_backend(Probe::new("failed", false, Rc::clone(&calls)).failing_initialize()),
+            Err(GuiError::BackendFailure)
+        );
+        assert_eq!(&*calls.borrow(), &["init", "shutdown"]);
+        assert_eq!(manager.frame(0.0).unwrap().primitives.len(), 1);
+        let id = manager
+            .add_backend(Probe::new("retry", false, Rc::clone(&calls)))
+            .unwrap();
+        assert_eq!(id.get(), u64::MAX - 1);
+        calls.borrow_mut().clear();
+        assert_eq!(
+            manager.add_backend(Probe::new("extra", false, Rc::clone(&calls))),
+            Err(GuiError::LayerIdExhausted)
+        );
+        assert!(calls.borrow().is_empty());
+        assert_eq!(manager.frame(0.0).unwrap().primitives.len(), 2);
     }
 
     #[test]

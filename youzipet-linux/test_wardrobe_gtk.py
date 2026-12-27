@@ -110,8 +110,7 @@ class WardrobeWindowTest(unittest.TestCase):
                     if isinstance(widget, (Gtk.Box, Gtk.ScrolledWindow, Gtk.Viewport, Gtk.Expander)):
                         widgets.extend(widget.get_children())
                 commit = next(w for w in widgets if w.get_style_context().has_class('commit'))
-                save = next(w for w in widgets if isinstance(w, Gtk.Button)
-                            and w.get_label() == '保存为启动装扮')
+                save = next(w for w in widgets if w.get_name() == 'wardrobe-save-default')
                 if window.get_mapped() and (not wait_ready or save.get_sensitive()):
                     controls = {w.get_name(): w for w in widgets}
                     if actions and actions[0](controls, commit, widgets):
@@ -784,6 +783,12 @@ class WardrobeWindowTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()), catalog)
 
     def test_hold_moves_until_pointer_leaves(self):
+        self.exercise_hold_move(False)
+
+    def test_hold_stops_on_preview_failure_and_allows_retry(self):
+        self.exercise_hold_move(True)
+
+    def exercise_hold_move(self, fail):
         from gi.repository import Gdk
         path = self.root / 'data/character_catalog.json'
         catalog = json.loads(path.read_text())
@@ -797,6 +802,7 @@ class WardrobeWindowTest(unittest.TestCase):
 
         def press(controls, commit, widgets):
             controls['wardrobe-category'].set_active_id('headwear')
+            controls['wardrobe-position-toggle'].set_active(True)
             button = controls['wardrobe-move-right']
             if not button.get_mapped():
                 return False
@@ -823,7 +829,35 @@ class WardrobeWindowTest(unittest.TestCase):
             commit.clicked()
             return True
 
-        self.assertTrue(self.exercise([press, leave, close], wait_ready=False))
+        prepare = wardrobe.prepare_preview_rig
+        failures = []
+
+        def reject_move(root, catalog, appearance, **kwargs):
+            offset = appearance.get('headwearOffsets', {}).get('hat', {})
+            if offset.get('x') and not failures:
+                failures.append(offset['x'])
+                raise OSError('move unavailable')
+            return prepare(root, catalog, appearance, **kwargs)
+
+        def failed(controls, commit, widgets):
+            if commit.get_label() != '重试预览':
+                return False
+            stopped.append(time.monotonic())
+            return True
+
+        def resume(controls, commit, widgets):
+            if time.monotonic() - stopped[0] < 0.25:
+                return False
+            self.assertEqual(commit.get_label(), '重试预览')
+            self.assertEqual(failures, [10])
+            controls['wardrobe-move-right'].clicked()
+            return True
+
+        if fail:
+            with patch.object(wardrobe, 'prepare_preview_rig', reject_move):
+                self.assertTrue(self.exercise([press, failed, resume, close], wait_ready=False))
+        else:
+            self.assertTrue(self.exercise([press, leave, close], wait_ready=False))
         self.assertEqual(json.loads(self.saved.read_text())['headwearOffsets']['hat']['x'], 20)
 
     def test_accessory_swatches_override_category_and_undo(self):
@@ -877,14 +911,23 @@ class WardrobeWindowTest(unittest.TestCase):
             link = controls['wardrobe-link-skin']
             controls['wardrobe-category'].set_active_id('humanEars')
             self.assertFalse(link.get_visible())
+            self.assertFalse(controls['wardrobe-color'].is_sensitive())
+            self.assertTrue(controls['wardrobe-skin'].is_sensitive())
+            self.assertEqual(controls['wardrobe-dye-caption'].get_text(), '随肤色一起变化')
+            controls['wardrobe-color'].get_children()[1].clicked()
             controls['wardrobe-category'].set_active_id('ears')
             focus = controls['wardrobe-accessory']
             focus.set_active_id('cat')
             self.assertFalse(link.get_visible())
+            self.assertTrue(controls['wardrobe-color'].is_sensitive())
             focus.set_active_id('pig')
             self.assertTrue(link.get_visible() and link.get_active())
+            self.assertFalse(controls['wardrobe-color'].is_sensitive())
+            self.assertTrue(controls['wardrobe-skin'].is_sensitive())
+            controls['wardrobe-color'].get_children()[1].clicked()
             link.clicked()
             self.assertFalse(link.get_active())
+            self.assertTrue(controls['wardrobe-color'].is_sensitive())
             return True
 
         def undo(controls, commit, widgets):
@@ -898,7 +941,88 @@ class WardrobeWindowTest(unittest.TestCase):
             return True
 
         self.assertTrue(self.exercise([toggle, undo, toggle, close]))
-        self.assertEqual(json.loads(self.saved.read_text())['skinLinks'], {'pig': False})
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['skinLinks'], {'pig': False})
+        self.assertNotIn('pig', saved.get('itemColors', {}))
+        self.assertEqual(saved['colors'], self.initial['colors'])
+
+    def test_missing_accessory_keeps_other_stack_targets_reachable(self):
+        self.check_unavailable_accessory('retired')
+
+    def test_wrong_category_accessory_cannot_recolor_stack(self):
+        self.check_unavailable_accessory('hair', 'faceAcc')
+
+    def check_unavailable_accessory(self, unavailable, key='headwear'):
+        path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(path.read_text())
+        catalog['groups'].append(dict(key=key, name='Hat', ids=['hat']))
+        catalog['items'].append(dict(id='hat', category=key, label='Hat', sprites=['hat']))
+        catalog['sprites'].append(dict(catalog['sprites'][0], id='hat', itemId='hat', order=2))
+        path.write_text(json.dumps(catalog))
+        self.initial['selected'][key] = [unavailable, 'hat']
+        self.trial.write_text(json.dumps(self.initial))
+
+        def select(c, commit, widgets):
+            c['wardrobe-category'].set_active_id(key)
+            targets = c['wardrobe-accessory']
+            toggle = c['wardrobe-position-toggle']
+            self.assertTrue(targets.set_active_id('hat'), list(row[1] for row in targets.get_model()))
+            self.assertTrue(toggle.get_mapped())
+            toggle.clicked()
+            self.assertTrue(c['wardrobe-move-right'].get_mapped())
+            self.assertTrue(targets.set_active_id(unavailable))
+            self.assertTrue(targets.get_mapped())
+            self.assertFalse(toggle.get_mapped())
+            self.assertFalse(c['wardrobe-move-right'].get_mapped())
+            self.assertFalse(toggle.get_active())
+            for name in ('wardrobe-color', 'wardrobe-free-color', 'wardrobe-favorites'):
+                self.assertFalse(c[name].is_sensitive())
+            self.assertTrue(c['wardrobe-skin'].is_sensitive())
+            c['wardrobe-color'].get_children()[1].clicked()
+            self.assertFalse(c['wardrobe-undo'].get_sensitive())
+            self.assertTrue(targets.set_active_id('hat'))
+            self.assertTrue(c['wardrobe-color'].is_sensitive())
+            self.assertTrue(c['wardrobe-free-color'].is_sensitive())
+            self.assertTrue(toggle.get_mapped())
+            self.assertFalse(toggle.get_active())
+            commit.get_toplevel().destroy()
+            return True
+
+        self.exercise([select])
+
+    def test_fixed_accessory_can_move_without_recoloring_its_stack(self):
+        path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(path.read_text())
+        catalog['groups'].append(dict(key='headwear', name='Hat', ids=['pin', 'hat']))
+        for order, name in enumerate(('pin', 'hat'), 2):
+            catalog['items'].append(dict(id=name, category='headwear', label=name,
+                                         sprites=[name], fixedColor=name == 'pin'))
+            catalog['sprites'].append(dict(catalog['sprites'][0], id=name, itemId=name, order=order))
+        path.write_text(json.dumps(catalog))
+        self.initial['selected']['headwear'] = ['pin', 'hat']
+        self.trial.write_text(json.dumps(self.initial))
+
+        def edit(c, commit, widgets):
+            c['wardrobe-category'].set_active_id('headwear')
+            targets = c['wardrobe-accessory']
+            self.assertTrue(targets.set_active_id('pin'))
+            c['wardrobe-color'].get_children()[1].clicked()
+            self.assertFalse(c['wardrobe-color'].is_sensitive())
+            self.assertFalse(c['wardrobe-free-color'].is_sensitive())
+            self.assertEqual(c['wardrobe-dye-caption'].get_text(), '固定颜色')
+            c['wardrobe-position-toggle'].clicked()
+            c['wardrobe-move-right'].clicked()
+            self.assertTrue(targets.set_active_id('hat'))
+            self.assertTrue(c['wardrobe-color'].is_sensitive())
+            c['wardrobe-color'].get_children()[1].clicked()
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([edit]))
+        saved = json.loads(self.saved.read_text())
+        self.assertEqual(saved['colors'], self.initial['colors'])
+        self.assertEqual(saved['itemColors'], {'hat': 1})
+        self.assertEqual(saved['headwearOffsets']['pin']['x'], 10)
 
     def test_stacked_accessories_can_be_toggled_and_individually_dyed(self):
         path = self.root / 'data/character_catalog.json'
@@ -924,15 +1048,41 @@ class WardrobeWindowTest(unittest.TestCase):
                        if child.get_child().get_accessible().get_name() == 'Bow')
             bow.clicked()
             self.assertEqual(controls['wardrobe-accessory'].get_active_id(), 'bow')
+            model = controls['wardrobe-accessory'].get_model()
+            self.assertEqual(len(model), 2)
+            changes = []
+            for signal in ('row-deleted', 'row-inserted'):
+                model.connect(signal, lambda *args, event=signal: changes.append(event))
+            caption = controls['wardrobe-dye-caption']
+            self.assertEqual(caption.get_text(), 'Bow的颜色')
+            self.assertEqual(controls['wardrobe-color'].get_accessible().get_name(), 'Bow的颜色')
+            toggle = controls['wardrobe-position-toggle']
+            self.assertTrue(toggle.get_mapped())
+            self.assertFalse(controls['wardrobe-move-right'].get_mapped())
+            toggle.clicked()
+            self.assertTrue(controls['wardrobe-move-right'].get_mapped())
             controls['wardrobe-move-right'].clicked()
             controls['wardrobe-move-up'].clicked()
             controls['wardrobe-flip'].clicked()
             controls['wardrobe-rotation'].set_value(45)
             controls['wardrobe-accessory'].set_active_id('hat')
+            self.assertTrue(toggle.get_active())
+            self.assertEqual(caption.get_text(), 'Hat的颜色')
+            self.assertEqual(caption.get_tooltip_text(), 'Hat的颜色')
             self.assertFalse(controls['wardrobe-flip'].get_active())
             self.assertEqual(controls['wardrobe-rotation'].get_value(), 0)
             controls['wardrobe-move-left'].clicked()
             controls['wardrobe-move-reset'].clicked()
+            self.assertEqual(len(changes), 0)
+            controls['wardrobe-category'].set_active(0)
+            self.assertEqual(len(model), 0)
+            self.assertFalse(toggle.get_active())
+            self.assertEqual(caption.get_text(), '染色')
+            self.assertIsNone(caption.get_tooltip_text())
+            controls['wardrobe-category'].set_active_id('headwear')
+            self.assertEqual(len(model), 2)
+            self.assertFalse(controls['wardrobe-move-right'].get_mapped())
+            controls['wardrobe-accessory'].set_active_id('hat')
             controls['wardrobe-color'].get_children()[1].clicked()
             return True
 
@@ -946,7 +1096,9 @@ class WardrobeWindowTest(unittest.TestCase):
             commit.clicked()
             return True
 
-        self.assertTrue(self.exercise([stack_and_dye, undo, redo]))
+        with patch.object(wardrobe, 'wearable_ids', wraps=wardrobe.wearable_ids) as scan:
+            self.assertTrue(self.exercise([stack_and_dye, undo, redo]))
+        self.assertEqual(sum(call.args[0]['key'] == 'headwear' for call in scan.call_args_list), 1)
         saved = json.loads(self.saved.read_text())
         self.assertEqual(saved['selected']['headwear'], ['hat', 'bow'])
         self.assertEqual(saved['itemColors']['hat'], 1)
@@ -1082,16 +1234,25 @@ class WardrobeWindowTest(unittest.TestCase):
             nonlocal phase
             combo = controls['wardrobe-preset']
             if phase == 0:
+                save_slot = controls['wardrobe-preset-save']
+                self.assertFalse(save_slot.get_mapped())
                 controls['wardrobe-preset-manage'].set_active(True)
+                combo.set_active(0)
+                self.assertFalse(save_slot.get_sensitive())
+                self.assertIsNone(save_slot.get_tooltip_text())
                 combo.set_active(1)
                 phase = 1
                 return False
             if phase == 1:
                 if not commit.get_sensitive():
                     return False
+                self.assertTrue(controls['wardrobe-preset-save'].get_mapped())
+                self.assertEqual(controls['wardrobe-preset-save'].get_accessible().get_name(),
+                                 '保存当前搭配到Test')
                 controls['wardrobe-preset-save'].clicked()
                 saved = json.loads(slots_path.read_text())
                 self.assertEqual(saved[0]['name'], 'Test')
+                self.assertEqual(saved[0]['hint'], '我的搭配 · 随时再穿')
                 self.assertEqual(saved[0]['selected'], self.initial['selected'])
                 phase = 2
                 return False
@@ -1106,6 +1267,8 @@ class WardrobeWindowTest(unittest.TestCase):
                     save = dialog.get_widget_for_response(self.Gtk.ResponseType.ACCEPT)
                     entry.set_text('   ')
                     blank_enabled = save.get_sensitive()
+                    entry.set_text('\ufeff \u3000\ufeff')
+                    blank_enabled |= save.get_sensitive()
                     entry.set_text('新搭配' + '🌸' * 7)
                     dialog.response(self.Gtk.ResponseType.CANCEL if blank_enabled or not save.get_sensitive()
                                     else self.Gtk.ResponseType.ACCEPT)
@@ -1118,12 +1281,19 @@ class WardrobeWindowTest(unittest.TestCase):
             if phase == 3:
                 saved = json.loads(slots_path.read_text())
                 self.assertEqual(saved[0]['name'], '新搭配' + '🌸' * 6)
+                self.assertEqual(saved[0]['hint'], '我的搭配 · 随时再穿')
+                self.assertEqual(controls['wardrobe-preset-rename'].get_accessible().get_name(),
+                                 '改名' + saved[0]['name'])
+                self.assertEqual(controls['wardrobe-preset-reset'].get_tooltip_text(), '恢复Test默认搭配')
                 controls['wardrobe-preset-reset'].clicked()
                 phase = 4
                 return False
             saved = json.loads(slots_path.read_text())
             self.assertEqual(saved[0]['name'], 'Test')
+            self.assertNotEqual(saved[0].get('hint'), '我的搭配 · 随时再穿')
             self.assertEqual(saved[0]['selected'], self.initial['selected'])
+            controls['wardrobe-preset-manage'].set_active(False)
+            self.assertFalse(controls['wardrobe-preset-save'].get_mapped())
             commit.clicked()
             return True
 
@@ -1281,6 +1451,48 @@ class WardrobeWindowTest(unittest.TestCase):
         with patch.object(wardrobe, 'push_undo_snapshot', track):
             self.assertTrue(self.exercise([burst, undo, save]))
         self.assertEqual(json.loads(self.saved.read_text())['colors']['front'], '#3377cc')
+
+    def test_undo_after_failed_dye_skips_unrenderable_color(self):
+        prepare = wardrobe.prepare_preview_rig
+
+        def reject_blue(root, catalog, appearance, **kwargs):
+            if appearance['colors'].get('front') == '#3377cc':
+                raise OSError('blue unavailable')
+            return prepare(root, catalog, appearance, **kwargs)
+
+        def ready(widgets):
+            return any(isinstance(w, self.Gtk.Button) and w.get_label() == '保存为启动装扮'
+                       and w.get_sensitive() for w in widgets)
+
+        def blue(c, commit, widgets):
+            if not ready(widgets):
+                return False
+            c['wardrobe-color'].get_children()[1].clicked()
+            return True
+
+        def original(c, commit, widgets):
+            if commit.get_label() != '重试预览':
+                return False
+            c['wardrobe-color'].get_children()[0].clicked()
+            return True
+
+        def undo(c, commit, widgets):
+            if not ready(widgets):
+                return False
+            self.assertTrue(c['wardrobe-undo'].get_sensitive())
+            c['wardrobe-undo'].clicked()
+            self.assertFalse(c['wardrobe-color'].get_children()[1].get_active())
+            return True
+
+        def finish(c, commit, widgets):
+            if not ready(widgets):
+                return False
+            self.assertTrue(c['wardrobe-color'].get_children()[-1].get_active())
+            commit.clicked()
+            return True
+
+        with patch.object(wardrobe, 'prepare_preview_rig', reject_blue):
+            self.exercise([blue, original, undo, finish], wait_ready=False)
 
     def test_undo_restores_previous_color_and_saves_restored_outfit(self):
         phase = 0
@@ -1447,6 +1659,36 @@ class WardrobeWindowTest(unittest.TestCase):
 
         self.assertFalse(self.exercise([verify]))
 
+    def test_idle_preview_obeys_system_animation_setting(self):
+        settings = self.Gtk.Settings.get_default().props
+        self.addCleanup(setattr, settings, 'gtk_enable_animations', settings.gtk_enable_animations)
+        settings.gtk_enable_animations = False
+        with patch.object(wardrobe, 'cached_preview_rig_frame', wraps=wardrobe.cached_preview_rig_frame) as draw, \
+                patch.object(wardrobe, 'warm_preview_rig', wraps=wardrobe.warm_preview_rig) as warm:
+            def enable(*_):
+                warm.assert_not_called()
+                draw.assert_not_called()
+                settings.gtk_enable_animations = True
+                return True
+
+            def disable(*_):
+                if not draw.called:
+                    return False
+                warm.assert_called_once()
+                settings.gtk_enable_animations = False
+                draw.reset_mock()
+                self.until = time.monotonic() + 0.15
+                return True
+
+            def finish(controls, commit, widgets):
+                if time.monotonic() < self.until:
+                    return False
+                draw.assert_not_called()
+                commit.clicked()
+                return True
+
+            self.assertFalse(self.exercise([enable, disable, finish]))
+
     def test_category_transition_retargets_and_respects_reduced_motion(self):
         path = self.root / 'data/character_catalog.json'
         catalog = json.loads(path.read_text())
@@ -1462,6 +1704,20 @@ class WardrobeWindowTest(unittest.TestCase):
             for key in ('back', 'front', 'back'):
                 category.set_active_id(key)
                 self.assertLess(controls['wardrobe-part'].get_opacity(), 1)
+            settings.gtk_enable_animations = False
+            self.assertEqual(controls['wardrobe-part'].get_opacity(), 1)
+            settings.gtk_enable_animations = True
+            category.set_active_id('front')
+            grid = controls['wardrobe-part']
+            self.assertLess(grid.get_opacity(), 1)
+            window = grid.get_toplevel()
+            window.hide()
+            try:
+                self.assertEqual(grid.get_opacity(), 1)
+            finally:
+                window.show()
+            category.set_active_id('back')
+            self.assertLess(grid.get_opacity(), 1)
             return True
 
         def finish(controls, commit, widgets):
@@ -1475,6 +1731,121 @@ class WardrobeWindowTest(unittest.TestCase):
             return True
 
         self.assertFalse(self.exercise([switch, finish]))
+
+    def test_clear_only_optional_layer_keeps_trial_and_undo_state(self):
+        path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(path.read_text())
+        catalog['groups'][0]['key'] = catalog['items'][0]['category'] = 'dress'
+        self.initial['selected'] = {'dress': 'hair'}
+        catalog['presets'] = [self.initial]
+        path.write_text(json.dumps(catalog))
+        self.trial.write_text(json.dumps(self.initial))
+
+        def clear(c, commit, widgets):
+            c['wardrobe-clear'].clicked()
+            self.assertTrue(c['wardrobe-save-default'].get_sensitive())
+            self.assertFalse(c['wardrobe-undo'].get_sensitive())
+            commit.clicked()
+            return True
+
+        self.assertFalse(self.exercise([clear]))
+        self.assertFalse(self.saved.exists())
+
+    def test_empty_random_draw_preserves_saveable_outfit_without_base_layers(self):
+        def randomize(c, commit, widgets):
+            before = c['wardrobe-status'].get_text()
+            with patch.object(wardrobe.random, 'choice', side_effect=lambda choices: choices[-1]):
+                c['wardrobe-random'].clicked()
+            self.assertEqual(c['wardrobe-status'].get_text(), before)
+            self.assertTrue(c['wardrobe-save-default'].get_sensitive())
+            commit.clicked()
+            return True
+
+        # No edit was accepted, so closing must not persist the trial.
+        self.assertFalse(self.exercise([randomize]))
+        self.assertFalse(self.saved.exists())
+
+    def test_random_status_translates_but_identical_user_name_does_not(self):
+        original = '随机换了一身！（未保存）'
+        # This fixture has no body layer. Randomly removing its only sprite
+        # produces an empty preview, not a translation result.
+        path = self.root / 'data/character_catalog.json'
+        catalog = json.loads(path.read_text())
+        catalog['groups'][0]['optional'] = False
+        path.write_text(json.dumps(catalog))
+        # The importer uses the filename, not the JSON's name field.
+        trial = self.trial.with_name(original)
+        trial.write_bytes(self.trial.read_bytes())
+        self.trial = trial
+
+        def randomize(c, commit, widgets):
+            self.assertEqual(c['wardrobe-status'].get_text(), original)
+            c['wardrobe-random'].clicked()
+            self.assertIn('Random outfit (unsaved)', c['wardrobe-status'].get_text())
+            return True
+
+        def check(c, commit, widgets):
+            self.assertEqual(c['wardrobe-status'].get_text(), 'Random outfit (unsaved)')
+            c['wardrobe-preset-manage'].clicked()
+            c['wardrobe-preset-manage'].clicked()
+            self.assertEqual(c['wardrobe-status'].get_text(), 'Random outfit (unsaved)')
+            commit.get_toplevel().destroy()
+            return True
+
+        with patch.dict(os.environ, YOUZIPET_LANG='en'):
+            self.exercise([randomize, check])
+
+    def test_language_selection_persists_without_changing_outfit(self):
+        import language
+        with TemporaryDirectory() as config, patch.dict(os.environ, XDG_CONFIG_HOME=config):
+            os.environ.pop('YOUZIPET_LANG', None)
+            for code, label, target in [('zh', '保存并关闭', 'ja'), ('ja', '保存して閉じる', 'en'),
+                                        ('en', 'Save & close', 'zh')]:
+                def check(c, commit, widgets):
+                    selector = c['wardrobe-language']
+                    self.assertEqual(selector.get_active_id(), code)
+                    expected = {'zh': ('向左移动', '向上移动', '向下移动', '向右移动'),
+                                'ja': ('左に移動', '上に移動', '下に移動', '右に移動'),
+                                'en': ('Move left', 'Move up', 'Move down', 'Move right')}
+                    for direction, title, arrow in zip(('left', 'up', 'down', 'right'),
+                                                       expected[code], '←↑↓→'):
+                        move = c['wardrobe-move-' + direction]
+                        self.assertEqual(move.get_label(), arrow)
+                        self.assertEqual(move.get_accessible().get_name(), title)
+                        self.assertEqual(move.get_tooltip_text(), title)
+                    self.assertEqual(commit.get_label(), label)
+                    with patch('language.save_language', side_effect=OSError('read only')):
+                        selector.set_active_id(target)
+                        self.assertEqual(selector.get_active_id(), code)
+                    selector.set_active_id(target)
+                    self.assertEqual(language.current_language(), target)
+                    commit.clicked()
+                    return True
+                self.assertFalse(self.exercise([check]))
+
+    def test_action_icons_follow_theme_without_losing_labels(self):
+        def check(c, commit, widgets):
+            buttons = [w for w in widgets if isinstance(w, self.Gtk.Button)
+                       and w.get_label() in ('清空穿搭', '随机搭配', '撤销', '导入原版存档…',
+                                             '导出搭配…', '导出透明 PNG…')]
+            self.assertEqual(len(buttons), 6)
+            def icons():
+                result = []
+                for button in buttons:
+                    self.assertTrue(button.get_always_show_image())
+                    pixbuf = button.get_image().get_pixbuf()
+                    self.assertEqual((pixbuf.get_width(), pixbuf.get_height()), (16, 16))
+                    result.append(pixbuf.get_pixels())
+                return result
+            day = icons()
+            self.assertEqual(len(set(day)), 6)
+            c['wardrobe-theme'].clicked()
+            for before, after in zip(day, icons()):
+                self.assertNotEqual(before, after)
+                self.assertEqual(before[3::4], after[3::4])
+            commit.clicked()
+            return True
+        self.assertFalse(self.exercise([check]))
 
     def test_theme_follows_pet_session_not_outfit_or_process(self):
         def check(label, toggle=False):
@@ -1748,7 +2119,45 @@ class WardrobeWindowTest(unittest.TestCase):
     def test_changed_sprite_invalidates_hidden_bundle(self):
         self.exercise_prefetched_bundle(replace_source=True)
 
+    def test_static_preview_remaps_with_latest_hidden_edit(self):
+        settings = self.Gtk.Settings.get_default().props
+        self.addCleanup(setattr, settings, 'gtk_enable_animations', settings.gtk_enable_animations)
+        settings.gtk_enable_animations = False
+
+        def edit(controls, commit, widgets):
+            window = commit.get_toplevel()
+            save = next(w for w in widgets if isinstance(w, self.Gtk.Button)
+                        and w.get_label() == '保存为启动装扮')
+            window.hide()
+            controls['wardrobe-color'].get_children()[0].clicked()
+
+            def reopen(*_):
+                if save.get_sensitive():
+                    self.GLib.idle_add(window.show)
+
+            save.connect('notify::sensitive', reopen)
+            reopen()
+            return True
+
+        def verify(controls, commit, widgets):
+            pixels = controls['wardrobe-preview'].get_pixbuf().get_pixels()
+            offset = pixels[3::4].index(255) * 4
+            self.assertEqual(pixels[offset:offset + 4], bytes([255]) * 4)
+            commit.clicked()
+            return True
+
+        self.assertTrue(self.exercise([edit, verify]))
+
+    def test_static_preview_fits_after_resize(self):
+        settings = self.Gtk.Settings.get_default().props
+        self.addCleanup(setattr, settings, 'gtk_enable_animations', settings.gtk_enable_animations)
+        settings.gtk_enable_animations = False
+        self.exercise_preview_resize()
+
     def test_preview_fits_after_growing_and_shrinking_without_reloading(self):
+        self.exercise_preview_resize()
+
+    def exercise_preview_resize(self):
         sizes = []
 
         def shrink(controls, commit, widgets):
@@ -2276,10 +2685,16 @@ class WardrobeWindowTest(unittest.TestCase):
             default, tan, _ = controls['wardrobe-skin'].get_children()
             self.assertTrue(custom.get_active() and custom.get_visible())
             self.assertTrue(tan.get_active())
+            picker = controls['wardrobe-free-color']
+            image = picker.get_image()
             blue.clicked()
             original.clicked()
             blue.clicked()
+            self.assertIs(picker.get_image(), image)
+            pixels = image.get_pixbuf()
+            self.assertEqual(pixels.get_pixels()[:3], bytes.fromhex('3377cc'))
             default.clicked()
+            self.assertIs(picker.get_image().get_pixbuf(), pixels)
             self.assertEqual(controls['wardrobe-category'].get_active_id(), 'front')
             self.assertTrue(blue.get_active() and default.get_active())
             self.assertFalse(custom.get_visible())

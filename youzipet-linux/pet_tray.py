@@ -22,6 +22,11 @@ SAVED_ACTIONS = {
 }
 
 
+def tray_label(label):
+    from language import current_language, translator
+    return translator(current_language(), context='tray')(label)
+
+
 def config_home():
     base = Path(os.environ.get('XDG_CONFIG_HOME', ''))
     return base if base.is_absolute() else Path.home() / '.config'
@@ -76,7 +81,7 @@ def set_autostart(path, launcher, enabled):
 
 def append_autostart_item(gtk, menu, launcher):
     path = config_home() / 'autostart' / 'nes-youzipet.desktop'
-    item = gtk.CheckMenuItem(label='登录时启动')
+    item = gtk.CheckMenuItem(label=tray_label('登录时启动'))
     menu.append(item)
     try:
         item.set_active(read_autostart(path))
@@ -110,7 +115,7 @@ def load_preferences(path):
         data = json.loads(path.read_text(encoding='utf-8'))
     except FileNotFoundError:
         return PREFERENCES.copy()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f'Cannot read YouZiPet preferences: {exc}', file=sys.stderr)
         return PREFERENCES.copy()
     if not isinstance(data, dict):
@@ -218,7 +223,7 @@ def run_with_optional_tray(command, *, pass_fds=()):
         # the menu never issues commands or writes settings.
         persistent_items = []
         def add_toggle(parent, label, active, on, off):
-            item = gtk.CheckMenuItem(label=label)
+            item = gtk.CheckMenuItem(label=tray_label(label))
             item.set_active(active)
             handler = item.connect('toggled', toggle, on, off)
             if on in SAVED_ACTIONS:
@@ -228,7 +233,7 @@ def run_with_optional_tray(command, *, pass_fds=()):
             parent.append(item)
 
         def submenu(label):
-            item = gtk.MenuItem(label=label)
+            item = gtk.MenuItem(label=tray_label(label))
             group = gtk.Menu()
             item.set_submenu(group)
             menu.append(item)
@@ -266,11 +271,11 @@ def run_with_optional_tray(command, *, pass_fds=()):
                 with item.handler_block(handler):
                     item.set_active(default)
 
-        reset_item = gtk.MenuItem(label='恢复默认设置')
+        reset_item = gtk.MenuItem(label=tray_label('恢复默认设置'))
         reset_item.connect('activate', reset)
         settings.append(reset_item)
         menu.append(gtk.SeparatorMenuItem())
-        quit_item = gtk.MenuItem(label='退出')
+        quit_item = gtk.MenuItem(label=tray_label('退出'))
         quit_item.connect('activate', lambda _item: send('quit'))
         menu.append(quit_item)
         menu.show_all()

@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import launch  # Adds the workspace asset tools to sys.path.
 import wardrobe
+from language import current_language
 from preview_youzipet import appearance_payload
 
 
@@ -23,6 +24,7 @@ def measure(root, warm_ms, *, pet=False, pet_pipe=None):
     gi.require_version('Gtk', '3.0')
     from gi.repository import GLib, Gtk
 
+    print(f'wardrobe_language={current_language()}', flush=True)
     jobs = Counter()
     stamps = {}
     errors = []
@@ -57,7 +59,7 @@ def measure(root, warm_ms, *, pet=False, pet_pipe=None):
                 if isinstance(widget, Gtk.Container):
                     widgets.extend(widget.get_children())
             save = next(w for w in widgets if isinstance(w, Gtk.Button)
-                        and w.get_label() == '保存为启动装扮')
+                        and w.get_name() == 'wardrobe-save-default')
             preview = next(w for w in widgets if w.get_name() == 'wardrobe-preview')
             if not save.get_sensitive() or not preview.get_mapped() or preview.get_pixbuf() is None:
                 return True
@@ -115,7 +117,19 @@ def measure(root, warm_ms, *, pet=False, pet_pipe=None):
           f"destroy_to_return={(end - stamps['closed']) * 1000:.1f} ms, jobs={dict(jobs)}")
 
 
+# Mirror the centered toolbar in pet_button_position (380 x 280 client).
+PET_ACTIONS = ('wardrobe', 'feed', 'dance', 'stand', 'quit')
+QUIT_BUTTON = PET_ACTIONS.index('quit')
+
+
+def button_center_y(index):
+    if not 0 <= index < len(PET_ACTIONS):
+        raise ValueError(f'Invalid pet button: {index}')
+    return 140 + (2 * index - len(PET_ACTIONS) + 1) * 21
+
+
 def press_button(xid, index):
+    center_y = button_center_y(index)
     # XSendEvent targets only the client identified by our child's first-frame log.
     import ctypes as c
     class Button(c.Structure):
@@ -139,14 +153,56 @@ def press_button(xid, index):
         button = Button.from_buffer(event)
         button.type, button.display, button.window = 4, display, xid
         button.root = x.XDefaultRootWindow(display)
-        button.x, button.y, button.button, button.same_screen = 353, 35 + index * 42, 1, 1
+        button.x, button.y, button.button, button.same_screen = 353, center_y, 1, 1
         if not x.XSendEvent(display, xid, 0, 1 << 2, c.byref(event)):
             raise RuntimeError('cannot send pet button press')
     finally:
         x.XCloseDisplay(display)
 
 
-def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
+def verify_toolbar(xid):
+    """Read only the test child's toolbar, never the root window."""
+    import gi
+    from time import sleep
+    gi.require_version('Gdk', '3.0')
+    gi.require_version('GdkX11', '3.0')
+    from gi.repository import Gdk, GdkX11
+
+    display = Gdk.Display.get_default()
+    if not isinstance(display, GdkX11.X11Display):
+        raise RuntimeError('toolbar verification requires GDK_BACKEND=x11')
+    window = GdkX11.X11Window.foreign_new_for_display(display, xid)
+    if window is None or (window.get_width(), window.get_height()) != (380, 280):
+        raise RuntimeError('expected the 380x280 test pet window')
+    # Present may return before the X server has made the first frame readable.
+    deadline = perf_counter() + 3
+    while True:
+        image = Gdk.pixbuf_get_from_window(window, 334, 0, 38, 280)
+        centers = {}
+        if image is not None:
+            pixels = image.get_pixels()
+            stride, channels = image.get_rowstride(), image.get_n_channels()
+            for i, action in enumerate(PET_ACTIONS):
+                top = button_center_y(i) - 16
+                ink = []
+                for y in range(top, top + 32):
+                    for x in range(38):
+                        offset = y * stride + x * channels
+                        if min(pixels[offset:offset + 3]) > 170 and (channels == 3 or pixels[offset + 3] > 128):
+                            ink.append(x)
+                if len(ink) >= 8:
+                    centers[action] = 334 + (min(ink) + max(ink) + 1) / 2
+        if len(centers) == len(PET_ACTIONS):
+            break
+        if perf_counter() >= deadline:
+            raise RuntimeError(f'missing toolbar glyphs: {centers}')
+        sleep(0.03)
+    if any(abs(x - 353) > 2 for x in centers.values()):
+        raise RuntimeError(f'off-center toolbar glyphs: {centers}')
+    print(f'toolbar_centers={centers}', flush=True)
+
+
+def benchmark_pet(root, runs, warm_ms, *, startup_only=False, check_toolbar=False):
     import queue
     import signal
     import threading
@@ -162,7 +218,7 @@ def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
             folder = Path(tmp) / str(i)
             folder.mkdir(mode=0o700)
             saved = folder / 'config/nes-youzipet/appearance.json'
-            env = {k: v for k, v in os.environ.items() if not k.startswith('YOUZIPET_')}
+            env = {k: v for k, v in os.environ.items() if not k.startswith('YOUZIPET_') or k == 'YOUZIPET_LANG'}
             env.update(TMPDIR=str(folder), XDG_RUNTIME_DIR=str(folder), GDK_BACKEND='x11',
                        XDG_CONFIG_HOME=str(folder / 'config'), YOUZIPET_PERF='1',
                        YOUZIPET_BENCH_CHILD='1',
@@ -195,8 +251,10 @@ def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
                             xid = int(match[1], 16)
                             print(f'process_to_first_present={(perf_counter() - process_started) * 1000:.1f} ms',
                                   flush=True)
+                            if check_toolbar:
+                                verify_toolbar(xid)
                             if startup_only:
-                                press_button(xid, 5)
+                                press_button(xid, QUIT_BUTTON)
                                 if pet.wait(timeout=5) != 0:
                                     raise RuntimeError('pet failed on startup benchmark exit')
                                 break
@@ -209,7 +267,7 @@ def benchmark_pet(root, runs, warm_ms, *, startup_only=False):
                         if match := re.search(r'wardrobe (\w+) ns=(\d+)', line):
                             stamps[match[1]] = int(match[2])
                             if match[1] == 'presented':
-                                press_button(xid, 5)
+                                press_button(xid, QUIT_BUTTON)
                                 if pet.wait(timeout=5) != 0:
                                     raise RuntimeError('pet failed on exit')
                                 break
@@ -243,7 +301,7 @@ def benchmark(root, runs, warm_ms):
             folder = Path(tmp) / str(index)
             folder.mkdir(mode=0o700)
             ready = folder / 'ready'
-            env = {k: v for k, v in os.environ.items() if not k.startswith('YOUZIPET_')}
+            env = {k: v for k, v in os.environ.items() if not k.startswith('YOUZIPET_') or k == 'YOUZIPET_LANG'}
             env.update(TMPDIR=str(folder), XDG_RUNTIME_DIR=str(folder),
                        XDG_CONFIG_HOME=str(folder / 'config'), YOUZIPET_WARDROBE_HANDOFF=str(ready))
             subprocess.run([sys.executable, '-c',
@@ -268,6 +326,8 @@ if __name__ == '__main__':
         sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pet', action='store_true', help='exercise the release binary on X11')
+    parser.add_argument('--check-toolbar', action='store_true',
+                        help='verify all five button glyphs and their horizontal alignment on X11')
     parser.add_argument('--startup-only', action='store_true',
                         help='measure child start to first present return, then exit without opening GTK')
     parser.add_argument('checkout', type=Path)
@@ -276,10 +336,15 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.runs < 1 or args.warm_ms < 0:
         parser.error('runs must be positive and warm-ms nonnegative')
+    if args.check_toolbar and not args.pet:
+        parser.error('check-toolbar requires --pet')
     if args.startup_only and not args.pet:
         parser.error('startup-only requires --pet')
     if args.pet:
+        if args.check_toolbar:
+            # The parent also reads the X11 window through GDK.
+            os.environ['GDK_BACKEND'] = 'x11'
         benchmark_pet(args.checkout.resolve(), args.runs, args.warm_ms,
-                      startup_only=args.startup_only)
+                      startup_only=args.startup_only, check_toolbar=args.check_toolbar)
     else:
         benchmark(args.checkout.resolve(), args.runs, args.warm_ms)

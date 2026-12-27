@@ -1788,6 +1788,7 @@ pub struct CommandConsumer {
     /// TTF 默认字体（[`CommandConsumer::set_ttf_default`] 装载；`None` = 未装载，
     /// 文本一律走位图字形表路径 —— 与基线逐位相同）。
     ttf: Option<TtfFont>,
+    ttf_fallbacks: Vec<TtfFont>,
     /// TTF 动态字形图集（shelf 装箱 + (char, 字号) 缓存，见 [`crate::glyph`]）。
     /// 未装载 TTF 时恒为空集，零行为影响。
     glyph_atlas: GlyphAtlas,
@@ -1948,6 +1949,7 @@ impl CommandConsumer {
             nines: BTreeMap::new(),
             fonts: BTreeMap::new(),
             ttf: None,
+            ttf_fallbacks: Vec::new(),
             glyph_atlas: GlyphAtlas::default(),
             pipeline,
             transparent_pipelines: BTreeMap::new(),
@@ -2036,6 +2038,23 @@ impl CommandConsumer {
         self.ttf = Some(font);
     }
 
+    /// Append a fallback for missing default TTF glyphs, in registration order.
+    /// The primary font supplies line metrics. Bitmap fonts are unaffected.
+    /// Like cached glyph pages, fallbacks persist for this consumer's lifetime.
+    /// Invalid data leaves the current chain and cache unchanged.
+    pub fn add_ttf_fallback(&mut self, data: &[u8]) -> Result<(), BackendError> {
+        let font = TtfFont::parse(data)
+            .map_err(|err| BackendError::ConfigMismatch(format!("TTF 回退字体解析失败：{err}")))?;
+        self.add_parsed_ttf_fallback(font);
+        Ok(())
+    }
+
+    /// Append a validated face shared with the host's text measurement code.
+    pub fn add_parsed_ttf_fallback(&mut self, font: TtfFont) {
+        self.ttf_fallbacks.push(font);
+        self.glyph_atlas.retry_empty_slots();
+    }
+
     /// 登记自定义字体（`LabelState.font` 指向该键时使用），返回瓦片号。
     ///
     /// `key` 必须非 `NIL`（NIL 保留给"用默认字体"语义）；同键重复登记 = 覆写
@@ -2118,8 +2137,11 @@ impl CommandConsumer {
             .as_ref()
             .expect("glyph_slot 只在 TTF 已装载时被调用");
         let px = size_px as f32;
-        let (bitmap, advance) = match font.glyph_index(ch) {
-            Some(gid) => {
+        let glyph = std::iter::once(font)
+            .chain(&self.ttf_fallbacks)
+            .find_map(|face| face.glyph_index(ch).map(|gid| (face, gid)));
+        let (bitmap, advance) = match glyph {
+            Some((font, gid)) => {
                 let bm = font.rasterize(gid, px).map_err(|err| {
                     BackendError::ConfigMismatch(format!(
                         "字形 {ch:?}（gid {gid}，{size_px}px）光栅化失败：{err}"

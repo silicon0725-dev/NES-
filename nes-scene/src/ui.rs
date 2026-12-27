@@ -475,7 +475,7 @@ impl UiVm {
             // scroll = clamp(scroll − wheel.y * step, 0, scroll_max)：向上
             // 滚（+y）内容回落向顶。夹紧上限是内容高度 − 视口高（下限 0）。
             let wheel = input.wheel();
-            if pass == 0 && wheel.1 != 0.0 && !wheel.1.is_nan() {
+            if pass == 0 && wheel.1 != 0.0 && wheel.1.is_finite() {
                 if let Some((n, _)) = scroll_hit {
                     let old = states.scrolls.get(&n).copied().unwrap_or(0.0);
                     let target = old - wheel.1 * wheel_step(tree, n);

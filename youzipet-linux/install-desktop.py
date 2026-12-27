@@ -38,9 +38,14 @@ def main():
     for source, name in [(binary, 'youzipet-linux'), (library, 'libwgpu_native.so'),
                          (HERE / 'launch.py', 'launch.py'),
                          (HERE / 'pet_tray.py', 'pet_tray.py'),
-                          (HERE / 'wardrobe.py', 'wardrobe.py'),
+                         *((HERE / name, name) for name in ('language.py', 'en.json', 'ja.json')),
+                         (HERE / 'wardrobe.py', 'wardrobe.py'),
+                         *((HERE / 'icons/lucide' / icon, f'icons/lucide/{icon}')
+                           for icon in ('LICENSE', 'shuffle.svg', 'eraser.svg', 'undo-2.svg',
+                                        'file-input.svg', 'file-output.svg', 'image-down.svg')),
                          (HERE.parent / 'nes-render-wgpu/tools/preview_youzipet.py', 'preview_youzipet.py')]:
         target = app / name
+        target.parent.mkdir(parents=True, exist_ok=True)
         if source.resolve() != target.resolve():
             temp = target.with_suffix(target.suffix + '.new')
             shutil.copy2(source, temp)

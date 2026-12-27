@@ -42,6 +42,9 @@ def saved_appearance_path():
 
 
 def main():
+    from language import current_language
+
+    os.environ['YOUZIPET_LANG'] = current_language()
     checkout = Path(sys.argv[1]).resolve()
     options = sys.argv[2:]
     os.environ['YOUZIPET_CHECKOUT'] = str(checkout)

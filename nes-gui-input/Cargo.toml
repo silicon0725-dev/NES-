@@ -1,0 +1,13 @@
+[package]
+name = "nes-gui-input"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+nes-gui-api = { path = "../nes-gui-api" }
+nes-render-api = { path = "../nes-render-api" }
+
+[workspace]

@@ -114,8 +114,12 @@ def exercise_animation(pet, xid, events, lines):
             lines.append(line)
             if line.startswith("YouZiPet perf: animation "):
                 state = dict(field.split("=", 1) for field in line.split()[3:])
-                return {key: value == "true" if key in ("paused", "slow") else float(value)
-                        for key, value in state.items()}
+                presented = state.pop("presented_dance", None)
+                if presented is None:
+                    raise RuntimeError("rebuild the Release pet for presented_dance diagnostics")
+                values = {key: value == "true" if key in ("paused", "slow") else float(value)
+                          for key, value in state.items()}
+                return dict(values, presented_dance=presented)
 
     def frozen(first, second):
         if not first["paused"] or not second["paused"]:
@@ -154,43 +158,67 @@ def exercise_animation(pet, xid, events, lines):
         raise RuntimeError(f"paused feedback expired or advanced: {fed}")
     time.sleep(0.35)
     frozen(fed, snapshot())
-    bench_wardrobe.press_button(xid, 3)
-    time.sleep(0.2)
-    stand = snapshot()
-    if not stand["paused"] or stand["dance"] != -1.0:
-        raise RuntimeError(f"standing changed pause or retained dance: {stand}")
-    bench_wardrobe.press_button(xid, 2)
-    time.sleep(0.2)
-    switched = snapshot()
-    if switched["dance"] != 0.0:
-        raise RuntimeError(f"paused dance did not restart at its first pose: {switched}")
+    def switch_frozen(previous, expected):
+        # X11 and the control pipe can be serviced in either order. Wait for
+        # the sampled pose to reach the renderer, not just the selection change.
+        action = 'stand' if expected == 'none' else 'dance'
+        bench_wardrobe.press_button(xid, bench_wardrobe.PET_ACTIONS.index(action))
+        deadline = time.monotonic() + 3
+        while True:
+            state = snapshot()
+            if not state['paused'] or state['time'] != previous['time']:
+                raise RuntimeError(f"pose switch advanced the frozen clock: {state}")
+            if state['presented_dance'] == expected and state['frames'] > previous['frames']:
+                if state['dance'] != (-1.0 if expected == 'none' else 0.0):
+                    raise RuntimeError(f"unexpected frozen pose phase: {state}")
+                return state
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"expected presented pose {expected}, got {state}")
+            time.sleep(0.02)
+
+    stand = switch_frozen(fed, 'none')
+    switched = switch_frozen(stand, 'wave')
     time.sleep(0.3)
     frozen(switched, snapshot())
+    # The first two dance clicks selected step and wave; stand preserves the index.
+    cycle = ("twist swing hop elastic flip sidestep paw disco waltz penguin nod "
+             "starjump rocket shuffle groove ribbonstep heeltap heartbounce bowbeat sway step wave").split()
+    previous = switched
+    for expected in cycle:
+        previous = switch_frozen(previous, expected)
     command("normal-speed", "resume-animation")
     time.sleep(0.7)
     resumed = snapshot()
-    if resumed["paused"] or resumed["squash_age"] != -1.0 or resumed["dance"] <= 0.0:
+    if (resumed["paused"] or resumed["slow"] or resumed["frames"] <= previous["frames"]
+            or resumed["presented_dance"] != previous["presented_dance"]
+            or resumed["squash_age"] != -1.0 or resumed["dance"] <= 0.0):
         raise RuntimeError(f"resume did not complete feedback: {resumed}")
     return dict(paused_dance=True, half_speed=True, paused_feed=True,
-                paused_switch=True, resumed=True)
+                paused_stand=True, paused_switch=True, presented_cycle=cycle, resumed=True)
 
 
 def measure(root, seconds, *, replay_face=False, replay_animation=False):
+    actions = bench_wardrobe.PET_ACTIONS
+    face = actions.index('face') if 'face' in actions else None
+    if replay_face and face is None:
+        raise ValueError('Face replay unavailable: the face button is hidden in this build')
     catalog = wardrobe.load_catalog(root)
     catalog['presets'] = wardrobe.wardrobe_defaults(catalog)
     binary = Path(__file__).resolve().parent / 'target/release/youzipet-linux'
     cases = (
         ('breathing', {}, None),
+        ('home-greeting', {'YOUZIPET_IDLE': 'home'}, None),
         ('no-sway', {'YOUZIPET_NO_SWAY': '1'}, None),
         ('no-sway-no-blink', {'YOUZIPET_NO_SWAY': '1', 'YOUZIPET_NO_BLINK': '1'}, None),
         ('no-sway-feed', {'YOUZIPET_NO_SWAY': '1'}, 1),
         ('no-sway-dance', {'YOUZIPET_NO_SWAY': '1'}, 2),
         ('no-sway-feed-power-saver',
          {'YOUZIPET_NO_SWAY': '1', 'YOUZIPET_POWER_SAVER': '1'}, 1),
-        ('no-sway-face-toggle', {'YOUZIPET_NO_SWAY': '1'}, 4),
     )
+    if face is not None:
+        cases += (('no-sway-face-toggle', {'YOUZIPET_NO_SWAY': '1'}, face),)
     if replay_face:
-        cases = (('no-sway-face-replay', {'YOUZIPET_NO_SWAY': '1'}, 4),)
+        cases = (('no-sway-face-replay', {'YOUZIPET_NO_SWAY': '1'}, face),)
     if replay_animation:
         cases = (("animation-replay", {"YOUZIPET_NO_SWAY": "1",
                   "YOUZIPET_NO_BLINK": "1", "YOUZIPET_HIDE_BUBBLE": "1"}, None),)
@@ -201,7 +229,7 @@ def measure(root, seconds, *, replay_face=False, replay_animation=False):
         layers.mkdir()
         wardrobe.write_outfit_bundle(root, catalog, catalog['presets'][0], layers, animate_ears=True, tracked_mouth=True)
         for name, flags, action in cases:
-            if action == 4 and not capture_port_available():
+            if face is not None and action == face and not capture_port_available():
                 if replay_face:
                     raise RuntimeError('replay requires unused UDP 7901')
                 print(json.dumps({name: {'skipped': 'UDP 7901 is already in use'}}), flush=True)
@@ -243,7 +271,7 @@ def measure(root, seconds, *, replay_face=False, replay_animation=False):
                                         if replay_animation else None)
                     if action is not None:
                         bench_wardrobe.press_button(xid, action)
-                    if action == 4:
+                    if face is not None and action == face:
                         # No camera helper is configured. Exercise only the local UDP listener.
                         try:
                             pet.wait(timeout=seconds / 2)
@@ -252,7 +280,7 @@ def measure(root, seconds, *, replay_face=False, replay_animation=False):
                                 raise RuntimeError('face button did not enable the UDP listener')
                             if replay_face:
                                 exercise_capture(events, lines)
-                            bench_wardrobe.press_button(xid, 4)
+                            bench_wardrobe.press_button(xid, face)
                             release_deadline = time.monotonic() + 2
                             while not capture_port_available():
                                 if time.monotonic() >= release_deadline:
@@ -261,14 +289,14 @@ def measure(root, seconds, *, replay_face=False, replay_animation=False):
                         else:
                             raise RuntimeError(f'{name} quit while capture was active')
                     try:
-                        pet.wait(timeout=seconds / 2 if action == 4 else seconds)
+                        pet.wait(timeout=seconds / 2 if face is not None and action == face else seconds)
                     except subprocess.TimeoutExpired:
                         pass
                     else:
                         raise RuntimeError(f'{name} quit during measurement')
                     elapsed = time.monotonic() - started
                     cpu = cpu_seconds(pet.pid) - cpu_started
-                    bench_wardrobe.press_button(xid, 5)
+                    bench_wardrobe.press_button(xid, bench_wardrobe.QUIT_BUTTON)
                     if pet.wait(timeout=10):
                         raise RuntimeError(f'{name} failed on exit')
                     reader.join(timeout=5)
@@ -280,8 +308,14 @@ def measure(root, seconds, *, replay_face=False, replay_animation=False):
                     match = re.search(r'exit submitted frames (\d+)', '\n'.join(lines))
                     if match is None:
                         raise RuntimeError(f'frame counter missing: {lines}')
-                    result = dict(submitted_frames=int(match[1]), observed_ms=round(elapsed * 1000, 1),
+                    frames = int(match[1])
+                    if not frames:
+                        raise RuntimeError(f'{name} exited without submitting a frame')
+                    result = dict(submitted_frames=frames, observed_ms=round(elapsed * 1000, 1),
                                   process_cpu_ms=round(cpu * 1000, 1), exit_code=pet.returncode)
+                    result['dialogue_font'] = next((line.removeprefix('Loaded dialogue font: ')
+                                                    for line in lines if line.startswith('Loaded dialogue font: ')),
+                                                   'bitmap')
                     # Count includes startup frames, excludes the early-return exit press.
                     if replay_face:
                         states = [line.split('live=')[-1] for line in lines
@@ -315,6 +349,8 @@ if __name__ == '__main__':
     replay.add_argument('--replay-face', action='store_true',
                         help='test synthetic capture, malformed traffic timeout, reconnect and toggle off')
     args = parser.parse_args()
+    if args.replay_face and 'face' not in bench_wardrobe.PET_ACTIONS:
+        parser.error('Face replay unavailable: the face button is hidden in this build')
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error('seconds must be positive and finite')
     measure(args.checkout.resolve(), args.seconds, replay_face=args.replay_face,

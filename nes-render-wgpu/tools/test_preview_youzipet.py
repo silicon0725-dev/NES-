@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from preview_youzipet import (appearance_payload, expression_layers, load_appearance,
                               main, manifest_role, outfit_layers, parse_appearance,
@@ -17,6 +17,31 @@ from PIL import Image
 
 
 class AppearanceTest(unittest.TestCase):
+    def test_hidden_paired_tail_skips_render_but_stays_editable(self):
+        from preview_youzipet import editor_layers
+        tail = dict(id='copy', category='ponytail', sourceTemplate='l10', sprites=['a', 'b'])
+        catalog = dict(items=[tail], skinIds=[], palettes=[],
+                       sprites=[dict(id=k, itemId='copy', order=i) for i, k in enumerate('ab')])
+        sides = dict(left=False, right=False)
+        look = dict(selected={'ponytail': 'copy'}, colors={}, ponytailSides={'copy': sides})
+        self.assertEqual(outfit_layers(catalog, look), [])
+        self.assertEqual(len(editor_layers(catalog, look)), 2)
+        for side in ('left', 'right'):
+            sides[side] = True
+            self.assertEqual(len(outfit_layers(catalog, look)), 2)
+            sides[side] = False
+        del tail['sourceTemplate']
+        self.assertEqual(len(outfit_layers(catalog, look)), 2)
+
+    def test_skin_override_distinguishes_explicit_original_from_legacy_dye(self):
+        from preview_youzipet import skin_overrides_dye
+        item = dict(id='ear', category='ears', skinLinked=True)
+        self.assertFalse(skin_overrides_dye(item, {'colors': {'skin': '#112233'}}))
+        self.assertTrue(skin_overrides_dye(item, {'skinTone': 0}))
+        self.assertTrue(skin_overrides_dye(item, {'customSkinColor': '#112233'}))
+        self.assertTrue(skin_overrides_dye(item, {'skinLinks': {'ear': True}}))
+        self.assertFalse(skin_overrides_dye(item, {'skinTone': 1, 'skinLinks': {'ear': False}}))
+
     def test_tracked_mouth_overrides_only_one_state_and_keeps_pet_reactions(self):
         ids = ['l56', 'l57', 'l58', 'l59', 'l60', 'p57_059', 'p57_060', 'p52_069', 'copy']
         catalog = {'items': [dict(id=k, category='mouth', sprites=[k]) for k in ids],
@@ -303,6 +328,27 @@ class AppearanceTest(unittest.TestCase):
             expected = pixel if min(pixel[:3]) > 230 else plain.getpixel((x, 0))
             self.assertEqual(fang.getpixel((x, 0)), expected)
 
+    def test_import_dress_excludes_separates_but_retains_accessories_and_colors(self):
+        selected = dict(dress='gown', top='shirt', bottom='pants', sleeves='cuffs', topAcc=['pin'])
+        colors = dict(top=2, bottom=3, sleeves=4, dress=1)
+        payload = json.dumps(dict(selected=selected, colors=colors)).encode()
+        catalog = dict(items=[dict(id='gown', category='dress')],
+                       groups=[dict(key='dress', ids=['gown'])])
+        look = parse_appearance(payload, 'mixed', catalog=catalog)
+        self.assertEqual(look['selected'], dict(selected, top='', bottom=''))
+        self.assertEqual(look['colors'], colors)
+        self.assertEqual(parse_appearance(appearance_payload(look), 'mixed', catalog=catalog), look)
+
+    def test_import_unavailable_dress_does_not_displace_separates(self):
+        selected = dict(dress='gown', top='shirt', bottom='pants')
+        payload = json.dumps(dict(selected=selected)).encode()
+        for catalog in (None, dict(items=[]), dict(items=[dict(id='gown', category='top')]),
+                        dict(items=[dict(id='gown', category='dress')],
+                             groups=[dict(key='dress', ids=['other'])])):
+            with self.subTest(catalog=catalog):
+                look = parse_appearance(payload, 'partial', catalog=catalog)
+                self.assertEqual(look['selected'], selected)
+
     def test_legacy_eye_accessory_migrates_once(self):
         for prior, expected in [('a', ['a']), (['a', 'p57_064', 'b', 'c'], ['a', 'b'])]:
             data = {'selected': {'eyes': 'p57_064', 'faceAcc': prior}}
@@ -470,6 +516,57 @@ class AppearanceTest(unittest.TestCase):
         self.assertEqual([int(row[0]) for row in rows[:4]], [2, 1, 0, 0])
         self.assertEqual([int(row[-1]) for row in rows[:4]], [0, 0, 3, 3])
 
+    def test_explicit_item_order_skips_sprite_lookup_including_zero(self):
+        from preview_youzipet import _foreground_rank
+        from unittest.mock import Mock
+        sprites = Mock(wraps={'sheet': {'order': 9}})
+        _, order = _foreground_rank({'items': []}, sprites)
+        self.assertEqual(order({'order': 0, 'sprites': ['sheet']}), 0)
+        self.assertEqual(order({'order': '1.25', 'sprites': ['sheet']}), 1.25)
+        sprites.get.assert_not_called()
+        self.assertEqual(order({'sprites': ['sheet']}), 9)
+        self.assertEqual(order({'sprites': []}), 0)
+
+    def test_dress_rank_uses_equipped_items_and_skips_unused_floor(self):
+        from preview_youzipet import _default_rank
+        dress = dict(id='gown', category='dress', sprites=['sheet'])
+        sleeve = dict(id='sleeve', category='sleeves')
+        pin = dict(id='pin', category='topAcc')
+        calls = []
+        def order(item):
+            calls.append(item['id'])
+            return 10
+
+        rank = _default_rank({'items': [dress, pin]}, {'selected': {}}, {},
+                             [pin], float, order, [])
+        self.assertEqual(rank(pin, 3), 6)
+        self.assertEqual(calls, [])
+        rank = _default_rank({'items': [dress, sleeve]}, {'selected': {'dress': 'gown'}},
+                             {'sheet': {'order': 7}}, [dress, sleeve], float, order, [])
+        self.assertEqual(rank(sleeve, 2), 13)
+
+    def test_rank_scans_only_requested_anchors_once(self):
+        from preview_youzipet import _default_rank
+        calls = []
+        items = [dict(id='hat', category='headwear'), dict(id='eye', category='eyes')]
+        def order(item):
+            calls.append(item['id'])
+            return 10
+        rank = _default_rank({'items': items}, {'selected': {}}, {}, [], float, order, [])
+        self.assertEqual(rank(items[0], 3), 6)
+        self.assertEqual(calls, [])
+        tuft = dict(id='tuft', category='tuft')
+        self.assertAlmostEqual(rank(tuft, 1), 22.0002)
+        self.assertAlmostEqual(rank(tuft, 2), 22.0004)
+        self.assertEqual(calls, ['hat'])
+
+    def test_cross_slot_references_render_each_item_once_without_rewriting_save(self):
+        data = {'selected': {'faceAcc': ['hat', 'body'], 'headwear': ['hat']}, 'colors': {}}
+        before = json.dumps(data)
+        layers = outfit_layers(self.catalog, data)
+        self.assertEqual([sprite['id'] for sprite, *_ in layers], ['body', 'hat'])
+        self.assertEqual(json.dumps(data), before)
+
     def test_android_stack_selection_json_round_trip_and_layer_order(self):
         data = {'selected': {'headwear': ['hat', 'bow']}, 'colors': {},
                 'itemColors': {'hat': 1, 'bow': 2}}
@@ -563,6 +660,27 @@ class AppearanceTest(unittest.TestCase):
         for name in ('root-pivot.txt', 'rig-scale.txt', '0.rgba'):
             self.assertEqual((colored / name).read_bytes(), (unchanged / name).read_bytes())
 
+    def test_original_color_sprites_reuse_scaled_source_without_applying_tint(self):
+        from preview_youzipet import render_sprite_rgba, resize_rgba
+        catalog = dict(palettes=[{'color': ''}, {'color': '#ff0000'}])
+        original = Image.new('RGBA', (12, 8), (64, 128, 192, 180))
+        size = (3, 2)
+        scaled = resize_rgba(original, size)
+        for item, look in [
+                (dict(id='l53', category='eyes'), {}),
+                (dict(id='mask', category='faceAcc', fixedColor=True), {}),
+                (dict(id='hat', category='headwear'), dict(itemColors={'hat': 0})),
+                (dict(id='ear', category='humanEars'), dict(skinTone=0))]:
+            with self.subTest(item=item['id']):
+                args = ({}, item, look, catalog, (255, 0, 0), None, 'sprite', size)
+                direct = render_sprite_rgba(*args, lambda key: original)
+                self.assertEqual(direct.tobytes(), scaled.tobytes())
+                load_scaled = Mock(return_value=scaled)
+                cached = render_sprite_rgba(*args, lambda key: self.fail('unexpected native load'),
+                                            load_scaled)
+                load_scaled.assert_called_once_with('sprite', size)
+                self.assertIs(cached, scaled)
+
     def test_item_colors_skip_fixed_items_and_heterochromic_pupils(self):
         palettes = [{'color': ''}, {'color': '#ff0000'}]
         fixed = {'id': 'hat', 'category': 'headwear', 'fixedColor': True}
@@ -627,6 +745,54 @@ class AppearanceTest(unittest.TestCase):
         left, = ear_halves(image, sprite, item, {}, 1525)
         self.assertEqual(left, (0, image, 0, (100.85, 567), 1))
         self.assertFalse(list(ear_halves(image, sprite, dict(category='humanEars'), {}, 1525)))
+
+    def test_original_gradient_skips_native_shading_but_still_masks_category_tint(self):
+        from preview_youzipet import render_sprite_rgba
+        sprite = dict(itemId='lock', x=0, y=0, w=2, h=2)
+        item = dict(id='lock', category='sideHair')
+        catalog = dict(sprites=[sprite], palettes=[{'color': ''}, {'color': '#ff0000'}])
+        look = dict(selected={'sideHair': ['lock']}, colors={'sideHair': 1})
+        source = Image.new('RGBA', (2, 2), (64, 128, 192, 180))
+        tint = (1, .5, .5)
+        native = Mock(return_value=source)
+        scaled = Mock(return_value=source)
+
+        def render():
+            return render_sprite_rgba(sprite, item, look, catalog, tint, None,
+                                      'lock.png', source.size, native, scaled)
+
+        for direction in ('horizontal', 'vertical', 'tips'):
+            look['hairGradient'] = {'enabled': True, 'from': 0, 'to': '0', 'direction': direction}
+            self.assertIs(render(), source)
+        native.assert_not_called()
+        self.assertEqual(scaled.call_count, 3)
+        look['hairGradient'].update(to=1, direction='vertical')
+        self.assertNotEqual(render().tobytes(), source.tobytes())
+        native.assert_called_once_with('lock.png')
+        look['hairGradient']['to'] = 0
+        look['selected'].clear()
+        self.assertEqual(render().tobytes(), tint_rgba(source, tint).tobytes())
+
+    def test_tips_gradient_changes_after_outfit_boundary_and_preserves_alpha(self):
+        # Hair spans y=100..300. This sheet starts at 190 and advances 10
+        # canvas units per raster row, so rows 0..2 share the start color.
+        sprite = dict(itemId='lock', x=0, y=190, w=2, h=60)
+        back = dict(itemId='back', x=0, y=100, w=2, h=200)
+        look = dict(selected=dict(front='lock', back='back'),
+                    hairGradient={'enabled': True, 'direction': 'tips', 'from': 1, 'to': 2})
+        palettes = [dict(color=''), dict(color='#f02010'), dict(color='#1020f0')]
+        image = Image.new('RGBA', (2, 6), (162, 162, 162, 255))
+        for y in range(6):
+            image.putpixel((1, y), (162, 162, 162, 0 if y == 1 else 77))
+        result = _hair_gradient_rgba(image, sprite, dict(id='lock', category='front'),
+                                     look, palettes, dict(sprites=[sprite, back]))
+        colors = [result.getpixel((0, y))[:3] for y in range(6)]
+        self.assertEqual(colors[:3], [colors[0]] * 3)
+        self.assertEqual(len(set(colors[2:])), 4)
+        self.assertEqual(result.getchannel('A').tobytes(), image.getchannel('A').tobytes())
+        self.assertEqual(result.getpixel((1, 1)), image.getpixel((1, 1)))
+        for y in (0, 2, 3, 4, 5):
+            self.assertEqual(result.getpixel((1, y))[:3], colors[y])
 
     def test_android_hair_gradient_uses_native_pixels_directions_and_alpha(self):
         source = Image.new('RGBA', (2, 4), (100, 100, 100, 255))
@@ -836,6 +1002,22 @@ class AppearanceTest(unittest.TestCase):
         self.path.write_text('{"selected":{}}', encoding='utf-8')
         layers = outfit_layers(self.catalog, load_appearance(self.path))
         self.assertEqual([s['id'] for s, *_ in layers], ['body'])
+
+    def test_unsavable_import_is_rejected_before_preview(self):
+        for raw in (br'{"selected":{"hat":"\ud800"}}',
+                    br'{"selected":{},"colors":{"hat":NaN}}',
+                    br'{"selected":{},"itemColors":{"hat":1e999}}',
+                    br'{"selected":{},"headwearOffsets":{"hat":{"x":-Infinity}}}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_appearance(raw, 'bad')
+        valid = parse_appearance(br'{"selected":{"hat":"\ud83c\udfa9"}}', 'ok')
+        self.assertEqual(valid['selected']['hat'], '🎩')
+
+    def test_deep_import_uses_normal_invalid_save_fallback(self):
+        for method in ('loads', 'dumps'):
+            with self.subTest(method=method), patch('json.' + method, side_effect=RecursionError):
+                with self.assertRaisesRegex(ValueError, 'nesting'):
+                    parse_appearance(b'{"selected":{}}', 'deep')
 
     def test_invalid_schema(self):
         for invalid in ('{', '[]', '{}', '{"selected":[]}',

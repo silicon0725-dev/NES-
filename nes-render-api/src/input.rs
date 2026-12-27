@@ -245,7 +245,8 @@ impl InputCollector {
         Self::default()
     }
 
-    /// 折叠一个事件（平台 drain 或宿主直注）。
+    /// 折叠一个事件（平台 drain 或宿主直注）。坐标或滚轮任一分量非有限时
+    /// 丢弃整个事件，保留此前有效输入；有限值计算溢出时饱和至同号极值。
     pub fn push(&mut self, ev: InputEvent) {
         match ev {
             InputEvent::Key { key, down } => {
@@ -262,6 +263,8 @@ impl InputCollector {
                 }
             }
             InputEvent::Char(c) => self.text.push(c),
+            InputEvent::MouseMove { x, y } | InputEvent::Wheel { x, y }
+                if !x.is_finite() || !y.is_finite() => {}
             InputEvent::MouseMove { x, y } => {
                 self.mouse = Vec2::new(x, y);
                 self.have_mouse = true;
@@ -284,8 +287,8 @@ impl InputCollector {
             InputEvent::Wheel { x, y } => {
                 // 量语义：同帧多事件相加（不覆盖 —— 与鼠标位置的"最新
                 // 即真相"不同）。
-                self.wheel.x += x;
-                self.wheel.y += y;
+                self.wheel.x = (self.wheel.x + x).clamp(f32::MIN, f32::MAX);
+                self.wheel.y = (self.wheel.y + y).clamp(f32::MIN, f32::MAX);
             }
         }
     }
@@ -295,7 +298,10 @@ impl InputCollector {
     /// 但 pressed 仍如实记录这次脉冲）。
     pub fn frame(&mut self) -> InputSnapshot {
         let mouse_delta = if self.have_mouse && self.have_baseline {
-            Vec2::new(self.mouse.x - self.last_mouse.x, self.mouse.y - self.last_mouse.y)
+            Vec2::new(
+                (self.mouse.x - self.last_mouse.x).clamp(f32::MIN, f32::MAX),
+                (self.mouse.y - self.last_mouse.y).clamp(f32::MIN, f32::MAX),
+            )
         } else {
             Vec2::new(0.0, 0.0)
         };
@@ -347,9 +353,10 @@ pub struct InputTrace {
 /// ```
 pub fn parse_trace(text: &str) -> Result<Vec<InputTrace>, String> {
     let mut out: Vec<InputTrace> = Vec::new();
+    let mut ordered = true;
     for (li, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = raw.split_once('#').map_or(raw, |(prefix, _)| prefix).trim();
+        if line.is_empty() {
             continue;
         }
         let mut toks = line.split_whitespace();
@@ -357,7 +364,16 @@ pub fn parse_trace(text: &str) -> Result<Vec<InputTrace>, String> {
             .next()
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| format!("第 {} 行：行首要帧号", li + 1))?;
-        let mut events = Vec::new();
+        // 直接写入当前帧，不为连续同帧的每一行分配临时事件数组。
+        let previous = out.last().map(|batch| batch.frame);
+        if previous != Some(frame) {
+            if previous.is_some_and(|last| last > frame) {
+                ordered = false;
+            }
+            out.push(InputTrace { frame, events: Vec::new() });
+        }
+        let events = &mut out.last_mut().expect("current frame exists").events;
+        let before = events.len();
         while let Some(tok) = toks.next() {
             let ev = match tok {
                 "key_down" | "key_up" => {
@@ -366,16 +382,24 @@ pub fn parse_trace(text: &str) -> Result<Vec<InputTrace>, String> {
                         .ok_or_else(|| format!("第 {} 行：未知键名 {name}", li + 1))?;
                     InputEvent::Key { key, down: tok == "key_down" }
                 }
-                "mouse_move" => {
-                    let x: f32 = toks
-                        .next()
-                        .and_then(|t| t.parse().ok())
-                        .ok_or_else(|| format!("第 {} 行：mouse_move 缺 X", li + 1))?;
-                    let y: f32 = toks
-                        .next()
-                        .and_then(|t| t.parse().ok())
-                        .ok_or_else(|| format!("第 {} 行：mouse_move 缺 Y", li + 1))?;
-                    InputEvent::MouseMove { x, y }
+                "mouse_move" | "wheel" => {
+                    let mut coordinate = |axis: &str| {
+                        let value = toks
+                            .next()
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .ok_or_else(|| format!("第 {} 行：{tok} 缺 {axis}", li + 1))?;
+                        if !value.is_finite() {
+                            return Err(format!("第 {} 行：{tok} {axis} 必须为有限值", li + 1));
+                        }
+                        Ok(value)
+                    };
+                    let x = coordinate("X")?;
+                    let y = coordinate("Y")?;
+                    if tok == "wheel" {
+                        InputEvent::Wheel { x, y }
+                    } else {
+                        InputEvent::MouseMove { x, y }
+                    }
                 }
                 "mouse_down" | "mouse_up" => {
                     let name = toks
@@ -403,30 +427,26 @@ pub fn parse_trace(text: &str) -> Result<Vec<InputTrace>, String> {
                         .ok_or_else(|| format!("第 {} 行：resize 缺高", li + 1))?;
                     InputEvent::Resize { w, h }
                 }
-                "wheel" => {
-                    let x: f32 = toks
-                        .next()
-                        .and_then(|t| t.parse().ok())
-                        .ok_or_else(|| format!("第 {} 行：wheel 缺 X", li + 1))?;
-                    let y: f32 = toks
-                        .next()
-                        .and_then(|t| t.parse().ok())
-                        .ok_or_else(|| format!("第 {} 行：wheel 缺 Y", li + 1))?;
-                    InputEvent::Wheel { x, y }
-                }
                 other => return Err(format!("第 {} 行：未知事件 {other}", li + 1)),
             };
             events.push(ev);
         }
-        if events.is_empty() {
+        if events.len() == before {
             return Err(format!("第 {} 行：帧 {frame} 无事件", li + 1));
         }
-        // 同帧多行合并；最终按帧号稳定排序（确定性口径）。
-        match out.iter_mut().find(|t| t.frame == frame) {
-            Some(t) => t.events.extend(events),
-            None => out.push(InputTrace { frame, events }),
-        }
     }
+    if ordered {
+        return Ok(out);
+    }
+    // 稳定排序后一次合并乱序重复帧，不再逐行扫描全部历史帧。
+    // dedup_by 的第一个参数是待删除的后项，必须追加到保留的前项。
     out.sort_by_key(|t| t.frame);
+    out.dedup_by(|later, earlier| {
+        if later.frame != earlier.frame {
+            return false;
+        }
+        earlier.events.append(&mut later.events);
+        true
+    });
     Ok(out)
 }

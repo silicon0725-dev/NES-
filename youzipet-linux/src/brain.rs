@@ -1,4 +1,7 @@
 //! Port of the original PetBrain: deterministic rules, persisted affinity, and dialogue.
+#[path = "locale.rs"]
+pub mod locale;
+use self::locale::Text;
 use std::{
     io,
     path::Path,
@@ -51,24 +54,6 @@ pub enum Mood {
     Dancing,
 }
 
-const PAT: &[&str] = &[
-    "唔……头顶暖暖的",
-    "再摸一下也可以哦",
-    "呼噜呼噜……",
-    "今天也辛苦啦",
-    "头发要乱掉啦",
-    "最喜欢你了",
-];
-const FEED: &[&str] = &["哇，是小点心！", "啊呜——好吃！", "谢谢你投喂", "能量满满！"];
-const DROP: &[&str] = &["咚……头有点晕", "放轻一点嘛", "站稳啦"];
-const IDLE: &[&str] = &[
-    "陪你待一会儿吧",
-    "窗外的云走得好慢",
-    "要不要换套新衣服？",
-    "嘿嘿，在看什么呀",
-];
-const DRESS: &[&str] = &["要试试哪一件？", "换装时间！"];
-
 /// Read the original progress.json affinity member without adding a JSON dependency.
 fn parse_affinity(text: &str) -> Option<i64> {
     let key = text.find("\"affinity\"")? + "\"affinity\"".len();
@@ -115,38 +100,38 @@ impl Brain {
         std::fs::rename(tmp, path)
     }
 
-    fn pick<'a>(lines: &'a [&'a str], roll: u64) -> &'a str {
+    fn pick(lines: &[&'static str], roll: u64) -> &'static str {
         lines[(roll as usize) % lines.len()]
     }
 
-    pub fn on_pat(&mut self, roll: u64) -> &'static str {
+    pub fn on_pat(&mut self, roll: u64, text: &Text) -> &'static str {
         self.affinity = self.affinity.saturating_add(1);
         self.mood = Mood::Happy;
-        Self::pick(PAT, roll)
+        Self::pick(&text.pat, roll)
     }
 
-    pub fn on_feed(&mut self, roll: u64) -> &'static str {
+    pub fn on_feed(&mut self, roll: u64, text: &Text) -> &'static str {
         self.affinity = self.affinity.saturating_add(3);
         self.mood = Mood::Eating;
-        Self::pick(FEED, roll)
+        Self::pick(&text.feed, roll)
     }
 
-    pub fn on_drop(&mut self, roll: u64) -> Option<&'static str> {
+    pub fn on_drop(&mut self, roll: u64, text: &Text) -> Option<&'static str> {
         self.mood = Mood::Idle;
-        (roll % 5 < 2).then(|| Self::pick(DROP, roll / 5))
+        (roll % 5 < 2).then(|| Self::pick(&text.drop, roll / 5))
     }
 
-    pub fn on_dance(&mut self) -> &'static str {
+    pub fn on_dance(&mut self, text: &Text) -> &'static str {
         self.mood = Mood::Dancing;
-        "一起跳舞吧！"
+        text.dance
     }
 
-    pub fn on_dress(roll: u64) -> &'static str {
-        Self::pick(DRESS, roll)
+    pub fn on_dress(roll: u64, text: &Text) -> &'static str {
+        Self::pick(&text.dress, roll)
     }
 
-    pub fn maybe_idle_chat(&self, roll: u64) -> Option<&'static str> {
-        (self.mood == Mood::Idle && roll % 20 < 7).then(|| Self::pick(IDLE, roll / 20))
+    pub fn maybe_idle_chat(&self, roll: u64, text: &Text) -> Option<&'static str> {
+        (self.mood == Mood::Idle && roll % 20 < 7).then(|| Self::pick(&text.idle, roll / 20))
     }
 
     pub fn set_idle(&mut self) {
@@ -156,6 +141,7 @@ impl Brain {
 
 #[cfg(test)]
 mod tests {
+    use super::locale::ZH;
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -188,9 +174,9 @@ mod tests {
             mood: Mood::Idle,
             affinity: 0,
         };
-        assert_eq!(brain.on_pat(0), PAT[0]);
+        assert_eq!(brain.on_pat(0, &ZH), ZH.pat[0]);
         assert_eq!((brain.affinity, brain.mood), (1, Mood::Happy));
-        assert_eq!(brain.on_feed(0), FEED[0]);
+        assert_eq!(brain.on_feed(0, &ZH), ZH.feed[0]);
         assert_eq!((brain.affinity, brain.mood), (4, Mood::Eating));
     }
 
@@ -200,9 +186,9 @@ mod tests {
             mood: Mood::Dragging,
             affinity: 9,
         };
-        assert_eq!(brain.on_drop(0), Some(DROP[0]));
-        assert_eq!(brain.on_drop(2), None);
-        assert_eq!(brain.on_dance(), "一起跳舞吧！");
+        assert_eq!(brain.on_drop(0, &ZH), Some(ZH.drop[0]));
+        assert_eq!(brain.on_drop(2, &ZH), None);
+        assert_eq!(brain.on_dance(&ZH), "一起跳舞吧！");
         assert_eq!(brain.mood, Mood::Dancing);
     }
 
@@ -212,10 +198,10 @@ mod tests {
             mood: Mood::Idle,
             affinity: 0,
         };
-        assert!(brain.maybe_idle_chat(0).is_some());
-        assert!(brain.maybe_idle_chat(7).is_none());
+        assert!(brain.maybe_idle_chat(0, &ZH).is_some());
+        assert!(brain.maybe_idle_chat(7, &ZH).is_none());
         brain.mood = Mood::Happy;
-        assert!(brain.maybe_idle_chat(0).is_none());
+        assert!(brain.maybe_idle_chat(0, &ZH).is_none());
         brain.set_idle();
         assert_eq!(brain.mood, Mood::Idle);
     }
@@ -230,18 +216,18 @@ mod tests {
         let mut brain = Brain::load(&path);
         let mut autosave = ProgressAutosave::new(&brain);
 
-        brain.on_dance();
+        brain.on_dance(&ZH);
         autosave.poll(&brain, &path, start).unwrap();
         assert!(!path.exists());
 
-        brain.on_pat(0);
+        brain.on_pat(0, &ZH);
         autosave.poll(&brain, &path, start).unwrap();
         assert_eq!(Brain::load(&path).affinity, 1);
 
         std::fs::create_dir(&blocked_tmp).unwrap();
-        brain.on_feed(0);
+        brain.on_feed(0, &ZH);
         assert!(autosave.poll(&brain, &path, start).is_err());
-        brain.on_pat(0);
+        brain.on_pat(0, &ZH);
         std::fs::remove_dir(&blocked_tmp).unwrap();
         autosave
             .poll(
@@ -257,7 +243,7 @@ mod tests {
         assert_eq!(Brain::load(&path).affinity, 5);
 
         std::fs::create_dir(&blocked_tmp).unwrap();
-        brain.on_feed(0);
+        brain.on_feed(0, &ZH);
         assert!(autosave
             .poll(&brain, &path, start + PROGRESS_RETRY)
             .is_err());
