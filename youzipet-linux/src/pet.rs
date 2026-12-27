@@ -131,19 +131,9 @@ fn prepare_outfit(
     let prepared = (|| -> Result<PreparedOutfit, Box<dyn std::error::Error>> {
         let launcher_path = launcher.as_ref().ok_or("missing launcher path")?;
         let checkout_path = checkout.as_ref().ok_or("missing asset checkout path")?;
-        let launcher_dir = launcher_path.parent().ok_or("invalid launcher path")?;
-        let installed_tool = launcher_dir.join("preview_youzipet.py");
-        let tools = if installed_tool.is_file() {
-            installed_tool
-        } else {
-            launcher_dir
-                .parent()
-                .ok_or("invalid launcher path")?
-                .join("nes-render-wgpu/tools/preview_youzipet.py")
-        };
         let mut command = std::process::Command::new("python3");
         command
-            .arg(tools)
+            .arg(launcher_path)
             .arg(checkout_path)
             .arg("--prepare-only")
             .arg("--output-dir")

@@ -71,8 +71,13 @@ def main():
     from preview_youzipet import main as launch
 
     asset_args = [str(checkout), *options]
-    if options in (['-h'], ['--help'], ['--list-presets']):
-        launch(appearance_path=appearance_path, argv=asset_args)
+    def extend_catalog(catalog):
+        from parts_studio import load_custom_parts
+        load_custom_parts(catalog, appearance_path.parent)
+
+    if options in (['-h'], ['--help'], ['--list-presets']) or options[:1] == ['--prepare-only']:
+        # The pet's reload worker must see the same registered sprites as startup.
+        launch(appearance_path=appearance_path, argv=asset_args, extend_catalog=extend_catalog)
         return
     binary = Path(os.environ.get('YOUZIPET_BIN', HERE / 'target' / 'release' / 'youzipet-linux'))
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -96,6 +101,7 @@ def main():
     try:
         launch(
             binary=binary.resolve(),
+            extend_catalog=extend_catalog,
             appearance_path=appearance_path,
             argv=asset_args,
             run=lambda command: run_with_optional_tray(command, pass_fds=(fd,)),

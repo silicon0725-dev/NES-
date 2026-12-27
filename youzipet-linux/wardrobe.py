@@ -15,7 +15,7 @@ import threading
 import time
 
 from PIL import Image
-from preview_youzipet import (appearance_rgb, load_appearance, load_catalog, outfit_layers, resize_rgba,
+from preview_youzipet import (sprite_path, appearance_rgb, load_appearance, load_catalog, outfit_layers, resize_rgba,
                               save_appearance, render_sprite_rgba, round_eye_image, write_outfit_bundle,
                               FANG_ID, EYE_WHITE_ID,
                               _hair_gradient_setting, _gradient_parameters, gradient_indices, _dual_colors,
@@ -704,7 +704,7 @@ def prepare_preview_rig(root, catalog, appearance, size=PREVIEW_SIZE, cancel=Non
     for sprite, tint, _, order in sorted(layers, key=lambda layer: layer[3]):
         if cancel is not None and cancel.is_set():
             return None
-        source = root / 'assets/parts' / Path(sprite['src']).name
+        source = sprite_path(root, sprite)
         target = max(1, round(sprite['w'] * scale_x)), max(1, round(sprite['h'] * scale_y))
         if source not in revisions:
             revisions[source] = _source_key(source)
@@ -890,7 +890,7 @@ def render_thumbnail(root, sprites, item, size=(200, 150)):
             continue
         try:
             layers.append((sprite, load_source_rgba(
-                root / 'assets/parts' / Path(sprite['src']).name)))
+                sprite_path(root, sprite))))
         except OSError:
             continue
     if not layers:
@@ -1075,7 +1075,9 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     tr = i18n.translator(language)
     if not Gtk.init_check()[0]:
         raise RuntimeError(tr('无法打开 GTK 显示'))
+    from parts_studio import load_custom_parts
     catalog = load_catalog(root)
+    load_custom_parts(catalog, saved.parent)
     load_free_colors(catalog['palettes'], saved)
     default_presets = wardrobe_defaults(catalog)
     preset_file = wardrobe_presets_path(saved)
@@ -1199,11 +1201,17 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     items = {item['id']: item for item in catalog['items']}
     category = Gtk.ComboBoxText()
     category.set_name('wardrobe-category')
-    for group in wardrobe_groups(catalog):
-        choices = tuple(wearable_ids(group, items))
-        category_parts[group['key']] = group, choices, frozenset(choices)
-        category.append(group['key'], f"{tr(group['name'])}  {len(choices)}")
-    category.set_active(0)
+    def fill_categories(active=None):
+        category_parts.clear()
+        category.remove_all()
+        for group in wardrobe_groups(catalog):
+            choices = tuple(wearable_ids(group, items))
+            category_parts[group['key']] = group, choices, frozenset(choices)
+            category.append(group['key'], f"{tr(group['name'])}  {len(choices)}")
+        if not active or not category.set_active_id(active):
+            category.set_active(0)
+
+    fill_categories()
     window.set_default_size(854, 640)
     studio = Gtk.Box(spacing=12)
     box.pack_start(studio, True, True, 0)
@@ -1447,6 +1455,9 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     files.pack_start(import_button, True, True, 0)
     files.pack_start(export_button, True, True, 0)
     files.pack_start(png_button, True, True, 0)
+    create = Gtk.MenuButton(label=tr('创作工具 ▴'))
+    create.set_name('wardrobe-create')
+    files.pack_start(create, False, False, 0)
     buttons.pack_start(random_button, True, True, 0)
     buttons.pack_start(clear_button, True, True, 0)
     buttons.pack_start(undo_button, True, True, 0)
@@ -2543,8 +2554,10 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         def repeat():
             nonlocal move_timer
             if (not closed and selected == focused_item and key == category.get_active_id()
-                    and button.get_mapped() and move_accessory(button, dx, dy)):
-                return True
+                    and button.get_mapped()):
+                # Never supersede a move before its preview can report failure.
+                if preview_pending or move_accessory(button, dx, dy):
+                    return True
             move_timer = None
             return False
 
@@ -3067,7 +3080,90 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
         start = min(part.get_opacity(), 0.65)
         transition(part, 130, lambda t: part.set_opacity(start + (1 - start) * t))
 
-    category.connect('changed', change_category)
+    def reload_parts():
+        nonlocal catalog, items, sprites, editor_parts, accessory_rows
+        # Replace whole indices: preview workers may still hold the previous lists.
+        updated = load_catalog(root)
+        load_custom_parts(updated, saved.parent)
+        new_items = {it['id']: it for it in updated['items']}
+        added = new_items.keys() - items.keys()
+        removed = items.keys() - new_items.keys()
+        if not added and not removed:
+            return
+        updated['palettes'] = catalog['palettes']
+        updated['presets'] = presets
+        catalog, items = updated, new_items
+        for key in ('items', 'sprites', 'groups'):
+            preset_catalog[key] = catalog[key]
+        sprites = {s['id']: s for s in catalog['sprites']}
+        editor_parts = accessory_rows = None
+        for key in removed:
+            thumbnails.pop(key, None)
+        new_part = next((it for it in reversed(catalog['items']) if it['id'] in added), None)
+        active = new_part['category'] if new_part else category.get_active_id()
+        with category.handler_block(category_changed):
+            fill_categories(active)
+        candidate = deepcopy(current)
+        for key, value in candidate['selected'].items():
+            if isinstance(value, list):
+                candidate['selected'][key] = [v for v in value if v not in removed]
+            elif isinstance(value, str) and value in removed:
+                candidate['selected'][key] = ''
+        if removed:
+            undo_history.clear()
+        if candidate != current:
+            show(candidate, reconcile_layers=True)
+        elif new_part:
+            change_category(category)
+        else:
+            refresh_editor()
+
+    def open_tool(entry, kind):
+        if current is None or closed:
+            return
+        dialog = Gtk.Window(title=entry.get_label(), transient_for=window, modal=True,
+                            destroy_with_parent=True)
+        dialog.set_name('studio-' + kind)
+        dialog.set_default_size(720, 560)
+        view = Gtk.ScrolledWindow()
+        dialog.add(view)
+        try:
+            if kind == 'audio':
+                from audio_studio import build_panel
+            elif kind == 'meme':
+                from meme_studio import build_panel
+            else:
+                from parts_studio import build_panel
+            panel = build_panel(Gtk, root, deepcopy(catalog), deepcopy(current), saved.parent, tr)
+            view.add(panel)
+        except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
+            dialog.destroy()
+            status.set_text(tr('无法打开创作工具：{exc}', exc=exc))
+            return
+
+        def finish(_):
+            if kind == 'parts' and not closed:
+                try:
+                    reload_parts()
+                except (OSError, ValueError, KeyError) as exc:
+                    status.set_text(tr('无法刷新自定义部件：{exc}', exc=exc))
+
+        dialog.connect('destroy', finish)
+        dialog.connect('key-press-event', lambda w, e: (w.close() or True)
+                       if e.keyval == Gdk.KEY_Escape else False)
+        dialog.show_all()
+        dialog.present()
+
+    tools = Gtk.Menu()
+    for kind, title in [('audio', tr('音乐与音效工作台')), ('meme', tr('Meme / 表情编辑')),
+                        ('parts', tr('自定义部件'))]:
+        entry = Gtk.MenuItem(label=title)
+        entry.set_name('wardrobe-tool-' + kind)
+        entry.connect('activate', open_tool, kind)
+        tools.append(entry)
+    tools.show_all()
+    create.set_popup(tools)
+    category_changed = category.connect('changed', change_category)
     combo.connect('changed', choose_preset)
     import_button.connect('clicked', choose_file)
     export_button.connect('clicked', export_file)

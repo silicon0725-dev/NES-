@@ -35,15 +35,19 @@ def main():
     exec_line = desktop_exec(app / 'start')
     app.mkdir(parents=True, exist_ok=True)
     entry.parent.mkdir(parents=True, exist_ok=True)
+    preview = HERE / 'preview_youzipet.py'
+    if not preview.is_file():
+        preview = HERE.parent / 'nes-render-wgpu/tools/preview_youzipet.py'
     for source, name in [(binary, 'youzipet-linux'), (library, 'libwgpu_native.so'),
                          (HERE / 'launch.py', 'launch.py'),
                          (HERE / 'pet_tray.py', 'pet_tray.py'),
                          *((HERE / name, name) for name in ('language.py', 'en.json', 'ja.json')),
-                         (HERE / 'wardrobe.py', 'wardrobe.py'),
+                         *((HERE / name, name) for name in ('wardrobe.py', 'audio_studio.py',
+                                                           'meme_studio.py', 'parts_studio.py')),
                          *((HERE / 'icons/lucide' / icon, f'icons/lucide/{icon}')
                            for icon in ('LICENSE', 'shuffle.svg', 'eraser.svg', 'undo-2.svg',
                                         'file-input.svg', 'file-output.svg', 'image-down.svg')),
-                         (HERE.parent / 'nes-render-wgpu/tools/preview_youzipet.py', 'preview_youzipet.py')]:
+                         (preview, 'preview_youzipet.py')]:
         target = app / name
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.resolve() != target.resolve():

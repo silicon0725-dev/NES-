@@ -302,6 +302,14 @@ def appearance_rgb(value, palettes):
         return None
 
 
+def sprite_path(root, sprite):
+    """Only a local registry can supply Path objects; JSON always supplies strings."""
+    src = sprite['src']
+    if isinstance(src, Path) and src.is_absolute():
+        return src
+    return root / 'assets/parts' / Path(src).name
+
+
 def side_hair_source(root, catalog, appearance, load_rgba=None, *, dominant_for_path=None):
     """Find the first front sprite's dominant opaque color once per outfit."""
     selected = appearance['selected']
@@ -315,7 +323,7 @@ def side_hair_source(root, catalog, appearance, load_rgba=None, *, dominant_for_
     sprite = next((s for s in catalog['sprites'] if s['id'] == front['sprites'][0]), None)
     if not sprite:
         return None
-    path = root / 'assets/parts' / Path(sprite['src']).name
+    path = sprite_path(root, sprite)
     if dominant_for_path is not None:
         return dominant_for_path(path)
     if load_rgba is None:
@@ -1550,7 +1558,7 @@ def write_outfit_bundle(root, catalog, preset, scratch, *, canceled=lambda: Fals
         item = item_by_id.get(layer.get('itemId'), {})
         w = max(1, round(layer['w'] * scale))
         h = max(1, round(layer['h'] * scale))
-        src = root / 'assets/parts' / Path(layer['src']).name
+        src = sprite_path(root, layer)
         # Base, reaction and live roles can reference the same catalog sprite.
         # Keep separate manifest entries, but render each mouth only once per bundle.
         mouth_key = (id(layer), tuple(tint) if tint is not None else None) if item.get('category') == 'mouth' else None
@@ -1634,7 +1642,7 @@ def write_outfit_bundle(root, catalog, preset, scratch, *, canceled=lambda: Fals
     return len(records), len(prepared_layers)
 
 
-def main(binary=None, run=None, appearance_path=None, argv=None):
+def main(binary=None, run=None, appearance_path=None, argv=None, *, extend_catalog=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('checkout', type=Path, help='directory containing data/ and assets/')
     parser.add_argument('--static', action='store_true', help='freeze the open-eyed rest pose')
@@ -1663,6 +1671,8 @@ def main(binary=None, run=None, appearance_path=None, argv=None):
         parser.error('--save-appearance requires --appearance or --preset')
     root = args.checkout
     catalog = load_catalog(root)
+    if extend_catalog is not None:
+        extend_catalog(catalog)
     if appearance_path is not None:
         load_free_colors(catalog.get('palettes', []), appearance_path)
     presets = {entry['name']: entry for entry in catalog['presets']}

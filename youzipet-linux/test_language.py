@@ -13,8 +13,9 @@ import language
 class LanguageTest(unittest.TestCase):
     def test_dictionary_keys_and_placeholders(self):
         root = Path(__file__).parent
-        tree = ast.parse((root / 'wardrobe.py').read_text(encoding='utf-8'))
-        required = {node.args[0].value for node in ast.walk(tree)
+        trees = [ast.parse((root / name).read_text(encoding='utf-8'))
+                 for name in ('wardrobe.py', 'audio_studio.py', 'meme_studio.py', 'parts_studio.py')]
+        required = {node.args[0].value for tree in trees for node in ast.walk(tree)
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                     and node.func.id == 'tr' and isinstance(node.args[0], ast.Constant)}
         tray = ast.parse((root / 'pet_tray.py').read_text(encoding='utf-8'))

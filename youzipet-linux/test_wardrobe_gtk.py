@@ -45,6 +45,50 @@ class WardrobeWindowTest(unittest.TestCase):
         parts.mkdir(parents=True)
         Image.new('RGBA', (20, 30), 'white').save(parts / 'sample.png')
 
+    def test_studio_menu_register_and_wear_without_restart(self):
+        import parts_studio
+        Gtk = self.Gtk
+        png = self.root / 'user.png'
+        image = Image.new('RGBA', parts_studio.CANVAS)
+        image.paste('blue', (660, 700, 810, 920))
+        image.save(png)
+
+        def open_all(c, commit, widgets):
+            entries = c['wardrobe-create'].get_popup().get_children()
+            self.assertEqual(len(entries), 3)
+            for kind, entry in zip(('audio', 'meme', 'parts'), entries):
+                entry.activate()
+                window = next(w for w in Gtk.Window.list_toplevels() if w.get_name() == 'studio-' + kind)
+                self.assertTrue(window.get_mapped())
+                self.assertTrue(window.get_modal())
+                if kind == 'parts':
+                    children = [window]
+                    for widget in children:
+                        if isinstance(widget, Gtk.Container):
+                            children.extend(widget.get_children())
+                    buttons = {w.get_label(): w for w in children if isinstance(w, Gtk.Button)}
+                    with patch.object(Gtk, 'FileChooserDialog') as chooser:
+                        dialog = chooser.return_value
+                        dialog.run.return_value = Gtk.ResponseType.OK
+                        dialog.get_filename.return_value = str(png)
+                        buttons['选择 PNG · 1'].clicked()
+                    self.assertTrue(buttons['登记部件'].get_sensitive())
+                    buttons['登记部件'].clicked()
+                window.destroy()
+            tiles = c['wardrobe-part'].get_children()
+            self.assertEqual(len(tiles), 3)
+            tiles[-1].get_child().clicked()
+            return True
+
+        def finish(c, commit, widgets):
+            commit.clicked()
+            return True
+
+        with patch.dict(os.environ, YOUZIPET_LANG='zh'):
+            self.assertTrue(self.exercise([open_all, finish], timeout=20))
+        key = parts_studio.records(self.saved.parent)[0]['id']
+        self.assertEqual(json.loads(self.saved.read_text())['selected']['front'], key)
+
     def test_required_tiles_allow_hair_and_top_only_with_dress(self):
         path = self.root / 'data/character_catalog.json'
         catalog = json.loads(path.read_text())
@@ -836,6 +880,8 @@ class WardrobeWindowTest(unittest.TestCase):
             offset = appearance.get('headwearOffsets', {}).get('hat', {})
             if offset.get('x') and not failures:
                 failures.append(offset['x'])
+                # A second hold tick must not cancel the first failed result.
+                time.sleep(.15)
                 raise OSError('move unavailable')
             return prepare(root, catalog, appearance, **kwargs)
 

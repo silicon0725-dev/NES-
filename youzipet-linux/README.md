@@ -6,7 +6,25 @@
 
 [已实现功能与操作指南](FEATURES.md) · [Android 移植进度](../ANDROID-PORTING-MATRIX.md)
 
+**衣橱 → 创作工具**：支持八步旋律与 WAV 编辑、表情 PNG/GIF 导出，以及按原版模板登记多分片自定义 PNG。音频试听需要 `gst-play-1.0` 或 `aplay`。详见[操作指南](FEATURES.md)。
+
 基于 NES 的 Linux 桌宠。当前支持带合成器的 X11/XWayland；不需要运行 Godot。角色素材从本地 YouZiPet 读取，不随本应用分发。
+
+## 预编译版 0.1.1：安装和升级
+
+从 [GitHub Releases](https://github.com/silicon0725-dev/NES-/releases/tag/youzipet-linux-v0.1.1) 下载 `youzipet-linux-0.1.1-x86_64.tar.gz` 和 `SHA256SUMS`。适用于 x86-64、glibc ≥ 2.35，需 X11/XWayland 合成器、X11/Xext/Xrender 运行库、Vulkan 驱动、Python 3.10+、Pillow ≥ 9.1 和 PyGObject/GTK 3。包内含 wgpu-native 29.0.1.1、Lucide 图标及许可，不含角色素材、用户数据或原版音乐。使用你有权使用的本地 YouziPet 目录，需含 `data/character_catalog.json` 与 `assets/parts/`。
+
+在下载目录执行（最后一个参数改成实际素材路径）：
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf youzipet-linux-0.1.1-x86_64.tar.gz
+cd youzipet-linux-0.1.1-x86_64
+./install.sh /absolute/path/YouziPet
+"${XDG_DATA_HOME:-$HOME/.local/share}/nes-youzipet/start"
+```
+
+升级前请先保存衣橱并退出旧版。使用同一安装命令覆盖应用文件，用户设置默认位于 `~/.config/nes-youzipet/`，不会被安装器覆盖。也可从应用菜单打开 YouZiPet Linux 或 YouZiPet 换装。
 
 ## 构建和启动
 
