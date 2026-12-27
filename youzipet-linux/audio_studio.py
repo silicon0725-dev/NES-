@@ -174,6 +174,7 @@ class Player:
 
 
 def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
+    from island_combo import IslandCombo
     from gi.repository import GLib, Pango
 
     prefs = config_dir / 'audio-studio.json'
@@ -189,7 +190,7 @@ def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
     def label(text):
         return Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=50)
 
-    source = Gtk.ComboBoxText(hexpand=True)
+    source = IslandCombo(Gtk, hexpand=True)
     for title in (tr('气泡'), tr('水滴'), tr('弹跳')):
         source.append_text(title)
     source.append_text(tr('八步音序'))
@@ -203,7 +204,7 @@ def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
     editor = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
     steps = []
     for i, note in enumerate(DEFAULT_STEPS):
-        step = Gtk.ComboBoxText()
+        step = IslandCombo(Gtk, )
         step.append_text(tr('休止'))
         for name in NOTES:
             step.append_text(name)
@@ -227,7 +228,7 @@ def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
     volume.set_value(level)
     volume.connect('format-value', lambda _, n: f'{n:.0f}%')
     row(label(tr('音量')), volume)
-    voice = Gtk.ComboBoxText(hexpand=True)
+    voice = IslandCombo(Gtk, hexpand=True)
     for key, title in zip(VOICES, (tr('原声'), tr('软糯'), tr('元气'), tr('奶声'))):
         voice.append(key, title)
     voice.set_active_id(preset)

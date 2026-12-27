@@ -133,7 +133,7 @@ class StudioTests(unittest.TestCase):
             dialog.get_filename.return_value = str(self.path)
             buttons['导入 WAV'].clicked()
             next(w for w in controls if isinstance(w, Gtk.Scale)).set_value(60)
-            next(w for w in controls if isinstance(w, Gtk.ComboBoxText) and w.get_active_id()).set_active_id('soft')
+            next(w for w in controls if hasattr(w, 'get_active_id') and w.get_active_id()).set_active_id('soft')
             buttons['试听一下'].clicked()
             tmp = Path(spawn.call_args.args[0][-1])
             dialog.get_filename.return_value = str(out)

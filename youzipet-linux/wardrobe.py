@@ -961,46 +961,43 @@ def theme_css(dark):
     #nes-wardrobe button.commit:active {{ background-color: #16b6a8; box-shadow: 0 1px 0 {shadow}; }}
     #nes-wardrobe button.commit label {{ color: #173c34; }}
 
-    /* Combo menus are separate popup windows, including those in the studios. */
+    menu.island-popup {{ background: {panel}; color: {ink}; border: 1px solid {border}; border-radius: 12px; padding: 4px; }}
+    menu.island-popup menuitem {{ background: {panel}; color: {ink}; border-radius: 8px; padding: 7px 10px; }}
+    menu.island-popup menuitem:hover {{ background: {hover}; }}
+    popover.island-popup treeview {{ background: {panel}; color: {ink}; }}
+    popover.island-popup treeview:selected {{ background: {hover}; color: {ink}; }}
+    /* Compact scrollable menus for keyboard, touch and tablet screens. */
+    .island-combo, .island-popup {{ font-family: "Nunito", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif; }}
+    .island-combo label, .island-popup label {{ color: {ink}; }}
+    popover.island-popup {{ background: {panel}; border: 1px solid {border}; border-radius: 14px; padding: 3px; color: {ink}; box-shadow: 0 3px 9px rgba(48, 37, 20, 0.15); }}
+    popover.island-popup scrolledwindow, popover.island-popup list {{ background: {panel}; color: {ink}; }}
+    popover.island-popup row {{ background: {panel}; color: {ink}; border-radius: 10px; min-height: 28px; }}
+    popover.island-popup row:hover, popover.island-popup row:selected {{ background: {hover}; color: {ink}; }}
+    .island-check {{ color: {mint}; opacity: 0; }}
+    popover.island-popup row:selected .island-check {{ opacity: 1; }}
+    .island-arrow {{ color: {mint}; }}
     .island-studio, .island-studio viewport {{ background-color: {bg}; color: {ink}; }}
     .island-studio label {{ color: {ink}; }}
-    .island-studio combobox, .island-popup, menu#gtk-combobox-popup-menu {{
+    .island-studio combobox {{
         font-family: "Nunito", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
     }}
-    #nes-wardrobe combobox button, .island-studio combobox button, #nes-wardrobe button.island-drop {{
+    #nes-wardrobe combobox button, .island-studio button.island-drop, #nes-wardrobe button.island-drop {{
         background: {panel}; color: {ink}; border: 1px solid {border}; border-radius: 15px;
         padding: 4px 10px; min-height: 22px; text-shadow: none;
         box-shadow: 0 2px 0 alpha({border}, 0.45);
         transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
     }}
-    #nes-wardrobe combobox button:hover, .island-studio combobox button:hover,
+    #nes-wardrobe combobox button:hover, .island-studio button.island-drop:hover,
     #nes-wardrobe button.island-drop:hover, #nes-wardrobe combobox button:checked,
-    .island-studio combobox button:checked, #nes-wardrobe button.island-drop:checked {{
+    .island-studio button.island-drop:checked, #nes-wardrobe button.island-drop:checked {{
         background-color: {hover}; border-color: {mint}; box-shadow: inset 0 0 0 1px alpha({mint}, 0.35);
     }}
-    .island-studio combobox button:focus {{ outline: 2px solid {focus}; outline-offset: -3px; }}
+    .island-studio button.island-drop:focus {{ outline: 2px solid {focus}; outline-offset: -3px; }}
     #nes-wardrobe combobox arrow, .island-studio combobox arrow {{
         color: {mint}; min-width: 12px; min-height: 12px; -gtk-icon-shadow: none;
     }}
     #nes-wardrobe combobox:disabled, .island-studio combobox:disabled {{ opacity: 0.55; }}
-    menu#gtk-combobox-popup-menu, menu.island-popup, popover.island-popup {{
-        background: {panel}; border: 1px solid {border}; border-radius: 14px;
-        padding: 5px; color: {ink}; box-shadow: 0 3px 9px rgba(48, 37, 20, 0.15);
-    }}
-    menu#gtk-combobox-popup-menu menuitem, menu.island-popup menuitem {{
-        background: transparent; color: {ink}; border-radius: 10px; padding: 5px 10px;
-        min-height: 21px; text-shadow: none;
-        transition: background-color 110ms ease-out, box-shadow 110ms ease-out;
-    }}
-    menu#gtk-combobox-popup-menu menuitem:hover, menu.island-popup menuitem:hover {{
-        background-color: {hover}; box-shadow: inset 3px 0 {mint}; color: {ink};
-    }}
-    menu.island-popup menuitem label, menu#gtk-combobox-popup-menu menuitem label {{ color: {ink}; }}
-    menu.island-popup menuitem:disabled, menu#gtk-combobox-popup-menu menuitem:disabled {{ opacity: 0.5; }}
-    popover.island-popup treeview.view {{ background: {panel}; color: {ink}; border-radius: 9px; }}
-    popover.island-popup treeview.view:hover, popover.island-popup treeview.view:selected {{
-        background-color: {hover}; color: {ink}; box-shadow: inset 3px 0 {mint};
-    }}
+    #nes-wardrobe button:disabled label {{ opacity: 0.5; }}
     #nes-wardrobe button:disabled label {{ opacity: 0.5; }}
     #nes-wardrobe button:focus, #nes-wardrobe entry:focus {{
         outline: 2px solid {focus}; outline-offset: -3px;
@@ -1111,6 +1108,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     gi.require_version('Gdk', '3.0')
     gi.require_version('GdkPixbuf', '2.0')
     from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+    from island_combo import IslandCombo
 
     import language as i18n
     language = i18n.current_language()
@@ -1183,7 +1181,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     theme.connect('clicked', toggle_theme)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
     window.add(box)
-    combo = Gtk.ComboBoxText()
+    combo = IslandCombo(Gtk, )
     combo.set_name('wardrobe-preset')
     combo.append_text(tr('选择原版预设…'))
     for preset in presets:
@@ -1199,7 +1197,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     commit.set_sensitive(False)
     toolbar.pack_end(commit, False, False, 0)
     toolbar.pack_end(theme, False, False, 0)
-    languages = Gtk.ComboBoxText()
+    languages = IslandCombo(Gtk, )
     languages.set_name('wardrobe-language')
     languages.get_accessible().set_name('语言 / 言語 / Language')
     languages.set_tooltip_text(tr('重启桌宠后生效'))
@@ -1241,7 +1239,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     # Reuse the category counts' scan; saved off-grid items stay outfit-specific.
     category_parts = {}
     items = {item['id']: item for item in catalog['items']}
-    category = Gtk.ComboBoxText()
+    category = IslandCombo(Gtk, )
     category.set_name('wardrobe-category')
     def fill_categories(active=None):
         category_parts.clear()
@@ -1279,9 +1277,8 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     browser.pack_start(layer_panel, False, False, 0)
     layer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     layer_panel.add(layer_box)
-    layer_choice = Gtk.ComboBoxText()
+    layer_choice = IslandCombo(Gtk, )
     layer_choice.set_name('wardrobe-layer')
-    layer_choice.get_cells()[0].set_property('ellipsize', Pango.EllipsizeMode.END)
     layer_header = Gtk.Box(spacing=4)
     layer_box.pack_start(layer_header, False, False, 0)
     layer_header.pack_start(layer_choice, True, True, 0)
@@ -1355,7 +1352,7 @@ def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
             GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, True, 8,
             width, height, width * 4)
 
-    accessory = Gtk.ComboBoxText()
+    accessory = IslandCombo(Gtk, )
     accessory.set_name('wardrobe-accessory')
     accessory.set_no_show_all(True)
     accessory.get_accessible().set_name(tr('选择要调整的配饰'))

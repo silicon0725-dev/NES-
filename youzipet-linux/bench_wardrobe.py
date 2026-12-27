@@ -63,8 +63,7 @@ def measure(root, warm_ms, *, pet=False, pet_pipe=None):
             preview = next(w for w in widgets if w.get_name() == 'wardrobe-preview')
             if not save.get_sensitive() or not preview.get_mapped() or preview.get_pixbuf() is None:
                 return True
-            combo = next(w for w in widgets if isinstance(w, Gtk.ComboBoxText)
-                         and w.get_name() == 'wardrobe-preset')
+            combo = next(w for w in widgets if w.get_name() == 'wardrobe-preset')
             commit = next(w for w in widgets if w.get_style_context().has_class('commit'))
             window.connect('destroy', lambda _: stamps.update(closed=perf_counter()))
             jobs.clear()

@@ -43,7 +43,7 @@ def main():
                          (HERE / 'pet_tray.py', 'pet_tray.py'),
                          *((HERE / name, name) for name in ('language.py', 'en.json', 'ja.json')),
                          *((HERE / name, name) for name in ('wardrobe.py', 'audio_studio.py',
-                                                           'meme_studio.py', 'parts_studio.py')),
+                                                           'meme_studio.py', 'parts_studio.py', 'island_combo.py')),
                          *((HERE / 'icons/lucide' / icon, f'icons/lucide/{icon}')
                            for icon in ('LICENSE', 'shuffle.svg', 'eraser.svg', 'undo-2.svg',
                                         'file-input.svg', 'file-output.svg', 'image-down.svg')),

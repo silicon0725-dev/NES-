@@ -55,7 +55,7 @@ class WardrobeWindowTest(unittest.TestCase):
         def check(c, commit, widgets):
             tools = c['wardrobe-create'].get_popup()
             menus = [tools, c['wardrobe-layer-drag'].get_popover()]
-            combos = [w for w in widgets if isinstance(w, Gtk.ComboBox)]
+            combos = [w for w in widgets if 'island-combo' in w.get_style_context().list_classes()]
             dialogs = []
             for entry in tools.get_children():
                 entry.activate()
@@ -64,13 +64,19 @@ class WardrobeWindowTest(unittest.TestCase):
                 dialogs.append(dialog)
                 children = [dialog]
                 for child in children:
-                    if isinstance(child, Gtk.ComboBox):
+                    if 'island-combo' in child.get_style_context().list_classes():
                         combos.append(child)
                     elif isinstance(child, Gtk.Container):
                         children.extend(child.get_children())
             self.assertGreaterEqual(len(combos), 20)
             for combo in combos:
-                menus.extend(Gtk.Menu.get_for_attach_widget(combo))
+                self.assertLessEqual(combo.scroll.get_max_content_height(), combo.max_height)
+                combo.set_active(0)
+                combo.popover.popup()
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                self.assertLessEqual(combo.popover.get_allocated_height(), combo.max_height)
+                menus.append(combo.popover)
             for panel, hover in [('rgb(255,253,245)', 'rgb(230,249,246)'),
                                  ('rgb(57,55,45)', 'rgb(37,77,69)')]:
                 for menu in menus:

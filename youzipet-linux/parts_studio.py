@@ -170,6 +170,7 @@ def remove(directory, key):
 
 
 def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
+    from island_combo import IslandCombo
     from gi.repository import GdkPixbuf, GLib
     from wardrobe import wardrobe_groups, wearable_ids
     items = {it['id']: it for it in catalog['items'] if not it.get('custom')}
@@ -182,7 +183,7 @@ def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
             box.add(widget)
         panel.pack_start(box, False, False, 0)
 
-    category, template, mode = (Gtk.ComboBoxText(hexpand=True) for _ in range(3))
+    category, template, mode = (IslandCombo(Gtk, hexpand=True) for _ in range(3))
     groups = {}
     for group in wardrobe_groups(catalog):
         choices = wearable_ids(group, items)

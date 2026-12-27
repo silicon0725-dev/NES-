@@ -118,6 +118,7 @@ def export(path, actor, motion, phase, text, background, speed):
 
 
 def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
+    from island_combo import IslandCombo
     from gi.repository import Gdk, GdkPixbuf, GLib
     import wardrobe
 
@@ -138,7 +139,7 @@ def build_panel(Gtk, root, catalog, appearance, config_dir, tr):
         return widget
 
     def choices(index, label, values):
-        combo = Gtk.ComboBoxText()
+        combo = IslandCombo(Gtk, )
         for value in values:
             combo.append(value, tr(value))
         combo.set_active(0)
