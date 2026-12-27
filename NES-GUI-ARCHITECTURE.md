@@ -15,9 +15,9 @@ NES 游戏引擎 GUI 子系统架构设计
 
 ## 0.1 审校状态与现有基线
 
-本文档定义 GUI 集成边界，不代表任何候选框架已经接入 NES，也不批准同时引入多个 GUI 依赖。nes-gui-api、nes-gui 和 nes-gui-render 是候选边界；只有在第一个原型证明存在真实共享语义后才创建。
+本文档定义 GUI 集成边界，不代表 egui、Slint、GPUI、Qt/QML 或 RmlUi 已接入 NES，也不批准同时引入多个 GUI 依赖。nes-gui-api、nes-gui、nes-gui-input 和 nes-gui-render 已有 NES-owned 原型；外部框架及窗口帧循环集成尚未验证。
 
-当前仓库已经有 NES 自己的场景 UI 状态、输入和 2D 渲染提取路径，但没有通用 GUI Backend 插件系统。现有 nes-render-api 是渲染契约，不应被 GUI 框架直接改写；窗口平台实现也不是跨平台统一抽象。Headless 运行和窗口编译仍需按目标平台分别验证。
+当前仓库有场景 UI 状态、输入/渲染提取路径、通用 GUI backend host、输入桥接和 overlay renderer 原型；尚无外部框架插件或接入 NES 窗口的绘制循环。nes-render-api 保持独立契约，GUI 输入和 overlay 原型复用其类型，但不改写场景语义。窗口平台实现也不是跨平台统一抽象，Headless 与窗口编译仍需按目标平台验证。
 
 Phase 0/1 实现状态（2026-12-27）：nes-gui-api/nes-gui 定义窗口上下文、类别化输入消费、多层生命周期、输入逆序路由与正序绘制合并。Host/Manager 拒绝非有限指针和滚轮值；backend render output 在合并前验证几何、颜色、圆角、文字和成对裁剪。初始化失败回滚、异常 shutdown 后终止关闭、动态增删 backend 与安全 Drop 均有覆盖。nes-gui-input 提供每窗口 InputBridge、ordered event route/dispatch、客户区像素位置、滚轮格数、UTF-16 文本码元配对和失焦清理；它复用 nes-render-api 输入类型，不修改事件定义。nes-gui-render 提供 Overlay 矩形、标签和裁剪原语，调用既有 RenderServer 控件接口，并有 headless 像素测试；目前没有圆角原语。GUI crates 各有独立测试，但尚未接入运行时窗口 surface、真实 GUI toolkit 或端到端交互；WGPU 像素验证需要匹配动态库。依赖方向守卫 15/15 通过。
 
