@@ -4,7 +4,7 @@ NES 是用 Rust 编写的 2D 引擎，以场景树、渲染命令和契约测试
 
 ## 在 Linux 上运行 YouZiPet
 
-**[下载 YouZiPet Linux 0.1.1（x86-64）](https://github.com/silicon0725-dev/NES-/releases/tag/youzipet-linux-v0.1.1)** · [安装与升级](youzipet-linux/README.md) · [功能指南](youzipet-linux/FEATURES.md)
+**[下载 YouZiPet Linux 0.1.1（x86-64）](https://github.com/silicon0725-dev/NES-/releases/tag/youzipet-linux-v0.1.1-r2)** · [安装与升级](youzipet-linux/README.md) · [功能指南](youzipet-linux/FEATURES.md)
 
 预编译包自带 wgpu-native，无需 Rust、Cargo 或 Godot，需准备本地角色素材。衣橱新增音乐与音效工作台、Meme PNG/GIF 编辑和自定义多分片部件。以下为源码运行方法。
 

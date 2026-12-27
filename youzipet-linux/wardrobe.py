@@ -1067,6 +1067,7 @@ def open_wardrobe(root, saved, *, show_pipe=None):
 def _open_wardrobe(root, saved, *, show_pipe=None, handoff=None, scratch=None):
     import gi
     gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
     gi.require_version('GdkPixbuf', '2.0')
     from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
