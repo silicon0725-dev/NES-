@@ -1,6 +1,6 @@
 # NES 2.0
 
-NES 是用 Rust 编写的 2D 引擎，以场景树、渲染命令和契约测试为核心。渲染后端通过手写 C ABI 动态加载 wgpu-native。引擎核心不依赖第三方 crate，媒体解码与 JavaScript 扩展通过独立适配层接入。GUI host、输入桥接与 Overlay crate 现提供独立 Phase 0/1 原型，尚未连接 NES 窗口循环或外部 GUI toolkit；详见 [NES-GUI-ARCHITECTURE](NES-GUI-ARCHITECTURE.md)。
+NES 是用 Rust 编写的 2D 引擎，以场景树、渲染命令和契约测试为核心。渲染后端通过手写 C ABI 动态加载 wgpu-native。引擎核心不依赖第三方 crate，媒体解码与 JavaScript 扩展通过独立适配层接入。GUI host、输入桥接与 Overlay crate 现提供独立 Phase 0/1 原型，尚未连接 NES 窗口循环或外部 GUI toolkit；详见 [NES-GUI-ARCHITECTURE](docs/nes-engine/NES-GUI-ARCHITECTURE.md)。
 
 ## 在 Linux 上运行 YouZiPet
 
@@ -77,11 +77,11 @@ cargo run --example subscene_reload    # 子场景热重载（改文件 -> 整�
 
 ## 文档
 
-长期架构提案：[ARC-0002｜多语言引擎架构（Polyglot Engine Architecture）](ARC-0002-polyglot-engine-architecture.md)（Proposed）。区分现有依赖与运行时契约、原生适配层和未来扩展 ABI。
+长期架构提案：[ARC-0002｜多语言引擎架构（Polyglot Engine Architecture）](docs/nes-engine/ARC-0002-polyglot-engine-architecture.md)（Proposed）。区分现有依赖与运行时契约、原生适配层和未来扩展 ABI。
 
-能力规划：[NES-CAPABILITY-MATRIX](NES-CAPABILITY-MATRIX.md)（Proposed，候选能力与验证优先级，不代表已实现）；GUI 架构与实现状态：[NES-GUI-ARCHITECTURE](NES-GUI-ARCHITECTURE.md)（Phase 0/1 原型；尚未接入 egui、RmlUi 或现有 NES 渲染契约）。
+能力规划：[NES-CAPABILITY-MATRIX](docs/nes-engine/NES-CAPABILITY-MATRIX.md)（Proposed，候选能力与验证优先级，不代表已实现）；GUI 架构与实现状态：[NES-GUI-ARCHITECTURE](docs/nes-engine/NES-GUI-ARCHITECTURE.md)（Phase 0/1 原型；尚未接入 egui、RmlUi 或现有 NES 渲染契约）。
 
-里程碑交付文档在本目录（`NES2.0_*.md`）：接口草案、M4 渲染接入各阶段、
+里程碑交付文档在 `docs/nes-engine/`（`NES2.0_*.md`）：接口草案、M4 渲染接入各阶段、
 M5 引擎组装层、S6 系列（窗口/Surface、tick 接线、序列化闭环、暂停与时间
 缩放、子场景嵌套/热重载/实例级覆盖/diff 回写/结构性覆盖）。每份文档含
 出口准则、语义裁决记录与遗留清单。
