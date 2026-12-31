@@ -14,7 +14,7 @@
 
 维护翻译：衣橱使用中文原文作键，托盘键以 `tray:` 开头。桌宠按钮、提示与对话使用 `zh.json`、`ja.json`、`en.json` 中的 `pet:` 键。在本目录修改桌宠词条后运行 `python3 generate_locale.py`，将生成的 `src/pet_text.rs` 一并保留并重新编译。普通 Cargo 构建无需运行 Python。
 
-[已实现功能与操作指南](FEATURES.md) · [Android 移植进度](../ANDROID-PORTING-MATRIX.md)
+[已实现功能与操作指南](FEATURES.md) · [Android 移植进度](../docs/nes-engine/ANDROID-PORTING-MATRIX.md)
 
 **衣橱 → 创作工具**：支持八步旋律与 WAV 编辑、表情 PNG/GIF 导出，以及按原版模板登记多分片自定义 PNG。音频试听需要 `gst-play-1.0` 或 `aplay`。详见[操作指南](FEATURES.md)。
 

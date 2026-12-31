@@ -93,4 +93,4 @@
 - **尚未提供**：多宠物、关卡与自由合成、原版完整音轨与事件混音、全量表情模板、分层 ZIP 或 MP4 导出。
 - **平台边界**：当前为 X11/XWayland 客户端，不是原生 Wayland 应用。衣橱使用 GTK，NES GUI 基础架构尚未替代它。
 
-更多原版对照、测试记录与尚未验证的行为见[Android 移植矩阵](../ANDROID-PORTING-MATRIX.md)。
+更多原版对照、测试记录与尚未验证的行为见[Android 移植矩阵](../docs/nes-engine/ANDROID-PORTING-MATRIX.md)。
