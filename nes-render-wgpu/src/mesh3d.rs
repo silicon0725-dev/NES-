@@ -1,4 +1,4 @@
-//! Experimental offscreen opaque triangle pipeline. No scene or asset dependencies.
+//! Experimental offscreen triangle pipeline. No scene or asset dependencies.
 use crate::{ffi, BackendError, FrameImage, GpuContext, RenderTarget};
 use std::{ffi::c_void, ptr};
 type Raw = *mut c_void;
@@ -52,8 +52,11 @@ impl Drop for Handle {
 }
 #[path = "mesh3d_environment.rs"]
 mod environment;
+#[path = "mesh3d_texture.rs"]
+mod texture;
 pub use environment::EnvironmentMap;
 pub use nes_render_api::frame3d::{Lighting, LocalLight, SurfaceResponse};
+pub use texture::{Address3D, Sampler3D, TextureStats3D};
 const FRAME_BYTES: u64 = 12 * 16;
 /// Static positions (xyz), unit normals and linear numeric RGB values in [0,1].
 #[derive(Clone, Copy)]
@@ -67,7 +70,7 @@ pub struct Vertex3D {
     /// Material response for this vertex.
     pub surface: SurfaceResponse,
 }
-/// Opaque RGB surface stored as tightly packed RGBA8; alpha is ignored.
+/// Tightly packed RGBA8; alpha is linear, independent of RGB encoding.
 pub struct Texture3DInput {
     /// Width in pixels.
     pub width: u32,
@@ -83,6 +86,42 @@ pub struct SurfaceMap {
     pub texture: std::rc::Rc<Texture3DInput>,
     /// Coordinates in triangle vertex order.
     pub uv: [[f32; 2]; 3],
+    /// Optional additional channels sharing UV0. Kept out of the dynamic vertex stream.
+    pub detail: Option<std::rc::Rc<PbrMaps>>,
+}
+/// Coverage of the base-color texture. Opaque ignores both alpha sources.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlphaMode {
+    /// Write depth normally.
+    #[default]
+    Opaque,
+    /// Keep fragments where texture alpha times factor reaches cutoff.
+    Mask {
+        /// Base color alpha.
+        factor: f32,
+        /// Inclusive threshold.
+        cutoff: f32,
+    },
+    /// Straight source-over with base color alpha as multiplier.
+    Blend(f32),
+}
+/// Linear data maps and sRGB emissive map. Factors follow glTF 2.0.
+pub struct PbrMaps {
+    /// Base-color coverage, fixed for the lifetime of the mesh pass.
+    pub alpha: AlphaMode,
+    /// Shade both sides, inverting the shading normal on back faces.
+    pub double_sided: bool,
+    /// Base color, metallic-roughness, AO, normal and emissive, respectively.
+    pub samplers: [Sampler3D; 5],
+    /// Roughness G, metalness B, occlusion R, tangent normals RGB, emission RGB.
+    /// The first two channels share one map, so there are four slots.
+    pub maps: [Option<std::rc::Rc<Texture3DInput>>; 4],
+    /// XY multiplier for the tangent-space normal.
+    pub normal_scale: f32,
+    /// Occlusion blend on indirect lighting.
+    pub strength: f32,
+    /// Linear emissive RGB multiplier.
+    pub emission: [f32; 3],
 }
 struct ShadowMap {
     view: Handle,
@@ -164,16 +203,83 @@ pub struct MeshPass<'a> {
     ctx: &'a GpuContext,
     target: RenderTarget,
     pipeline: Handle,
+    blend: Option<Handle>,
+    queues: DrawQueues,
     view: Handle,
     vertices: Handle,
     frame: Handle,
     count: u32,
     atlas: crate::TextureRegistry,
+    texture_stats: TextureStats3D,
     uv: Handle,
     shadow: Option<(ShadowMap, Handle)>,
     environment: [f32; 4],
 }
+#[derive(Default)]
+struct DrawQueues {
+    // Source ranges include the internal three-vertex sky prefix.
+    solid: Vec<std::ops::Range<u32>>,
+    // Sorted by source offset for partial updates. Sort only the scratch list by depth.
+    transparent: Vec<(u32, [f32; 3])>,
+    order: Vec<(u32, f32)>,
+}
+impl DrawQueues {
+    fn new(vertices: &[Vertex3D], maps: &[Option<SurfaceMap>]) -> Self {
+        let mut q = Self::default();
+        let mut start = 3;
+        for (i, m) in maps.iter().enumerate() {
+            if matches!(
+                m.as_ref().and_then(|m| m.detail.as_ref()).map(|d| d.alpha),
+                Some(AlphaMode::Blend(_))
+            ) {
+                let offset = 3 + i as u32 * 3;
+                if offset > start {
+                    q.solid.push(start..offset);
+                }
+                q.transparent.push((offset, [0.; 3]));
+                start = offset + 3;
+            }
+        }
+        let end = vertices.len() as u32 + 3;
+        if start < end {
+            q.solid.push(start..end);
+        }
+        q.update(0, vertices);
+        q
+    }
+    fn update(&mut self, first: usize, vertices: &[Vertex3D]) {
+        let base = 3 + first as u32 * 3;
+        let slot = self.transparent.partition_point(|(off, _)| *off < base);
+        for (off, center) in &mut self.transparent[slot..] {
+            let k = (*off - base) as usize;
+            if k >= vertices.len() {
+                break;
+            }
+            *center = std::array::from_fn(|j| {
+                vertices[k..k + 3]
+                    .iter()
+                    .map(|v| v.position[j])
+                    .sum::<f32>()
+                    / 3.
+            });
+        }
+    }
+    fn sort(&mut self, forward: [f32; 4]) {
+        self.order.clear();
+        self.order.extend(
+            self.transparent
+                .iter()
+                .map(|&(off, [x, y, z])| (off, x * forward[0] + y * forward[1] + z * forward[2])),
+        );
+        self.order
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
+}
 impl<'a> MeshPass<'a> {
+    /// Logical surface payload and reserved RGBA atlas space for this pass.
+    pub fn texture_stats(&self) -> TextureStats3D {
+        self.texture_stats
+    }
     /// Upload a whole triangle list once and allocate matching color and depth targets.
     pub fn new(
         ctx: &'a GpuContext,
@@ -221,62 +327,40 @@ impl<'a> MeshPass<'a> {
         {
             return Err(BackendError::ConfigMismatch("invalid triangle list".into()));
         }
+        let queues = DrawQueues::new(vertices, maps);
         let target = RenderTarget::with_padded_size(ctx, width, height)?;
         let api = ctx.api();
         let device = ctx.device();
-        use nes_render_api::RenderAssetKey;
-        let mut keys = std::collections::HashMap::new();
-        let mut atlas = crate::TextureRegistry::new(ctx)?;
-        for map in maps.iter().flatten() {
-            let texture = &map.texture;
-            let id = std::rc::Rc::as_ptr(texture);
-            if !keys.contains_key(&id) {
-                let key = RenderAssetKey::from_parts(keys.len() as u32 + 1, 1);
-                atlas.register(ctx, key, texture.width, texture.height, &texture.rgba)?;
-                keys.insert(id, key);
-            }
-        }
+        let mut pool = texture::Pool::new(ctx, maps, environment.is_some())?;
         let environment = if let Some(map) = environment {
-            let key = RenderAssetKey::from_parts(keys.len() as u32 + 1, 1);
-            atlas.register(
+            let key = pool.upload(
                 ctx,
-                key,
                 EnvironmentMap::WIDTH,
                 EnvironmentMap::HEIGHT,
                 &map.rgba,
             )?;
-            atlas
+            pool.atlas
                 .sample_info(key)
                 .ok_or_else(|| BackendError::ConfigMismatch("missing environment map".into()))?
                 .1
         } else {
             [0.; 4]
         };
-        // Resolve atlas coordinates only after the last potential registry growth.
         let mut uvs = vec![[0f32; 4]; vertices.len() + 3];
         for (i, map) in maps.iter().enumerate() {
             if let Some(map) = map {
-                let key = keys[&std::rc::Rc::as_ptr(&map.texture)];
-                let (_, [x, y, w, h]) = atlas
-                    .sample_info(key)
-                    .ok_or_else(|| BackendError::ConfigMismatch("missing surface map".into()))?;
-                let dx = w / map.texture.width as f32;
-                let dy = h / map.texture.height as f32;
+                let index = pool.index(map);
                 for (k, [u, v]) in map.uv.iter().copied().enumerate() {
-                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                        return Err(BackendError::ConfigMismatch(
-                            "UV outside unit square".into(),
-                        ));
+                    if !u.is_finite() || !v.is_finite() || u.abs().max(v.abs()) > 65536. {
+                        return Err(BackendError::ConfigMismatch("invalid surface UV".into()));
                     }
-                    uvs[3 + i * 3 + k] = [
-                        x + dx * 0.5 + u * (w - dx),
-                        y + dy * 0.5 + v * (h - dy),
-                        1.,
-                        0.,
-                    ];
+                    uvs[3 + i * 3 + k] = [u, v, (index + 2) as f32, pool.table as f32];
                 }
             }
         }
+        let atlas = pool.atlas;
+        let mut texture_stats = pool.stats;
+        texture_stats.atlas_bytes = atlas.capacity() as usize * 256 * 256 * 4;
         let shadow = shadows.then(|| ShadowMap::new(ctx)).transpose()?;
         let mut layouts = vec![atlas.bind_group_layout()];
         if let Some(map) = &shadow {
@@ -426,12 +510,59 @@ impl<'a> MeshPass<'a> {
         let pipeline = unsafe { (api.device_create_render_pipeline)(device, &desc) };
 
         let pipeline = Handle::new(pipeline, api.render_pipeline_release, "mesh pipeline")?;
+        let blend = if queues.transparent.is_empty() {
+            None
+        } else {
+            let over = |src_factor| ffi::BlendComponent {
+                operation: ffi::WGPU_BLEND_OPERATION_ADD,
+                src_factor,
+                dst_factor: ffi::WGPU_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            };
+            let state = ffi::BlendState {
+                color: over(ffi::WGPU_BLEND_FACTOR_SRC_ALPHA),
+                alpha: over(ffi::WGPU_BLEND_FACTOR_ONE),
+            };
+            let target = ffi::ColorTargetState {
+                blend: &state,
+                ..targets[0]
+            };
+            let fragment = ffi::FragmentState {
+                targets: &target,
+                ..fragment_state
+            };
+            let read_only = DepthState { write: 0, ..depth };
+            desc.fragment = &fragment;
+            desc.depth_stencil = (&read_only as *const DepthState).cast();
+            let handle = Handle::new(
+                unsafe { (api.device_create_render_pipeline)(device, &desc) },
+                api.render_pipeline_release,
+                "alpha blend pipeline",
+            )?;
+            desc.depth_stencil = (&depth as *const DepthState).cast();
+            Some(handle)
+        };
         let shadow = if let Some(map) = shadow {
+            // Alpha testing needs the atlas, never the depth map being written.
+            let caster_layout = ffi::PipelineLayoutDescriptor {
+                bind_group_layout_count: 1,
+                bind_group_layouts: layouts.as_ptr(),
+                ..Default::default()
+            };
+            let layout = Handle::new(
+                unsafe { (api.device_create_pipeline_layout)(device, &caster_layout) },
+                api.pipeline_layout_release,
+                "caster layout",
+            )?;
+            let fragment = ffi::FragmentState {
+                entry_point: ffi::StringView::from_static("fs_caster"),
+                target_count: 0,
+                targets: ptr::null(),
+                ..fragment_state
+            };
             desc.label = ffi::StringView::from_static("nes-sun-depth");
-            desc.layout = ptr::null_mut();
+            desc.layout = layout.0;
             desc.vertex.entry_point = ffi::StringView::from_static("vs_shadow");
-            desc.vertex.buffer_count = 2;
-            desc.fragment = ptr::null();
+            desc.fragment = &fragment;
             let caster = Handle::new(
                 unsafe { (api.device_create_render_pipeline)(device, &desc) },
                 api.render_pipeline_release,
@@ -479,11 +610,14 @@ impl<'a> MeshPass<'a> {
             ctx,
             target,
             pipeline,
+            blend,
+            queues,
             view,
             vertices,
             frame,
             count,
             atlas,
+            texture_stats,
             uv,
             shadow,
             environment,
@@ -524,6 +658,7 @@ impl<'a> MeshPass<'a> {
         if vertices.is_empty() {
             return Ok(());
         }
+        self.queues.update(first, vertices);
         let mut data = Vec::with_capacity(vertices.len() * 12);
         Self::pack(&mut data, vertices);
         // SAFETY: the checked range fits the buffer including the sky prefix;
@@ -648,7 +783,23 @@ impl<'a> MeshPass<'a> {
                     u64::from(self.count) * 48,
                 );
                 (api.render_pass_encoder_set_vertex_buffer)(p, 1, self.frame.0, 0, FRAME_BYTES);
-                (api.render_pass_encoder_draw)(p, self.count - 3, 1, 3, 0);
+                (api.render_pass_encoder_set_bind_group)(
+                    p,
+                    0,
+                    self.atlas.bind_group(),
+                    0,
+                    ptr::null(),
+                );
+                (api.render_pass_encoder_set_vertex_buffer)(
+                    p,
+                    2,
+                    self.uv.0,
+                    0,
+                    u64::from(self.count) * 16,
+                );
+                for r in &self.queues.solid {
+                    (api.render_pass_encoder_draw)(p, r.end - r.start, 1, r.start, 0);
+                }
                 (api.render_pass_encoder_end)(p);
             }
             depth.view = self.view.0;
@@ -689,7 +840,19 @@ impl<'a> MeshPass<'a> {
                 0,
                 u64::from(self.count) * 16,
             );
-            (api.render_pass_encoder_draw)(pass.0, self.count, 1, 0, 0);
+            if let Some(blend) = &self.blend {
+                (api.render_pass_encoder_draw)(pass.0, 3, 1, 0, 0);
+                for r in &self.queues.solid {
+                    (api.render_pass_encoder_draw)(pass.0, r.end - r.start, 1, r.start, 0);
+                }
+                self.queues.sort(rows[2]);
+                (api.render_pass_encoder_set_pipeline)(pass.0, blend.0);
+                for &(offset, _) in &self.queues.order {
+                    (api.render_pass_encoder_draw)(pass.0, 3, 1, offset, 0);
+                }
+            } else {
+                (api.render_pass_encoder_draw)(pass.0, self.count, 1, 0, 0);
+            }
             (api.render_pass_encoder_end)(pass.0);
         }
         drop(pass);

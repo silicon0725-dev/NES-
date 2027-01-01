@@ -21,8 +21,8 @@
 
 #![forbid(unsafe_code)]
 
-use ::image::AnimationDecoder as _;
 use crate::MediaError;
+use ::image::AnimationDecoder as _;
 
 /// 解码完成的图像：尺寸 + RGBA8 像素（行主序、每像素 4 字节）。
 ///
@@ -38,6 +38,30 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
     /// 动图帧数（GIF 如实数出；静态图 `None`）。首帧已解码进 `rgba`。
     pub frame_count: Option<u32>,
+}
+
+/// Radiance RGBE decoded without the display transform or 8-bit quantization.
+pub struct HdrImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<f32>,
+}
+
+/// Limit allocation before decoding the pixels (up to one 4K panorama).
+pub fn decode_hdr(data: &[u8]) -> Result<HdrImage, MediaError> {
+    use ::image::{codecs::hdr::HdrDecoder, DynamicImage, ImageDecoder};
+    let decoder = HdrDecoder::new(data).map_err(map_image_error)?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width > 4096 || height > 2048 {
+        return Err(MediaError::Decode(
+            "HDR dimensions outside 1..4096 x 1..2048".into(),
+        ));
+    }
+    let rgb = DynamicImage::from_decoder(decoder)
+        .map_err(map_image_error)?
+        .into_rgb32f()
+        .into_raw();
+    Ok(HdrImage { width, height, rgb })
 }
 
 /// 从内存字节解码一张图像为 RGBA8（格式按内容探测）。
@@ -60,7 +84,12 @@ pub fn decode_image(data: &[u8]) -> Result<DecodedImage, MediaError> {
     };
     let rgba = img.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
-    Ok(DecodedImage { width, height, rgba: rgba.into_raw(), frame_count })
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+        frame_count,
+    })
 }
 
 /// `image::ImageError` -> [`MediaError`] 的一次性归一（边界处收口，
@@ -87,7 +116,8 @@ mod tests {
     fn encode_png(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
         let img = ::image::RgbaImage::from_raw(w, h, px.to_vec()).expect("像素缓冲");
         let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, ::image::ImageFormat::Png).expect("编码 PNG");
+        img.write_to(&mut out, ::image::ImageFormat::Png)
+            .expect("编码 PNG");
         out.into_inner()
     }
 
@@ -138,27 +168,19 @@ mod tests {
         {
             let mut enc = ::image::codecs::gif::GifEncoder::new(&mut out);
             let frame_px = |v: u8| vec![v; 2 * 2 * 4];
-            enc.encode_frame(
-                ::image::Frame::from_parts(
-                    ::image::RgbaImage::from_raw(2, 2, frame_px(10)).unwrap(),
-                    0,
-                    0,
-                    ::image::Delay::from_saturating_duration(
-                        std::time::Duration::from_millis(100),
-                    ),
-                ),
-            )
+            enc.encode_frame(::image::Frame::from_parts(
+                ::image::RgbaImage::from_raw(2, 2, frame_px(10)).unwrap(),
+                0,
+                0,
+                ::image::Delay::from_saturating_duration(std::time::Duration::from_millis(100)),
+            ))
             .expect("编码第一帧");
-            enc.encode_frame(
-                ::image::Frame::from_parts(
-                    ::image::RgbaImage::from_raw(2, 2, frame_px(200)).unwrap(),
-                    0,
-                    0,
-                    ::image::Delay::from_saturating_duration(
-                        std::time::Duration::from_millis(100),
-                    ),
-                ),
-            )
+            enc.encode_frame(::image::Frame::from_parts(
+                ::image::RgbaImage::from_raw(2, 2, frame_px(200)).unwrap(),
+                0,
+                0,
+                ::image::Delay::from_saturating_duration(std::time::Duration::from_millis(100)),
+            ))
             .expect("编码第二帧");
             // enc 在此 drop：GIF 尾部帧元数据随 drop 收尾。
         }
@@ -173,9 +195,13 @@ mod tests {
     #[test]
     fn t_img04_garbage_reports_unsupported_format() {
         // 明确不是任何已收录格式的字节：如实报 UnsupportedFormat。
-        let err = decode_image(b"\x00this is not an image at all\x01\x02").expect_err("垃圾字节必须被拒");
+        let err =
+            decode_image(b"\x00this is not an image at all\x01\x02").expect_err("垃圾字节必须被拒");
         assert_eq!(err, MediaError::UnsupportedFormat);
-        assert!(err.to_string().contains("格式不支持"), "Display 中文指名：{err}");
+        assert!(
+            err.to_string().contains("格式不支持"),
+            "Display 中文指名：{err}"
+        );
     }
 
     #[test]
@@ -194,7 +220,9 @@ mod tests {
 
     #[test]
     fn t_img06_error_display_is_chinese_named() {
-        assert!(MediaError::UnsupportedFormat.to_string().contains("格式不支持"));
+        assert!(MediaError::UnsupportedFormat
+            .to_string()
+            .contains("格式不支持"));
         let d = MediaError::Decode("像素流损坏".into());
         assert!(d.to_string().contains("媒体解码失败") && d.to_string().contains("像素流损坏"));
         let io = MediaError::Io("disk full".into());

@@ -100,6 +100,7 @@ pub fn parse_with(text: &str, materials: &Materials) -> Result<Mesh, String> {
                     }
                     let map = texture.map(|tex: &Rc<Texture3DInput>| SurfaceMap {
                         texture: tex.clone(),
+                        detail: None,
                         uv: [uv[0], uv[k - 1], uv[k]],
                     });
                     mesh.0

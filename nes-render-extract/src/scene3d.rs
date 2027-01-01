@@ -9,6 +9,10 @@ pub trait Source3D {
     fn motion(&self, _id: NodeId) -> (Transform3D, bool) {
         (Transform3D::ID, false)
     }
+    /// Sample instance skin matrices and indicate time-dependent deformation.
+    fn skin(&self, _id: NodeId, _mesh: &str) -> Result<(Vec<JointMatrix>, bool), String> {
+        Ok((Vec::new(), false))
+    }
     /// Resolve a nonzero slot. Return true if the sampled surface is time dependent.
     fn material(&self, id: ResId) -> Result<(Material3D, bool), String> {
         Err(format!("unresolved material {id}"))
@@ -54,7 +58,12 @@ fn draw(
         None => return Err("missing material property".into()),
     };
     mat.validate()?;
+    let (joints, deforming) = source.skin(id, key)?;
+    if joints.iter().flatten().flatten().any(|x| !x.is_finite()) {
+        return Err("nonfinite joint palette".into());
+    }
     Ok(Some(MeshDrawData {
+        joints,
         mesh_key: key.clone(),
         world: [
             pose.vector([1., 0., 0.]),
@@ -72,7 +81,7 @@ fn draw(
                 emission: mat.emission,
             },
         },
-        dynamic: dynamic || animated,
+        dynamic: dynamic || animated || deforming,
     }))
 }
 /// Build an owned frame in one walk. Hidden ancestors suppress their entire subtree.

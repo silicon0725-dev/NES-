@@ -61,11 +61,15 @@ pub struct MaterialData {
     /// Lighting and emissive response.
     pub surface: SurfaceResponse,
 }
+/// Model-space joint × inverse bind, basis columns then translation.
+pub type JointMatrix = [[f32; 3]; 4];
 /// An opaque instance. No scene handles or graphics API resources cross this boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshDrawData {
     /// Host-resolved logical asset name.
     pub mesh_key: String,
+    /// Owned palette in skin joint order; empty for rigid instances.
+    pub joints: Vec<JointMatrix>,
     /// Three basis columns followed by world translation.
     pub world: [[f32; 3]; 4],
     /// Per-instance color multiplier.

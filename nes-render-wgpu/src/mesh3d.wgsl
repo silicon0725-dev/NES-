@@ -11,19 +11,20 @@ fn light_space(p: vec3f, sun: vec3f) -> vec3f {
     return vec3f(dot(p,right)/6.,dot(p,up)/6.,0.5-dot(p,sun)/20.);
 }
 
-@vertex fn vs_shadow(@location(0) pos: vec4f, @location(6) light: vec4f) -> @builtin(position) vec4f {
-    return vec4f(light_space(pos.xyz,light.xyz),1.);
+struct ShadowOut { @builtin(position) position: vec4f, @location(0) mapping: vec4f }
+@vertex fn vs_shadow(@location(0) pos: vec4f, @location(6) light: vec4f, @location(7) mapping: vec4f) -> ShadowOut {
+    return ShadowOut(vec4f(light_space(pos.xyz,light.xyz),1.),mapping);
 }
 
 struct Out {
     @builtin(position) position: vec4f,
     @location(0) color: vec3f,
-    @location(1) mapping: vec3f,
+    @location(1) mapping: vec4f,
     @location(2) shadow: vec4f,
     @location(3) world: vec3f,
     @location(4) normal: vec3f,
-    @location(5) direct_rgb: vec3f,
-    @location(6) ambient: vec3f,
+    @location(5) direct_rgb: vec4f,
+    @location(6) ambient: vec4f,
     @location(7) @interpolate(flat) pos0: vec4f,
     @location(8) @interpolate(flat) rgb0: vec4f,
     @location(9) @interpolate(flat) axis0: vec4f,
@@ -32,7 +33,7 @@ struct Out {
     @location(12) @interpolate(flat) axis1: vec4f,
     @location(13) @interpolate(flat) eye_mode: vec4f,
     @location(14) @interpolate(flat) sun_emission: vec4f,
-    @location(15) @interpolate(flat) environment: vec4f,
+    // Environment coordinates share the four light .w lanes to leave room for front_facing.
 }
 
 // One instance record holds the three view-projection rows and sun direction.
@@ -51,8 +52,10 @@ struct Out {
         var sky_out: Out;
         sky_out.position = vec4f(xy, 0.999999, 1.);
         sky_out.color = sky;
-        sky_out.ambient = vec3f(1.);
-        sky_out.environment = env;
+        sky_out.ambient = vec4f(vec3f(1.),env.x);
+        sky_out.direct_rgb.w = env.y;
+        sky_out.axis0.w = env.z;
+        sky_out.axis1.w = env.w;
         if env.z > 0. {
             // Interpolate unnormalized camera rays across the full-screen triangle.
             sky_out.mapping.z = -1.;
@@ -76,10 +79,10 @@ struct Out {
             - up.xyz * (up.w / dot(up.xyz,up.xyz))
             - forward.xyz * (forward.w / dot(forward.xyz,forward.xyz));
     }
-    return Out(clip, color.rgb, mapping.xyz,vec4f(light_space(pos.xyz,light.xyz),direct),
-        pos.xyz, n, select(sunlight.rgb * direct,sunlight.rgb,color.w<0.),
-        select(fill,ambient.rgb,color.w<0.), p0,c0,a0,p1,c1,a1,
-        vec4f(eye,color.w),vec4f(light.xyz,normal.w),env);
+    return Out(clip, color.rgb, mapping,vec4f(light_space(pos.xyz,light.xyz),direct),
+        pos.xyz, n, vec4f(select(sunlight.rgb * direct,sunlight.rgb,color.w<0.),env.y),
+        vec4f(select(fill,ambient.rgb,color.w<0.),env.x), p0,c0,a0,p1,c1,a1,
+        vec4f(eye,color.w),vec4f(light.xyz,normal.w));
 }
 
 // Cook-Torrance with GGX distribution, separable Smith masking and Schlick Fresnel.
@@ -155,41 +158,173 @@ fn display_color(hdr: vec3f) -> vec4f {
     let display = select(1.055*pow(mapped,vec3f(1./2.4))-0.055,12.92*mapped,mapped<=vec3f(0.0031308));
     return vec4f(display,1.);
 }
-fn surface(in: Out, visibility: f32) -> vec4f {
-    if in.mapping.z < 0. { return display_color(environment(in.environment,normalize(in.world),0)); }
+// Atlas metadata uses integer texel loads; each image keeps its own resolution.
+fn origin(tile: i32) -> vec2i {
+    let side = i32(textureDimensions(albedo).x)/256;
+    return vec2i(tile%side,tile/side)*256;
+}
+fn record(p: vec2i) -> vec4u { return vec4u(round(textureLoad(albedo,p,0)*255.)); }
+fn scalar(p: vec2i) -> f32 {
+    let a = record(p);
+    return bitcast<f32>(a.x | (a.y<<8u) | (a.z<<16u) | (a.w<<24u));
+}
+fn address(i: i32, size: i32, mode: u32) -> i32 {
+    if mode == 1u {return clamp(i,0,size-1);}
+    let period = select(size,size*2,mode==2u);
+    let q = ((i%period)+period)%period;
+    return select(q,period-1-q,q>=size);
+}
+struct Page { first:i32, size:vec2i, start:i32, flags:u32, color:bool }
+fn texel(page:Page, pos:vec2i) -> vec4f {
+    let x = address(pos.x,page.size.x,page.flags&3u);
+    let y = address(pos.y,page.size.y,(page.flags>>2u)&3u);
+    let k = page.start + y*page.size.x+x;
+    let p = origin(page.first+k/65536)+vec2i(k%256,(k/256)%256);
+    let c = textureLoad(albedo,p,0);
+    if page.color {return vec4f(linear_rgb(c.rgb), c.a);}
+    return c;
+}
+fn filtered(page:Page, uv:vec2f, linear:bool) -> vec4f {
+    let p = uv*vec2f(page.size);
+    if !linear {return texel(page,vec2i(floor(p)));}
+    let i = vec2i(floor(p-0.5));
+    let f = fract(p-0.5);
+    let a = mix(texel(page,i),texel(page,i+vec2i(1,0)),f.x);
+    let b = mix(texel(page,i+vec2i(0,1)),texel(page,i+vec2i(1,1)),f.x);
+    return mix(a,b,f.y);
+}
+fn down(page:Page) -> Page {
+    return Page(page.first,max(page.size/2,vec2i(1)),page.start+page.size.x*page.size.y,page.flags,page.color);
+}
+fn channel(p: vec2i, uv: vec2f, fallback: vec3f, g:Grad, color:bool) -> vec3f {
+    return rgba(p,uv,fallback,g,color).rgb;
+}
+fn rgba(p: vec2i, uv: vec2f, fallback: vec3f, g:Grad, color:bool) -> vec4f {
+    let a = record(p);
+    let tile = i32(a.x+256u*a.y);
+    if tile == 65535 { return vec4f(fallback,1.); }
+    let d = record(p+vec2i(10,0));
+    let size = vec2i(d.xz+d.yw*256u);
+    var page = Page(tile,size,0,a.z,color);
+    if a.w==1u {return texel(page,vec2i(floor(saturate(uv)*vec2f(size-1)+0.5)));}
+    let dx = g.u*vec2f(size);
+    let dy = g.v*vec2f(size);
+    let rho2 = max(dot(dx,dx),dot(dy,dy));
+    if rho2<=1. {return filtered(page,uv,(a.z&16u)!=0u);}
+    let linear = (a.z&32u)!=0u;
+    let mip = a.z>>6u;
+    if mip==0u {return filtered(page,uv,linear);}
+    let last = f32(firstLeadingBit(u32(max(size.x,size.y))));
+    let lod = min(last,0.5*log2(rho2));
+    let level = i32(select(round(lod),floor(lod),mip==2u));
+    for(var k=0;k<level;k++){page=down(page);}
+    let c = filtered(page,uv,linear);
+    if mip==2u && f32(level)<last {return mix(c,filtered(down(page),uv,linear),fract(lod));}
+    return c;
+}
+fn material_origin(mapping:vec4f) -> vec2i {
+    let id = i32(round(mapping.z))-2;
+    return origin(i32(round(mapping.w))) + vec2i((id%16)*16,id/16);
+}
+fn linear_rgb(c: vec3f) -> vec3f {
+    return select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
+}
+struct Grad { x: vec3f, y: vec3f, u: vec2f, v: vec2f }
+// Derivatives must be evaluated before divergent sky and shadow branches.
+fn gradients(i: Out) -> Grad {
+    return Grad(dpdx(i.world),dpdy(i.world),dpdx(i.mapping.xy),dpdy(i.mapping.xy));
+}
+fn perturb(n: vec3f, g: Grad, data: vec3f, scale: f32) -> vec3f {
+    let det = g.u.x*g.v.y-g.u.y*g.v.x;
+    let du = (g.x*g.v.y-g.y*g.u.y)*sign(det);
+    let dv = (g.y*g.u.x-g.x*g.v.x)*sign(det);
+    let t = du-n*dot(n,du);
+    if abs(det)<1e-12 || dot(t,t)<1e-24 { return n; }
+    let tangent = normalize(t);
+    let bitangent = cross(n,tangent)*sign(dot(cross(n,tangent),dv));
+    let local = (2.*data-1.)*vec3f(scale,scale,1.);
+    let result = tangent*local.x + bitangent*local.y + n*local.z;
+    if dot(result,result)<1e-12 { return n; }
+    return normalize(result);
+}
+// Flags live in byte 3 of the base material word. Legacy maps keep their winding.
+fn coverage(p:vec2i, flags:u32, alpha:f32, front:bool) -> f32 {
+    if (flags&6u)==2u && !front { discard; }
+    let mode = flags>>3u;
+    if mode==1u && alpha<scalar(p+vec2i(15,0)) { discard; }
+    if mode==2u { return alpha*scalar(p+vec2i(15,0)); }
+    return 1.;
+}
+@fragment fn fs_caster(in: ShadowOut, @builtin(front_facing) front:bool) {
+    let uv=in.mapping.xy;
+    let g=Grad(vec3f(0.),vec3f(0.),dpdx(uv),dpdy(uv));
+    if in.mapping.z>1.5 {
+        let p=material_origin(in.mapping);
+        let flags=record(p).w;
+        var a=1.;
+        if (flags>>3u)==1u { a=rgba(p,uv,vec3f(1.),g,false).a; }
+        _ = coverage(p,flags,a,front);
+    }
+}
+fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> vec4f {
+    let env=vec4f(in.ambient.w,in.direct_rgb.w,in.axis0.w,in.axis1.w);
+    if in.mapping.z < 0. { return display_color(environment(env,normalize(in.world),0)); }
     var b: Brdf;
+    var opacity=1.;
     if in.eye_mode.w < 0. {
         let packed = u32(-1.-in.eye_mode.w);
-        let rough = max(0.08, f32(packed & 255u)/255.);
-        let metal = f32(packed >> 8u)/255.;
-        var srgb = in.color;
-        if in.mapping.z > 0.5 {
-            srgb *= textureSampleLevel(albedo, nearest, in.mapping.xy, 0.).rgb;
+        var rough = f32(packed & 255u)/255.;
+        var metal = f32(packed >> 8u)/255.;
+        var n = normalize(in.normal);
+        var ao = 1.;
+        var emissive = vec3f(0.);
+        var base = linear_rgb(in.color);
+        if in.mapping.z > 1.5 {
+            let p = material_origin(in.mapping);
+            let uv = in.mapping.xy;
+            let tex = rgba(p,uv,vec3f(1.),g,true);
+            let flags = record(p).w;
+            opacity = coverage(p,flags,tex.a,front);
+            base *= tex.rgb;
+            let mr = channel(p+vec2i(1,0),uv,vec3f(1.),g,false);
+            rough *= mr.g;
+            metal *= mr.b;
+            ao = mix(1.,channel(p+vec2i(2,0),uv,vec3f(1.),g,false).r,scalar(p+vec2i(6,0)));
+            let normal = channel(p+vec2i(3,0),uv,vec3f(0.5,0.5,1.),g,false);
+            n = perturb(n,g,normal,scalar(p+vec2i(5,0)));
+            if !front && (flags&4u)!=0u { n = -n; }
+            emissive = channel(p+vec2i(4,0),uv,vec3f(1.),g,true) *
+                vec3f(scalar(p+vec2i(7,0)),scalar(p+vec2i(8,0)),scalar(p+vec2i(9,0)));
         }
-        let base = select(pow((srgb+0.055)/1.055,vec3f(2.4)),srgb/12.92,srgb<=vec3f(0.04045));
-        b = Brdf(base, normalize(in.normal), normalize(in.eye_mode.xyz-in.world),metal,rough*rough*rough*rough);
-        let direct = reflectance(b,in.sun_emission.xyz)*in.direct_rgb*visibility;
+        rough = max(0.08,rough);
+        b = Brdf(base, n, normalize(in.eye_mode.xyz-in.world),metal,rough*rough*rough*rough);
+        let direct = reflectance(b,in.sun_emission.xyz)*in.direct_rgb.rgb*visibility;
         let local = local_light(in,in.pos0,in.rgb0,in.axis0,b)+local_light(in,in.pos1,in.rgb1,in.axis1,b);
-        if in.environment.z > 0. {
-            return display_color(direct + local + image_light(in.environment,b,rough) + base*in.sun_emission.w);
+        if env.z > 0. {
+            return vec4f(display_color(direct + local + image_light(env,b,rough)*ao + emissive + base*in.sun_emission.w).rgb,opacity);
         }
-        return display_color(direct + local + base*(in.ambient + in.sun_emission.w));
+        return vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity);
     }
-    let lit = in.color * (in.ambient + in.direct_rgb * visibility
+    let lit = in.color * (in.ambient.rgb + in.direct_rgb.rgb * visibility
         + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b));
     if in.mapping.z > 0.5 {
-        let base = textureSampleLevel(albedo, nearest, in.mapping.xy, 0.).rgb;
-        return vec4f(lit * base, 1.);
+        let p=material_origin(in.mapping);
+        let base = rgba(p,in.mapping.xy,vec3f(1.),g,false);
+        return vec4f(lit * base.rgb, coverage(p,record(p).w,base.a,front));
     }
     return vec4f(lit, 1.);
 }
 
-@fragment fn fs_main(in: Out) -> @location(0) vec4f { return surface(in,1.); }
+@fragment fn fs_main(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f { return surface(in,1.,gradients(in),front); }
 
-@fragment fn fs_shadow(in: Out) -> @location(0) vec4f {
+@fragment fn fs_shadow(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f {
+    let g = gradients(in);
     let p = in.shadow.xyz;
-    let direct = in.shadow.w;
-    if direct <= 0. || any(abs(p.xy)>=vec2f(1.)) || p.z<=0. || p.z>=1. { return surface(in,1.); }
+    var direct = in.shadow.w;
+    if !front && in.mapping.z>1.5 && (record(material_origin(in.mapping)).w&4u)!=0u {
+        direct=max(0.,-dot(normalize(in.normal),in.sun_emission.xyz));
+    }
+    if direct <= 0. || any(abs(p.xy)>=vec2f(1.)) || p.z<=0. || p.z>=1. { return surface(in,1.,g,front); }
     let size = vec2i(textureDimensions(shadow_map));
     let pixel = vec2i((p.xy*vec2f(0.5,-0.5)+0.5)*vec2f(size));
     var bias = 0.00055 + 0.0017*(1.-direct);
@@ -206,5 +341,5 @@ fn surface(in: Out, visibility: f32) -> vec4f {
         }
     }
     // Keep ambient illumination; attenuate only the directional component.
-    return surface(in,1.-blocked/9.);
+    return surface(in,1.-blocked/9.,g,front);
 }

@@ -1,6 +1,8 @@
 //! Application composition root. The renderer never imports nes-scene.
 #[path = "../../../nes-render-wgpu/examples/island/demo.rs"]
 mod demo;
+mod gltf;
+mod hdr;
 mod lighting;
 mod material;
 mod obj;
@@ -56,6 +58,9 @@ struct InstanceData {
 struct Scene3D {
     library: material::Library,
     meshes: HashMap<String, Rc<Mesh>>,
+    skins: HashMap<String, gltf::Skin>,
+    players: HashMap<NodeId, gltf::Player>,
+    bends: HashMap<NodeId, Vec<gltf::Bend>>,
 
     root_version: u64,
     tree: SceneTree,
@@ -86,6 +91,9 @@ impl Scene3D {
         let mut tree = SceneTree::new("root");
         let mut names = HashMap::from([("root", tree.root())]);
         let mut nodes = HashMap::<NodeId, InstanceData>::new();
+        let mut skins = HashMap::<String, gltf::Skin>::new();
+        let mut players = HashMap::new();
+        let mut bends = HashMap::<NodeId, Vec<gltf::Bend>>::new();
         let mut meshes = HashMap::<String, Rc<Mesh>>::new();
         let mut rig = lighting::Rig::default();
         let mut library = material::Library::default();
@@ -166,8 +174,8 @@ impl Scene3D {
                     }
                     let image = nes_media::decode_image(&bytes)
                         .map_err(|e| err(&format!("{file}: {e:?}")))?;
-                    if image.width.max(image.height) > nes_render_wgpu::TextureRegistry::TILE_PX {
-                        return Err(err("texture exceeds 256x256"));
+                    if image.width.max(image.height) > 2048 {
+                        return Err(err("texture exceeds 2048x2048"));
                     }
                     textures.insert(
                         p.clone(),
@@ -183,6 +191,72 @@ impl Scene3D {
             }
             if matches!(fields[0], "sun" | "ambient" | "point" | "spot") {
                 rig.parse(&mut tree, &fields).map_err(|e| err(&e))?;
+                continue;
+            }
+            if let ["play", name, clip, rate, offset, mode, tail @ ..] = fields.as_slice() {
+                let id = *names
+                    .get(name)
+                    .ok_or_else(|| err("play requires previous instance"))?;
+                let Some(Value::Str(key)) = tree.prop(id, "mesh_key") else {
+                    return Err(err("play requires a mesh"));
+                };
+                let skin = skins.get(key).ok_or_else(|| err("play requires a skin"))?;
+                let index = |x: &str| -> Result<usize, String> {
+                    let i = x.parse().map_err(|_| err("invalid clip index"))?;
+                    skin.clips.check(i).map_err(|e| err(&e))?;
+                    Ok(i)
+                };
+                let looping = match *mode {
+                    "loop" => true,
+                    "once" => false,
+                    _ => return Err(err("expected loop or once")),
+                };
+                let transition = match tail {
+                    [] => None,
+                    ["to", target, start, length] => {
+                        let start = number(start)?;
+                        let length = number(length)?;
+                        if start < 0. || length < 0. {
+                            return Err(err("negative transition time"));
+                        }
+                        Some((index(target)?, start, length))
+                    }
+                    _ => return Err(err("expected to CLIP START LENGTH")),
+                };
+                let player = gltf::Player {
+                    clip: index(clip)?,
+                    rate: number(rate)?,
+                    offset: number(offset)?,
+                    looping,
+                    transition,
+                };
+                if players.insert(id, player).is_some() {
+                    return Err(err("duplicate player"));
+                }
+                continue;
+            }
+            if let ["bend", name, joint, degrees, period, phase] = fields.as_slice() {
+                let id = *names
+                    .get(name)
+                    .ok_or_else(|| err("bend requires previous instance"))?;
+                let Some(Value::Str(key)) = tree.prop(id, "mesh_key") else {
+                    return Err(err("bend requires a mesh"));
+                };
+                let skin = skins
+                    .get(key)
+                    .ok_or_else(|| err("bend requires a skinned mesh"))?;
+                let bend = gltf::Bend {
+                    joint: joint.parse().map_err(|_| err("invalid joint"))?,
+                    degrees: number(degrees)?,
+                    period: number(period)?,
+                    phase: number(phase)?,
+                };
+                let list = bends.entry(id).or_default();
+                if bend.period <= 0. || list.iter().any(|b| b.joint == bend.joint) {
+                    return Err(err("invalid bend period or duplicate joint"));
+                }
+                skin.palette(&[bend], 0., None).map_err(|e| err(&e))?;
+                list.push(bend);
                 continue;
             }
             if let ["motion", name, yaw, lift, roll, period, phase] = fields.as_slice() {
@@ -248,10 +322,22 @@ impl Scene3D {
                         if !p.starts_with(base) || !p.is_file() {
                             return Err(err("asset must be a file inside the scene directory"));
                         }
-                        obj::parse_with(&read(&p, 16 * 1024 * 1024)?, &materials)
-                            .map_err(|e| err(&format!("{key}: {e}")))?
+                        if matches!(p.extension().and_then(|s| s.to_str()), Some("gltf" | "glb")) {
+                            gltf::load(&p, base).map(|(mesh, skin)| {
+                                if let Some(s) = skin {
+                                    skins.insert(key.into(), s);
+                                }
+                                mesh
+                            })
+                        } else {
+                            obj::parse_with(&read(&p, 16 * 1024 * 1024)?, &materials)
+                        }
+                        .map_err(|e| err(&format!("{key}: {e}")))?
                     };
                     meshes.insert(key.into(), Rc::new(resource));
+                }
+                if fields.len() == 14 && meshes[key].0.iter().any(|face| face.3.pbr.is_some()) {
+                    return Err(err("glTF owns its materials"));
                 }
                 triangles += meshes[key].0.len();
                 if triangles > 1_000_000 {
@@ -297,6 +383,9 @@ impl Scene3D {
         Ok(Self {
             library,
             meshes,
+            skins,
+            bends,
+            players,
 
             root_version: tree.props(tree.root()).unwrap().version(),
             tree,
@@ -357,7 +446,16 @@ impl Scene3D {
             }
             let material = draw.material;
             let response = material.surface;
-            for (index, Face(points, color, map, _, normals)) in asset.0.iter().enumerate() {
+            for (index, Face(points, color, map, source, normals)) in asset.0.iter().enumerate() {
+                let response = if source.pbr.is_some() {
+                    *source
+                } else {
+                    response
+                };
+                let (points, normals) = match self.skins.get(&draw.mesh_key) {
+                    Some(s) => s.deform(index, &draw.joints, *points, *normals)?,
+                    None => (*points, *normals),
+                };
                 let xyz = points.map(|V(x, y, z)| {
                     let [x, y, z] = draw.point([x, y, z]);
                     V(x, y, z)
@@ -405,6 +503,21 @@ impl Scene3D {
 }
 struct Sample<'a>(&'a Scene3D, f32);
 impl Source3D for Sample<'_> {
+    fn skin(
+        &self,
+        id: NodeId,
+        key: &str,
+    ) -> Result<(Vec<nes_render_extract::frame3d::JointMatrix>, bool), String> {
+        let Some(skin) = self.0.skins.get(key) else {
+            return Ok((Vec::new(), false));
+        };
+        let bends = self.0.bends.get(&id).map_or(&[][..], Vec::as_slice);
+        let player = self.0.players.get(&id);
+        Ok((
+            skin.palette(bends, self.1, player)?,
+            !bends.is_empty() || player.is_some(),
+        ))
+    }
     fn motion(&self, id: NodeId) -> (Transform3D, bool) {
         let scene = self.0;
         let version = scene.tree.props(id).unwrap().version();
@@ -455,12 +568,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut update = |t: f32, mesh: &mut Mesh| -> Result<_, String> {
         world.bake(&world.frame(t)?, mesh, false)
     };
-    let motion = world.library.animated() || world.nodes.values().any(|node| node.motion.is_some());
+    let motion = !world.players.is_empty()
+        || !world.bends.is_empty()
+        || world.library.animated()
+        || world.nodes.values().any(|node| node.motion.is_some());
     demo::run(
         world.build(&first)?,
         lights(&first),
         scene.as_deref(),
         first.camera.map(camera),
         if motion { Some(&mut update) } else { None },
+        Some(hdr::load),
     )
 }

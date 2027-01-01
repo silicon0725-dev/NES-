@@ -1,0 +1,9 @@
+camera shot 0 3.45 7.6 -16 0 34
+ambient b5ceff 0.18
+sun -0.6 1 -0.85 fff1da 4
+point 0 3 3 7 ffeab5 4
+stage root @plinth 0 -0.22 0 0 0 0 4.7 1 4.3 68778c stone.mat3d
+stand root @plinth 0 0 0 0 0 0 0.98 1 0.9 32436a stone.mat3d
+center root glass.gltf 0 0 0 0 0 0 1.38 1.38 1.38 ffffff
+left root glass.gltf -2.22 -0.22 0 0 20 0 0.86 0.86 0.86 ffffff
+right root glass.gltf 2.22 -0.22 0 0 -20 0 0.86 0.86 0.86 ffffff

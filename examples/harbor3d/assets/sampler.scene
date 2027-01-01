@@ -1,0 +1,5 @@
+camera shot 0 2.05 5.5 -9 0 32
+ambient b5ceff 0.14
+sun 0 1 0.8 fff1da 3.5
+stage root @plinth 0 0 0 0 0 0 4 1 3 455570 stone.mat3d
+pair root sampler.gltf 0 0 0 0 0 0 1 1 1 ffffff

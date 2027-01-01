@@ -128,12 +128,14 @@ pub fn camera(yaw: f32, pitch: f32, distance: f32) -> Camera {
 }
 pub type Animate<'a> =
     dyn FnMut(f32, &mut Mesh) -> Result<Vec<std::ops::Range<usize>>, String> + 'a;
+type HdrLoader = fn(&str, f32) -> Result<nes_render_wgpu::mesh3d::EnvironmentMap, String>;
 pub fn run(
     mut mesh: Mesh,
     lights: impl Into<Lights>,
     scene: Option<&str>,
     scene_camera: Option<Camera>,
     mut animate: Option<&mut Animate<'_>>,
+    load_hdr: Option<HdrLoader>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let lights = lights.into();
     let mut args = std::env::args().skip(1);
@@ -163,6 +165,28 @@ pub fn run(
         }
         mode = args.next();
     }
+    let hdr = if mode.as_deref() == Some("--hdr") {
+        if !native || environment {
+            return Err("--hdr requires --wgpu and replaces --environment".into());
+        }
+        let load = load_hdr.ok_or("--hdr is available in harbor3d")?;
+        let path = args.next().ok_or("missing HDR file")?;
+        mode = args.next();
+        let mut ev = 0f32;
+        if mode.as_deref() == Some("--ev") {
+            ev = args.next().ok_or("missing HDR exposure")?.parse()?;
+            if !(-16. ..=16.).contains(&ev) {
+                return Err("expected HDR exposure in -16..16 EV".into());
+            }
+            mode = args.next();
+        }
+        Some((load, path, ev))
+    } else {
+        None
+    };
+    if mode.as_deref() == Some("--ev") {
+        return Err("--ev must follow --hdr FILE".into());
+    }
     let mut time = 0f32;
     if mode.as_deref() == Some("--time") {
         time = args.next().ok_or("missing seconds")?.parse()?;
@@ -172,11 +196,20 @@ pub fn run(
         }
     }
     if mode.as_deref() == Some("--view") {
+        if args.next().is_some() {
+            return Err("--view must be last".into());
+        }
         let status = std::process::Command::new("python3")
             .args(["-c", include_str!("view.py")])
             .arg(std::env::current_exe()?)
             .args([W.to_string(), H.to_string()])
-            .arg(if shadows && environment {
+            .arg(if hdr.is_some() {
+                if shadows {
+                    "wgpu+shadows+hdr"
+                } else {
+                    "wgpu+hdr"
+                }
+            } else if shadows && environment {
                 "wgpu+shadows+environment"
             } else if environment {
                 "wgpu+environment"
@@ -192,7 +225,7 @@ pub fn run(
             } else {
                 "static"
             })
-            .args(scene.into_iter().flat_map(|path| ["--scene", path]))
+            .args(std::env::args().skip(1).take(std::env::args().len() - 2))
             .status()?;
         if !status.success() {
             return Err("viewer failed".into());
@@ -215,7 +248,11 @@ pub fn run(
     let mut gpu = if let Some(ctx) = &ctx {
         let vertices: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
         let maps: Vec<_> = mesh.0.iter().map(|face| face.2.clone()).collect();
-        let environment = environment.then(nes_render_wgpu::mesh3d::EnvironmentMap::studio);
+        let environment = if let Some((load, path, ev)) = hdr {
+            Some(load(&path, ev)?)
+        } else {
+            environment.then(nes_render_wgpu::mesh3d::EnvironmentMap::studio)
+        };
         Some(nes_render_wgpu::mesh3d::MeshPass::with_environment(
             ctx,
             W as u32,
@@ -228,6 +265,9 @@ pub fn run(
     } else {
         None
     };
+    if let Some(pass) = &gpu {
+        eprintln!("{:?}", pass.texture_stats());
+    }
     let mut previous = None;
     let mut draw =
         |img: &mut Image, cam: Camera, seconds: f32| -> Result<(), Box<dyn std::error::Error>> {

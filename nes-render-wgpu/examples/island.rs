@@ -8,7 +8,7 @@ use demo::camera;
 use demo::Mesh;
 use raster::*;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    demo::run(Mesh::island(), V(-0.5, 1., 0.65), None, None, None)
+    demo::run(Mesh::island(), V(-0.5, 1., 0.65), None, None, None, None)
 }
 #[test]
 #[ignore = "requires wgpu-native and an adapter"]

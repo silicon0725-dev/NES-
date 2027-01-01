@@ -1,5 +1,108 @@
 use super::*;
 #[test]
+fn skin_bind_pose_blending_and_rewind() {
+    let world = Scene3D::load(&assets().join("bloom.scene")).unwrap();
+    let bind = world.frame(0.).unwrap();
+    let sample = world.frame(1.).unwrap();
+    let flowers = sample
+        .draws
+        .iter()
+        .filter(|d| !d.joints.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(flowers.len(), 3);
+    assert_eq!(flowers.iter().filter(|d| d.dynamic).count(), 2);
+    let mut rotations = Vec::new();
+    for d in &flowers {
+        let m = d.joints[3];
+        rotations.push(m[0][1].atan2(m[0][0]).to_degrees().round() as i32);
+    }
+    rotations.sort();
+    assert_eq!(rotations, [-27, 0, 27]);
+    for d in &bind.draws {
+        for joint in &d.joints {
+            for (i, x) in joint.iter().flatten().enumerate() {
+                assert!((*x - if [0, 4, 8].contains(&i) { 1. } else { 0. }).abs() < 1e-5);
+            }
+        }
+    }
+    let mut mesh = world.build(&bind).unwrap();
+    let coords = |m: &Mesh| {
+        m.0.iter()
+            .map(|f| f.0.map(|V(x, y, z)| [x, y, z]))
+            .collect::<Vec<_>>()
+    };
+    let before = coords(&mesh);
+    let changed = world.bake(&sample, &mut mesh, false).unwrap();
+    let n = world.meshes["bloom.gltf"].0.len();
+    assert_eq!(changed.iter().map(|r| r.len()).sum::<usize>(), 2 * n);
+    let after = coords(&mesh);
+    assert_ne!(before, after);
+    for (i, p) in after.iter().enumerate() {
+        if !changed.iter().any(|r| r.contains(&i)) {
+            assert_eq!(*p, before[i]);
+        }
+    }
+    world.evaluate(0., &mut mesh, false).unwrap();
+    assert_eq!(before, coords(&mesh));
+    // A fractional weight on the first stem segment must interpolate translation.
+    let skin = &world.skins["bloom.gltf"];
+    let mut palette = flowers.iter().find(|d| !d.dynamic).unwrap().joints.clone();
+    palette[1][3][0] = 1.;
+    // Below 0.22 the stem is fixed. Inside the next 0.53 units, the
+    // generator quantizes the influence of joint 1 to normalized u8.
+    let (index, f) = world.meshes["bloom.gltf"]
+        .0
+        .iter()
+        .enumerate()
+        .find(|(_, f)| (0.4..0.6).contains(&f.0[1].1))
+        .unwrap();
+    let expected = ((f.0[1].1 - 0.22) / 0.53 * 255.).round() / 255.;
+    let (p, _) = skin.deform(index, &palette, f.0, f.4).unwrap();
+    assert!((p[1].0 - f.0[1].0 - expected).abs() < 1e-5);
+}
+#[test]
+fn clip_playback_and_transition() {
+    let pose = |args: &str, t: f32| {
+        let scene = Scene3D::parse(
+            &format!("a root bloom.gltf 0 0 0 0 0 0 1 1 1 ffffff\nplay a {args}"),
+            &assets(),
+        )
+        .unwrap();
+        scene.frame(t).unwrap().draws.remove(0).joints
+    };
+    let peak = pose("0 1 0 loop", 1.);
+    assert_eq!(peak, pose("0 0 1 once", 99.));
+    assert_eq!(peak, pose("0 2 0 loop", 2.5));
+    assert_eq!(peak, pose("0 -1 0 loop", 3.));
+    assert_eq!(pose("0 1 0 once", 5.), pose("0 1 0 loop", 0.));
+    let mix = "0 1 0 loop to 1 2 1";
+    assert_eq!(peak, pose(mix, 1.));
+    assert_eq!(pose(mix, 3.), pose("1 1 0 loop", 1.));
+    assert_eq!(pose("0 1 0 loop to 1 2 0", 2.), pose("1 1 0 loop", 0.));
+    let mid = pose(mix, 2.5);
+    let angle = mid[1][0][1].atan2(mid[1][0][0]).to_degrees();
+    assert!((angle + 4.75).abs() < 1e-4);
+    let spring = pose("1 1 0 loop", 0.5);
+    assert!((spring[2][3][1] - 0.125).abs() < 1e-5);
+    assert_eq!(spring[3][2][2], 1.);
+    assert_eq!(pose("1 1 0 loop", 1.)[3][2][2], 1.13);
+}
+#[test]
+fn reject_invalid_bend_commands() {
+    for cmd in [
+        "play a 2 1 0 loop",
+        "play a 0 NaN 0 loop",
+        "play a 0 1 0 loop to 1 1 -1",
+        "play a 0 1 0 loop\nplay a 1 1 0 once",
+        "bend a 4 10 1 0",
+        "bend a 1 10 0 0",
+        "bend a 0 10 1 0\nbend a 0 5 2 0",
+    ] {
+        let text = format!("a root bloom.gltf 0 0 0 0 0 0 1 1 1 ffffff\n{cmd}");
+        assert!(Scene3D::parse(&text, &assets()).is_err());
+    }
+}
+#[test]
 fn studio_materials_and_normals() {
     let world = Scene3D::load(&assets().join("studio.scene")).unwrap();
     let frame = world.frame(0.).unwrap();
@@ -15,6 +118,212 @@ fn studio_materials_and_normals() {
         [V(1., 1., 0.); 3],
     )[0];
     assert!((normal.0 * 2. - normal.1).abs() < 1e-6);
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn alpha_layers_follow_depth_and_partial_updates() {
+    use nes_render_wgpu::mesh3d::{
+        AlphaMode::*, MeshPass, PbrMaps, SurfaceMap, Texture3DInput, Vertex3D,
+    };
+    let mut vertices = Vec::new();
+    let mut maps = Vec::new();
+    let mut add = |z: f32, color, alpha, a: u8, reverse: bool, double_sided| {
+        let mut xy = [[-1., -1.], [1., -1.], [0., 1.]];
+        if reverse {
+            xy.swap(1, 2);
+        }
+        for [x, y] in xy {
+            vertices.push(Vertex3D {
+                position: [x * z, y * z, z],
+                normal: [0., 0., 1.],
+                color,
+                surface: nes_render_wgpu::mesh3d::SurfaceResponse {
+                    unlit: true,
+                    ..Default::default()
+                },
+            });
+        }
+        maps.push(Some(SurfaceMap {
+            uv: [[0.; 2]; 3],
+            texture: Rc::new(Texture3DInput {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 255, 255, a],
+            }),
+            detail: Some(Rc::new(PbrMaps {
+                alpha,
+                double_sided,
+                samplers: Default::default(),
+                maps: Default::default(),
+                normal_scale: 1.,
+                strength: 1.,
+                emission: [0.; 3],
+            })),
+        }));
+    };
+    // Intentionally submit near red before far blue. Opaque ignores texture alpha.
+    add(1., [1., 0., 0.], Blend(0.5), 255, false, false);
+    add(4., [0.; 3], Opaque, 0, false, false);
+    add(2., [0., 0., 1.], Blend(1.), 128, true, true);
+    add(
+        0.5,
+        [1.; 3],
+        Mask {
+            factor: 0.5,
+            cutoff: 0.5,
+        },
+        254,
+        false,
+        false,
+    );
+    add(0.4, [1.; 3], Opaque, 255, true, false);
+    add(5., [0., 1., 0.], Blend(1.), 255, false, false);
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let mut pass = MeshPass::configured(&ctx, 64, 32, &vertices, &maps, true).unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 1., 0.1],
+    ];
+    for (z, expected) in [
+        (1., [128, 0, 64, 255]),
+        (3., [64, 0, 128, 255]),
+        (1., [128, 0, 64, 255]),
+    ] {
+        for v in &mut vertices[..3] {
+            v.position[2] = z;
+        }
+        pass.update_triangles(0, &vertices[..3]).unwrap();
+        let image = pass.draw(rows).unwrap();
+        let k = (16 * 64 + 32) * 4;
+        let actual = &image.rgba[k..k + 4];
+        assert!(
+            actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{actual:?} vs {expected:?}"
+        );
+    }
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn negative_uv_address_modes_and_bilinear_weights() {
+    use nes_render_wgpu::mesh3d::{
+        Address3D::*, MeshPass, PbrMaps, Sampler3D, SurfaceMap, Texture3DInput, Vertex3D,
+    };
+    let texture = Rc::new(Texture3DInput {
+        width: 4,
+        height: 1,
+        rgba: vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ],
+    });
+    let mut maps = Vec::new();
+    let mut vertices = Vec::new();
+    for (i, axis) in [Repeat, Clamp, Mirror, Clamp].into_iter().enumerate() {
+        let x = i as f32 * 0.5 - 0.75;
+        for position in [[x - 0.24, -0.8, 1.], [x + 0.24, -0.8, 1.], [x, 0.8, 1.]] {
+            vertices.push(Vertex3D {
+                position,
+                normal: [0., 0., 1.],
+                color: [1.; 3],
+                surface: nes_render_wgpu::mesh3d::SurfaceResponse {
+                    unlit: true,
+                    ..Default::default()
+                },
+            });
+        }
+        let state = Sampler3D {
+            address: [axis, Clamp],
+            mag_linear: i == 3,
+            ..Default::default()
+        };
+        let detail = Rc::new(PbrMaps {
+            alpha: Default::default(),
+            double_sided: true,
+            samplers: [state; 5],
+            maps: Default::default(),
+            normal_scale: 1.,
+            strength: 1.,
+            emission: [0.; 3],
+        });
+        maps.push(Some(SurfaceMap {
+            texture: texture.clone(),
+            uv: [[if i == 3 { 0.25 } else { -0.375 }, 0.5]; 3],
+            detail: Some(detail),
+        }));
+    }
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let mut pass = MeshPass::configured(&ctx, 128, 32, &vertices, &maps, false).unwrap();
+    assert_eq!(pass.texture_stats().images, 1);
+    let img = pass
+        .draw([
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 1., 0.1],
+        ])
+        .unwrap();
+    for (i, expected) in [[0, 0, 255], [255, 0, 0], [0, 255, 0], [128, 128, 0]]
+        .into_iter()
+        .enumerate()
+    {
+        let k = (16 * 128 + i * 32 + 16) * 4;
+        let rgb = &img.rgba[k..k + 3];
+        assert!(
+            rgb.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{i}: {rgb:?}"
+        );
+    }
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn each_detail_map_changes_the_rendered_material() {
+    use nes_render_wgpu::mesh3d::{MeshPass, PbrMaps};
+    let scene = Scene3D::load(&assets().join("relief.scene")).unwrap();
+    let frame = scene.frame(0.).unwrap();
+    let rows = camera(frame.camera.unwrap()).rows(1., lights(&frame).0);
+    let mesh = scene.build(&frame).unwrap();
+    let vertices: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let original = mesh
+        .0
+        .iter()
+        .filter_map(|f| f.2.as_ref()?.detail.as_ref())
+        .find(|d| d.maps[0].is_some())
+        .unwrap();
+    let render = |skip: usize| {
+        let mut maps = original.maps.clone();
+        if skip < 4 {
+            maps[skip] = None;
+        }
+        let detail = Rc::new(PbrMaps { maps, ..**original });
+        let textures: Vec<_> = mesh
+            .0
+            .iter()
+            .map(|f| {
+                f.2.clone().map(|mut m| {
+                    if m.detail.as_ref().is_some_and(|d| Rc::ptr_eq(d, original)) {
+                        m.detail = Some(detail.clone());
+                    }
+                    m
+                })
+            })
+            .collect();
+        MeshPass::configured(&ctx, 128, 128, &vertices, &textures, false)
+            .unwrap()
+            .draw_lit(rows, &frame.lighting)
+            .unwrap()
+            .rgba
+    };
+    let all = render(4);
+    for slot in 0..4 {
+        let changed = all
+            .iter()
+            .zip(render(slot))
+            .filter(|(a, b)| a.abs_diff(*b) > 1)
+            .count();
+        assert!(changed > 50, "slot {slot}: {changed} changed channels");
+    }
 }
 #[test]
 #[ignore = "requires wgpu-native and an adapter"]

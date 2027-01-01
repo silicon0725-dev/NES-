@@ -1,0 +1,163 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "translation": [
+        0,
+        0.25,
+        0
+      ],
+      "children": [
+        1
+      ]
+    },
+    {
+      "mesh": 0,
+      "translation": [
+        0,
+        -0.25,
+        0
+      ],
+      "scale": [
+        1,
+        1.15,
+        1
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        },
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 4,
+          "material": 1
+        }
+      ]
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteLength": 25088,
+      "byteStride": 32
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 25088,
+      "byteLength": 5760
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 30848,
+      "byteLength": 2880
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "byteOffset": 0,
+      "componentType": 5126,
+      "count": 784,
+      "type": "VEC3",
+      "min": [
+        -0.85,
+        0,
+        -0.85
+      ],
+      "max": [
+        0.85,
+        2.11,
+        0.85
+      ]
+    },
+    {
+      "bufferView": 0,
+      "byteOffset": 12,
+      "componentType": 5126,
+      "count": 784,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 0,
+      "byteOffset": 24,
+      "componentType": 5126,
+      "count": 784,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5123,
+      "count": 2880,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5123,
+      "count": 1440,
+      "type": "SCALAR"
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "vase.buf",
+      "byteLength": 33728
+    }
+  ],
+  "images": [
+    {
+      "uri": "wave.png"
+    }
+  ],
+  "textures": [
+    {
+      "source": 0
+    }
+  ],
+  "materials": [
+    {
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicFactor": 0,
+        "roughnessFactor": 0.23
+      }
+    },
+    {
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          1,
+          0.52,
+          0.1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 0.29
+      }
+    }
+  ]
+}

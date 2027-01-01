@@ -4,8 +4,8 @@ import sys
 import tkinter as tk
 import time
 
-exe, width, height, backend, motion, *scene = sys.argv[1:]
-cmd = [exe, *scene] + ['--' + flag for flag in backend.split('+') if flag != 'cpu']
+exe, width, height, backend, motion, *render_args = sys.argv[1:]
+cmd = [exe, *render_args]
 root = tk.Tk()
 animated = motion == 'animated'
 root.title('NES 3D  /  ' + ('Harbor' if animated else 'Beacon Island') + '  /  ' + backend)
