@@ -1,7 +1,5 @@
 //! Static light rig: scene properties are authoritative; no GPU types in nes-scene.
 use super::*;
-use nes_render_wgpu::mesh3d::{Lighting, LocalLight};
-use nes_scene::NodeKindTag;
 
 fn rgb(s: &str) -> Result<i64, String> {
     if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -31,8 +29,8 @@ impl Rig {
     pub fn count(&self) -> usize {
         self.local.len() + usize::from(self.sun.is_some())
     }
-    pub fn contains(&self, id: NodeId) -> bool {
-        self.sun == Some(id) || self.local.contains(&id)
+    pub fn ambient(&self) -> [f32; 3] {
+        self.ambient.unwrap_or([0.55; 3])
     }
     pub fn parse(&mut self, t: &mut SceneTree, f: &[&str]) -> Result<(), String> {
         let mut put = |kind,
@@ -114,53 +112,5 @@ impl Rig {
             self.parse(t, &["sun", "-0.5", "1", "0.65"])?;
         }
         Ok(())
-    }
-    pub fn extract(&self, t: &SceneTree) -> Result<raster::Lights, String> {
-        let mut lighting = Lighting::default();
-        if let Some(a) = self.ambient {
-            lighting.ambient = a;
-        }
-        let mut sun = V(0., 1., 0.);
-        for (index, id) in self.sun.iter().chain(&self.local).copied().enumerate() {
-            let pose = t.world3d(id)?;
-            let float = |key: &str| match t.prop(id, key) {
-                Some(Value::F32(v)) if v.is_finite() => Ok(*v),
-                _ => Err(format!("invalid {key}")),
-            };
-            let Some(Value::I64(color)) = t.prop(id, "light_rgb") else {
-                return Err("invalid light color".into());
-            };
-            let power = if t.prop(id, "visible") == Some(&Value::Bool(false)) {
-                0.
-            } else {
-                float("energy")?
-            };
-            let intensity = radiance(*color, power);
-            let position = pose.point([0.; 3]);
-            let axis = pose.vector([0., 0., -1.]);
-            let [x, y, z] = axis;
-            let len = x.hypot(y).hypot(z);
-            if !len.is_finite() || len < 1e-6 {
-                return Err("degenerate light transform".into());
-            }
-            if index == 0 {
-                sun = V(-x, -y, -z);
-                lighting.sunlight = intensity;
-                continue;
-            }
-            let spot = t.kind_tag(id) == Some(NodeKindTag::SpotLight3D);
-            lighting.local[index - 1] = LocalLight {
-                position,
-                range: float("range")?,
-                radiance: intensity,
-                axis: if spot { axis.map(|a| a / len) } else { [0.; 3] },
-                cutoff_cos: if spot {
-                    float("cone_deg")?.to_radians().cos()
-                } else {
-                    0.
-                },
-            };
-        }
-        Ok(raster::Lights(sun, lighting))
     }
 }

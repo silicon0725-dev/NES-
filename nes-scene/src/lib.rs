@@ -80,6 +80,8 @@ pub mod schema;
 pub mod script;
 pub mod transform;
 pub mod transform3d;
+pub mod material3d;
+pub use material3d::Material3D;
 pub use transform3d::Transform3D;
 pub mod tree;
 pub mod ui;

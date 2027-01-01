@@ -1,4 +1,121 @@
 use super::*;
+#[test]
+fn studio_materials_and_normals() {
+    let world = Scene3D::load(&assets().join("studio.scene")).unwrap();
+    let frame = world.frame(0.).unwrap();
+    let materials: Vec<_> = frame
+        .draws
+        .iter()
+        .filter(|d| d.mesh_key == "@sphere")
+        .map(|d| d.material.surface.pbr.unwrap())
+        .collect();
+    assert_eq!(materials, [[1., 0.29], [0., 0.22], [0., 0.65]]);
+    let normal = studio::transform_normals(
+        [[2., 0., 0.], [0., 1., 0.], [0., 0., 1.], [8.; 3]],
+        [V(1., 1., 0.); 3],
+    )[0];
+    assert!((normal.0 * 2. - normal.1).abs() < 1e-6);
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn pbr_parameters_change_the_same_surface_and_rewind() {
+    let scene=Scene3D::parse("camera shot 0 0 4 0 0 40\nsun -1 1 1 ffffff 4\nball root @sphere 0 0 0 0 0 0 1 1 1 ffffff gold.mat3d",&assets()).unwrap();
+    let frame = scene.frame(0.).unwrap();
+    let rows = camera(frame.camera.unwrap()).rows(1., lights(&frame).0);
+    let mut vertices: Vec<_> = scene
+        .build(&frame)
+        .unwrap()
+        .0
+        .iter()
+        .flat_map(Face::vertices)
+        .collect();
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let mut pass =
+        nes_render_wgpu::mesh3d::MeshPass::configured(&ctx, 128, 128, &vertices, &[], false)
+            .unwrap();
+    let mut render = |params| {
+        for v in &mut vertices {
+            v.surface.pbr = Some(params)
+        }
+        pass.update_triangles(0, &vertices).unwrap();
+        pass.draw_lit(rows, &frame.lighting).unwrap().rgba
+    };
+    let smooth = render([1., 0.25]);
+    for other in [render([0., 0.25]), render([1., 0.85])] {
+        assert_eq!(smooth[..4], other[..4]);
+        assert!(
+            smooth
+                .iter()
+                .zip(other)
+                .filter(|(a, b)| a.abs_diff(*b) > 10)
+                .count()
+                > 200
+        );
+    }
+    assert_eq!(smooth, render([1., 0.25]));
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn environment_lights_a_metal_without_direct_lights_and_tracks_view() {
+    use nes_render_wgpu::mesh3d::{EnvironmentMap, MeshPass};
+    let scene = Scene3D::parse("sun 0 1 0 ffffff 0\nambient ffffff 0\nball root @sphere 0 0 0 0 0 0 1 1 1 ffffff gold.mat3d", &assets()).unwrap();
+    let frame = scene.frame(0.).unwrap();
+    let cam = |eye| {
+        raster::Camera {
+            eye,
+            target: V(0., 0., 0.),
+            fov_y: 0.8,
+        }
+        .rows(1., lights(&frame).0)
+    };
+    let mut verts: Vec<_> = scene
+        .build(&frame)
+        .unwrap()
+        .0
+        .iter()
+        .flat_map(Face::vertices)
+        .collect();
+    for v in &mut verts {
+        v.surface.pbr = Some([1., 0.1]);
+    }
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let map = EnvironmentMap::bake(|[x, _, z]| {
+        [
+            0.1 + (x * 0.5 + 0.5) * 3.0,
+            0.3,
+            0.1 + (z * 0.5 + 0.5) * 2.0,
+        ]
+    });
+    let mut plain = MeshPass::configured(&ctx, 96, 96, &verts, &[], true).unwrap();
+    let mut env = MeshPass::with_environment(&ctx, 96, 96, &verts, &[], true, Some(&map)).unwrap();
+    let rows = cam(V(0., 0., 4.));
+    let baseline = plain.draw_lit(rows, &frame.lighting).unwrap().rgba;
+    let smooth = env.draw_lit(rows, &frame.lighting).unwrap().rgba;
+    let center = 4 * (48 * 96 + 48);
+    assert_eq!(&baseline[center..center + 3], &[0, 0, 0]);
+    assert!(smooth[center] > 50);
+    for v in &mut verts {
+        v.surface.pbr = Some([1., 0.95]);
+    }
+    env.update_triangles(0, &verts).unwrap();
+    let rough = env.draw_lit(rows, &frame.lighting).unwrap().rgba;
+    assert_eq!(&smooth[..4], &rough[..4]);
+    assert!(
+        smooth
+            .iter()
+            .zip(&rough)
+            .filter(|(x, y)| x.abs_diff(**y) > 8)
+            .count()
+            > 150
+    );
+    let rotated = env
+        .draw_lit(cam(V(4., 0., 0.)), &frame.lighting)
+        .unwrap()
+        .rgba;
+    assert_ne!(&rough[..4], &rotated[..4]);
+    assert_eq!(ctx.errors_len(), 0);
+}
 fn assets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
 }
@@ -107,7 +224,7 @@ fn local_lights_match_cpu_when_seeking() {
 }
 fn compare_scene(name: &str) {
     let scene = Scene3D::load(&assets().join(name)).unwrap();
-    let lights = scene.rig.extract(&scene.tree).unwrap();
+    let lights = lights(&scene.frame(0.).unwrap());
     let mut mesh = scene.extract().unwrap();
     let ctx = nes_render_wgpu::GpuContext::open().unwrap();
     let vertices: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
@@ -197,8 +314,7 @@ fn shadow_pass_darkens_receivers_and_tracks_motion() {
     };
     let mut lit = make(false);
     let mut shadow = make(true);
-    let rows =
-        demo::camera(0.57, 0.49, 13.4).rows(4. / 3., scene.rig.extract(&scene.tree).unwrap().0);
+    let rows = demo::camera(0.57, 0.49, 13.4).rows(4. / 3., lights(&scene.frame(0.).unwrap()).0);
     let mut masks = Vec::new();
     for t in [0., 4., 0.] {
         for range in scene.evaluate(t, &mut mesh, false).unwrap() {
@@ -231,15 +347,19 @@ fn camera_projection_and_asset_binding() {
         &assets(),
     )
     .unwrap();
-    let camera = scene.camera().unwrap().unwrap();
+    let camera = scene.frame(0.).unwrap().camera.map(super::camera).unwrap();
     assert_eq!(camera.eye.2, 6.);
     assert_eq!(camera.target.2, 5.);
     assert_eq!(camera.fov_y, 60f32.to_radians());
     scene
         .tree
-        .set_prop(scene.camera_id.unwrap(), "active", Value::Bool(false))
+        .set_prop(
+            scene.tree.children_named(scene.tree.root(), "shot")[0],
+            "active",
+            Value::Bool(false),
+        )
         .unwrap();
-    assert!(scene.camera().unwrap().is_none());
+    assert!(scene.frame(0.).unwrap().camera.map(super::camera).is_none());
     let ship = scene.tree.children_named(scene.tree.root(), "ship")[0];
     scene
         .tree
@@ -260,7 +380,7 @@ fn light_nodes_and_limits() {
     let spot = scene.tree.children_named(scene.tree.root(), "__light_1")[0];
     let t = &mut scene.tree;
     assert!(t.kind(spot).unwrap().is_a(nes_scene::NodeKindTag::Light3D));
-    let lights = scene.rig.extract(t).unwrap();
+    let lights = super::lights(&extract_frame3d(t, &(), scene.rig.ambient()).unwrap());
     assert!(lights.1.local[1].axis[1] < -0.5 && lights.1.local[1].axis[2] > 0.5);
     assert!(lights.1.local[0].radiance[0] > lights.1.local[0].radiance[2]);
     let copy = nes_scene::instantiate(&nes_scene::write_ron(t, &Default::default())).unwrap();
@@ -268,7 +388,13 @@ fn light_nodes_and_limits() {
     assert_eq!(copy.prop(id, "cone_deg"), Some(&Value::F32(22.)));
     assert_eq!(copy.kind_tag(id), Some(nes_scene::NodeKindTag::SpotLight3D));
     t.set_prop(spot, "visible", Value::Bool(false)).unwrap();
-    assert_eq!(scene.rig.extract(t).unwrap().1.local[1].radiance, [0.; 3]);
+    assert_eq!(
+        super::lights(&extract_frame3d(t, &(), scene.rig.ambient()).unwrap())
+            .1
+            .local[1]
+            .radiance,
+        [0.; 3]
+    );
     for bad in [
         "sun 1 1 1\nsun 1 1 1",
         "point 0 1 0 0 ffffff 1",
@@ -277,5 +403,73 @@ fn light_nodes_and_limits() {
         "point 0 1 0 1 ffffff 1\npoint 1 1 0 1 ffffff 1\npoint 0 1 2 1 ffffff 1",
     ] {
         assert!(Scene3D::parse(bad, &assets()).is_err());
+    }
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn shared_materials_match_cpu_when_seeking() {
+    compare_scene("signals.scene");
+}
+
+#[test]
+fn shared_slots_survive_ron_and_pulse_only_bound_instances() {
+    use nes_scene::{instantiate_doc_with_resources, parse_ron, write_ron_with_resources, ResId};
+    let text = read(&assets().join("signals.scene"), 65536).unwrap();
+    let still = text
+        .lines()
+        .filter(|l| !l.starts_with("motion "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let scene = Scene3D::parse(&still, &assets()).unwrap();
+    let ron = write_ron_with_resources(&scene.tree, &scene.library.table, &Default::default());
+    let (tree, table, report) = instantiate_doc_with_resources(&parse_ron(&ron).unwrap()).unwrap();
+    assert!(report.is_clean());
+    let fleet = tree.children_named(tree.root(), "fleet")[0];
+    let slot = |name: &str| {
+        ResId::from_value(
+            tree.prop(tree.children_named(fleet, name)[0], "material")
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(slot("mint"), slot("gold"));
+    assert_ne!(slot("mint"), slot("coral"));
+    assert_eq!(table.iter().count(), 2);
+    assert_eq!(
+        table.path_of(slot("gold")).unwrap().as_str(),
+        "lantern.mat3d"
+    );
+    let mut mesh = scene.extract().unwrap();
+    let end = mesh.0.len();
+    let count = scene
+        .mesh(
+            scene
+                .tree
+                .children(scene.tree.children_named(scene.tree.root(), "fleet")[0])[0],
+        )
+        .unwrap()
+        .unwrap()
+        .0
+        .len();
+    let start = end - 2 * count;
+    assert!(mesh.0[start - 1].3.unlit);
+    assert!(mesh.0[start..].iter().all(|f| f.3.emission == 0.85));
+    let changes = scene.evaluate(1.5, &mut mesh, false).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0], start..end);
+    assert!(mesh.0[start..].iter().all(|f| f.3.emission < 1e-6));
+    scene.evaluate(3., &mut mesh, false).unwrap();
+    assert!(mesh.0[start..].iter().all(|f| f.3.emission == 0.85));
+}
+#[test]
+fn invalid_material_bindings() {
+    for invalid in [
+        "pulse lantern.mat3d 0",
+        "pulse lantern.mat3d 1\npulse ./lantern.mat3d 2",
+        "group root - 0 0 0 0 0 0 1 1 1 ffffff lantern.mat3d",
+        "pulse sailboat.obj 3",
+        "pulse ../README.md 1",
+    ] {
+        assert!(Scene3D::parse(invalid, &assets()).is_err());
     }
 }

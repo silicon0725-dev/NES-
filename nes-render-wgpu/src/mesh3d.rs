@@ -50,39 +50,10 @@ impl Drop for Handle {
         unsafe { (self.1)(self.0) }
     }
 }
-/// A finite-range Lambert light. Zero range disables this slot.
-#[derive(Clone, Copy, Default)]
-pub struct LocalLight {
-    /// World-space emitter position.
-    pub position: [f32; 3],
-    /// Radius of influence in world units.
-    pub range: f32,
-    /// RGB multiplied by light intensity.
-    pub radiance: [f32; 3],
-    /// Unit emission axis for a spot light, zero for a point light.
-    pub axis: [f32; 3],
-    /// Cosine of the outer spot half-angle (1 to 89 degrees).
-    pub cutoff_cos: f32,
-}
-/// Linear channel multipliers. Direction comes from the final camera row.
-#[derive(Clone, Copy)]
-pub struct Lighting {
-    /// Constant diffuse fill.
-    pub ambient: [f32; 3],
-    /// Directional RGB intensity before shadowing.
-    pub sunlight: [f32; 3],
-    /// Two unshadowed point or spot emitters.
-    pub local: [LocalLight; 2],
-}
-impl Default for Lighting {
-    fn default() -> Self {
-        Self {
-            ambient: [0.55; 3],
-            sunlight: [0.55; 3],
-            local: Default::default(),
-        }
-    }
-}
+#[path = "mesh3d_environment.rs"]
+mod environment;
+pub use environment::EnvironmentMap;
+pub use nes_render_api::frame3d::{Lighting, LocalLight, SurfaceResponse};
 const FRAME_BYTES: u64 = 12 * 16;
 /// Static positions (xyz), unit normals and linear numeric RGB values in [0,1].
 #[derive(Clone, Copy)]
@@ -93,6 +64,8 @@ pub struct Vertex3D {
     pub normal: [f32; 3],
     /// Base color before lighting.
     pub color: [f32; 3],
+    /// Material response for this vertex.
+    pub surface: SurfaceResponse,
 }
 /// Opaque RGB surface stored as tightly packed RGBA8; alpha is ignored.
 pub struct Texture3DInput {
@@ -198,6 +171,7 @@ pub struct MeshPass<'a> {
     atlas: crate::TextureRegistry,
     uv: Handle,
     shadow: Option<(ShadowMap, Handle)>,
+    environment: [f32; 4],
 }
 impl<'a> MeshPass<'a> {
     /// Upload a whole triangle list once and allocate matching color and depth targets.
@@ -228,6 +202,18 @@ impl<'a> MeshPass<'a> {
         maps: &[Option<SurfaceMap>],
         shadows: bool,
     ) -> Result<Self, BackendError> {
+        Self::with_environment(ctx, width, height, vertices, maps, shadows, None)
+    }
+    /// Optionally upload a baked environment for sky and PBR lighting.
+    pub fn with_environment(
+        ctx: &'a GpuContext,
+        width: u32,
+        height: u32,
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+        shadows: bool,
+        environment: Option<&EnvironmentMap>,
+    ) -> Result<Self, BackendError> {
         if (!maps.is_empty() && maps.len() != vertices.len() / 3)
             || vertices.is_empty()
             || vertices.len() % 3 != 0
@@ -250,6 +236,22 @@ impl<'a> MeshPass<'a> {
                 keys.insert(id, key);
             }
         }
+        let environment = if let Some(map) = environment {
+            let key = RenderAssetKey::from_parts(keys.len() as u32 + 1, 1);
+            atlas.register(
+                ctx,
+                key,
+                EnvironmentMap::WIDTH,
+                EnvironmentMap::HEIGHT,
+                &map.rgba,
+            )?;
+            atlas
+                .sample_info(key)
+                .ok_or_else(|| BackendError::ConfigMismatch("missing environment map".into()))?
+                .1
+        } else {
+            [0.; 4]
+        };
         // Resolve atlas coordinates only after the last potential registry growth.
         let mut uvs = vec![[0f32; 4]; vertices.len() + 3];
         for (i, map) in maps.iter().enumerate() {
@@ -484,6 +486,7 @@ impl<'a> MeshPass<'a> {
             atlas,
             uv,
             shadow,
+            environment,
         })
     }
     fn pack(data: &mut Vec<f32>, vertices: &[Vertex3D]) {
@@ -491,9 +494,18 @@ impl<'a> MeshPass<'a> {
             data.extend(v.position);
             data.push(1.);
             data.extend(v.normal);
-            data.push(0.);
+            data.push(v.surface.emission);
             data.extend(v.color);
-            data.push(1.);
+            // All 16 attributes are occupied. Negative color.w encodes two UNORM8s
+            // as exact integers, leaving 0 (Lambert) and 1 (unlit) unchanged.
+            data.push(if v.surface.unlit {
+                1.
+            } else if let Some([metal, rough]) = v.surface.pbr {
+                let quantize = |x: f32| (x.clamp(0., 1.) * 255.).round();
+                -(1. + quantize(metal) * 256. + quantize(rough))
+            } else {
+                0.
+            });
         }
     }
     /// Replace whole triangles in the existing buffer. The first scene triangle
@@ -555,6 +567,9 @@ impl<'a> MeshPass<'a> {
             slot[0] = row(l.position, l.range);
             slot[1] = row(l.radiance, l.cutoff_cos);
             slot[2] = row(l.axis, 0.);
+        }
+        for (row, value) in [4, 5, 8, 11].into_iter().zip(self.environment) {
+            frame[row][3] = value;
         }
         let ctx = self.ctx;
         let api = ctx.api();

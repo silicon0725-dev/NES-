@@ -60,6 +60,7 @@
 #![deny(missing_docs)]
 
 pub mod command;
+pub mod frame3d;
 pub mod handle;
 pub mod input;
 pub mod item;

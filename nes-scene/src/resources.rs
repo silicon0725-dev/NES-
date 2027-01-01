@@ -331,11 +331,18 @@ impl AdoptReport {
 ///
 /// 用 `BTreeMap` 而不是 `Vec`：槽位号允许稀疏（M2 的存量场景里有 `Resource(7)`
 /// 这种手写编号），且遍历顺序必须确定，否则序列化不稳定。
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct ResourceTable {
     entries: BTreeMap<u32, ResEntry>,
     next: u32,
     dirty: Vec<ResId>,
+}
+
+impl Default for ResourceTable {
+    fn default() -> Self {
+        // Slot 0 is always UNBOUND, including tables embedded via derive(Default).
+        Self::new()
+    }
 }
 
 impl ResourceTable {

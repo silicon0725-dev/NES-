@@ -378,6 +378,7 @@ name = "harbor3d"
 version = "0.1.0"
 dependencies = [
  "nes-media",
+ "nes-render-extract",
  "nes-render-wgpu",
  "nes-scene",
 ]
@@ -573,6 +574,14 @@ dependencies = [
 [[package]]
 name = "nes-render-api"
 version = "0.1.0"
+
+[[package]]
+name = "nes-render-extract"
+version = "0.1.0"
+dependencies = [
+ "nes-render-api",
+ "nes-scene",
+]
 
 [[package]]
 name = "nes-render-wgpu"

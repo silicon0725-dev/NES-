@@ -27,6 +27,14 @@ impl Transform3D {
             axes: [[sx, 0., 0.], [0., sy, 0.], [0., 0., sz]].map(rotate),
         }
     }
+    /// Check all columns including translation after hierarchical composition.
+    pub fn is_finite(&self) -> bool {
+        self.axes
+            .iter()
+            .flatten()
+            .chain(&self.origin)
+            .all(|v| v.is_finite())
+    }
     /// Transform a direction without applying translation.
     pub fn vector(self, v: V) -> V {
         std::array::from_fn(|i| {

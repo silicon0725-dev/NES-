@@ -63,6 +63,8 @@
 #![deny(rust_2018_idioms)]
 
 pub mod bridge;
+pub mod scene3d;
+pub use nes_render_api::frame3d;
 pub mod extractor;
 pub mod map;
 pub mod source;

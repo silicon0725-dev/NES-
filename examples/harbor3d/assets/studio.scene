@@ -1,0 +1,13 @@
+# Material studio: gold, porcelain and rough blue polymer
+camera studio 0 2.55 9 -10 0 34
+ambient b5ceff 0.14
+sun -0.65 1 0.8 fff1da 3.5
+point 4 3.2 1.4 9 bbdcff 2.6
+point -1 3 -3 8 ffd8ad 5
+stage root @plinth 0 -0.26 0 0 0 0 5 1 4 455570 stone.mat3d
+stand0 root @plinth -2.45 0 0 0 0 0 1.12 1 1.12 a6bad1 stone.mat3d
+gold root @sphere -2.45 1 0 0 0 0 1 1 1 ffffff gold.mat3d
+stand1 root @plinth 0 0 0 0 0 0 1.12 1 1.12 a6bad1 stone.mat3d
+porcelain root @sphere 0 1 0 0 0 0 1 1 1 ffffff porcelain.mat3d
+stand2 root @plinth 2.45 0 0 0 0 0 1.12 1 1.12 a6bad1 stone.mat3d
+polymer root @sphere 2.45 1 0 0 0 0 1 1 1 ffffff polymer.mat3d

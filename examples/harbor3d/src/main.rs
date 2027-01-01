@@ -2,10 +2,17 @@
 #[path = "../../../nes-render-wgpu/examples/island/demo.rs"]
 mod demo;
 mod lighting;
+mod material;
 mod obj;
 #[path = "../../../nes-render-wgpu/examples/island/raster.rs"]
 mod raster;
+mod studio;
 use demo::Mesh;
+use nes_render_extract::{
+    frame3d::{CameraData, RenderFrame3D},
+    scene3d::{extract_frame3d, Source3D},
+};
+use nes_scene::{Material3D, ResId};
 use nes_scene::{NodeId, NodeKind, SceneTree, Transform3D, Value};
 use raster::{Face, V};
 use std::{
@@ -45,12 +52,11 @@ impl Motion {
 struct InstanceData {
     motion: Option<Motion>,
     initial_version: u64,
-
-    tint: [u8; 3],
 }
 struct Scene3D {
+    library: material::Library,
     meshes: HashMap<String, Rc<Mesh>>,
-    camera_id: Option<NodeId>,
+
     root_version: u64,
     tree: SceneTree,
     nodes: HashMap<NodeId, InstanceData>,
@@ -82,6 +88,7 @@ impl Scene3D {
         let mut nodes = HashMap::<NodeId, InstanceData>::new();
         let mut meshes = HashMap::<String, Rc<Mesh>>::new();
         let mut rig = lighting::Rig::default();
+        let mut library = material::Library::default();
         let mut materials = obj::Materials::new();
         let mut textures = HashMap::new();
         let mut triangles = 0;
@@ -98,6 +105,11 @@ impl Scene3D {
                     .filter(|n| n.is_finite() && n.abs() <= 1e5)
                     .ok_or_else(|| err("invalid number"))
             };
+            if let ["pulse", file, seconds] = fields.as_slice() {
+                let slot = library.load(base, file).map_err(|e| err(&e))?;
+                library.pulse(slot, number(seconds)?).map_err(|e| err(&e))?;
+                continue;
+            }
             if let ["camera", name, x, y, z, pitch, yaw, fov] = fields.as_slice() {
                 if name.starts_with("__light_") || camera_id.is_some() || names.contains_key(name) {
                     return Err(err("expected one camera with a unique name"));
@@ -191,9 +203,9 @@ impl Scene3D {
                 node.motion = Some(motion);
                 continue;
             }
-            if fields.len() != 13 {
+            if !matches!(fields.len(), 13 | 14) {
                 return Err(err(
-                    "expected name parent mesh, translation xyz, rotation xyz, scale xyz and RGB",
+                    "expected name parent mesh, translation xyz, rotation xyz, scale xyz, RGB and optional .mat3d",
                 ));
             }
             let (name, parent, key) = (fields[0], fields[1], fields[2]);
@@ -224,6 +236,10 @@ impl Scene3D {
                 if !meshes.contains_key(key) {
                     let resource = if key == "@island" {
                         Mesh::island()
+                    } else if key == "@sphere" {
+                        studio::sphere()
+                    } else if key == "@plinth" {
+                        studio::plinth()
                     } else {
                         let p = base
                             .join(key)
@@ -244,7 +260,21 @@ impl Scene3D {
                 NodeKind::MeshInstance3D
             };
             let id = tree.add_node(parent, name, kind);
+            if let Some(file) = fields.get(13) {
+                if key == "-" {
+                    return Err(err("only meshes can bind materials"));
+                }
+                let slot = library.load(base, file).map_err(|e| err(&e))?;
+                tree.set_prop(id, "material", slot.to_value())
+                    .map_err(|e| err(&e.to_string()))?;
+            }
             if key != "-" {
+                tree.set_prop(
+                    id,
+                    "tint_rgb",
+                    Value::I64(u32::from_be_bytes([0, r, g, b]) as i64),
+                )
+                .map_err(|e| e.to_string())?;
                 tree.set_prop(id, "mesh_key", Value::Str(key.to_owned()))
                     .map_err(|e| e.to_string())?;
             }
@@ -255,7 +285,6 @@ impl Scene3D {
                 InstanceData {
                     motion: None,
                     initial_version: tree.props(id).unwrap().version(),
-                    tint: [r, g, b],
                 },
             );
         }
@@ -266,36 +295,19 @@ impl Scene3D {
             return Err("node attachment failed".into());
         }
         Ok(Self {
+            library,
             meshes,
-            camera_id,
+
             root_version: tree.props(tree.root()).unwrap().version(),
             tree,
             nodes,
             rig,
         })
     }
-    fn camera(&self) -> Result<Option<raster::Camera>, String> {
-        let Some(id) = self.camera_id else {
-            return Ok(None);
-        };
-        if self.tree.prop(id, "active") != Some(&Value::Bool(true)) {
-            return Ok(None);
-        }
-        let Some(Value::F32(fov)) = self.tree.prop(id, "fov_y") else {
-            return Err("missing FOV".into());
-        };
-        let pose = self.tree.world3d(id)?;
-        let [x, y, z] = pose.point([0.; 3]);
-        let [tx, ty, tz] = pose.point([0., 0., -1.]);
-        if !(1.0..=175.0).contains(fov) || (tx - x).hypot(tz - z) < 1e-6 {
-            return Err("invalid camera projection".into());
-        }
-        Ok(Some(raster::Camera {
-            eye: V(x, y, z),
-            target: V(tx, ty, tz),
-            fov_y: fov.to_radians(),
-        }))
+    fn frame(&self, t: f32) -> Result<RenderFrame3D, String> {
+        extract_frame3d(&self.tree, &Sample(self, t), self.rig.ambient())
     }
+    #[cfg(test)]
     fn mesh(&self, id: NodeId) -> Result<Option<&Rc<Mesh>>, String> {
         match self.tree.prop(id, "mesh_key") {
             Some(Value::Str(key)) if !key.is_empty() => self
@@ -306,47 +318,35 @@ impl Scene3D {
             _ => Ok(None),
         }
     }
-    // Build a stable draw list once. Later frames overwrite only moving subtrees.
+    #[cfg(test)]
     fn evaluate(
         &self,
         t: f32,
         out: &mut Mesh,
         initial: bool,
     ) -> Result<Vec<std::ops::Range<usize>>, String> {
-        let mut world = HashMap::from([(
-            self.tree.root(),
-            (
-                self.tree.local3d(self.tree.root())?,
-                self.tree.props(self.tree.root()).unwrap().version() != self.root_version,
-            ),
-        )]);
+        self.bake(&self.frame(t)?, out, initial)
+    }
+    // The demo keeps a fixed draw layout; only animated ranges need uploading.
+    fn bake(
+        &self,
+        frame: &RenderFrame3D,
+        out: &mut Mesh,
+        initial: bool,
+    ) -> Result<Vec<std::ops::Range<usize>>, String> {
         let mut cursor = 0;
         let mut dirty: Vec<std::ops::Range<usize>> = Vec::new();
-        for id in self.tree.preorder().into_iter().skip(1) {
-            if Some(id) == self.camera_id || self.rig.contains(id) {
-                continue;
-            }
-            let node = &self.nodes[&id];
-            let (parent, inherited) = world[&self.tree.parent(id).unwrap()];
-            let moving = inherited
-                || node.motion.is_some()
-                || self.tree.props(id).unwrap().version() != node.initial_version;
-            let base = self.tree.local3d(id)?;
-            let local = match node.motion {
-                Some(m) => base.compose(m.sample(t)),
-                None => base,
-            };
-            let transform = parent.compose(local);
-            world.insert(id, (transform, moving));
-            let Some(asset) = self.mesh(id)? else {
-                continue;
-            };
+        for draw in &frame.draws {
+            let asset = self
+                .meshes
+                .get(&draw.mesh_key)
+                .ok_or_else(|| format!("unresolved mesh: {}", draw.mesh_key))?;
             let start = cursor;
             cursor += asset.0.len();
             if cursor > 1_000_000 {
                 return Err("too many triangles".into());
             }
-            if !initial && !moving {
+            if !initial && !draw.dynamic {
                 continue;
             }
             if !initial {
@@ -355,9 +355,11 @@ impl Scene3D {
                     _ => dirty.push(start..cursor),
                 }
             }
-            for (index, Face(points, color, map)) in asset.0.iter().enumerate() {
+            let material = draw.material;
+            let response = material.surface;
+            for (index, Face(points, color, map, _, normals)) in asset.0.iter().enumerate() {
                 let xyz = points.map(|V(x, y, z)| {
-                    let [x, y, z] = transform.point([x, y, z]);
+                    let [x, y, z] = draw.point([x, y, z]);
                     V(x, y, z)
                 });
                 if xyz.iter().any(|v| {
@@ -368,15 +370,18 @@ impl Scene3D {
                     return Err("out of range world coordinates".into());
                 }
                 let tint = std::array::from_fn(|i| {
-                    ((color[i] as u16 * node.tint[i] as u16 + 127) / 255) as u8
+                    ((color[i] as u32 * draw.tint[i] as u32 * material.base_color[i] as u32
+                        + 32512)
+                        / 65025) as u8
                 });
+                let smooth = normals.map(|ns| studio::transform_normals(draw.world, ns));
+                let face = Face(xyz, tint, map.clone(), response, smooth);
                 if initial {
-                    out.0.push(Face(xyz, tint, map.clone()));
+                    out.0.push(face);
                 } else {
                     *out.0
                         .get_mut(start + index)
-                        .ok_or("scene topology changed; rebuild mesh")? =
-                        Face(xyz, tint, map.clone());
+                        .ok_or("scene topology changed; rebuild mesh")? = face;
                 }
             }
         }
@@ -385,14 +390,51 @@ impl Scene3D {
         }
         Ok(dirty)
     }
+    #[cfg(test)]
     fn extract(&self) -> Result<Mesh, String> {
+        self.build(&self.frame(0.)?)
+    }
+    fn build(&self, frame: &RenderFrame3D) -> Result<Mesh, String> {
         let mut out = Mesh::default();
-        self.evaluate(0., &mut out, true)?;
+        self.bake(frame, &mut out, true)?;
         if out.0.is_empty() {
             return Err("scene has no visible geometry".into());
         }
         Ok(out)
     }
+}
+struct Sample<'a>(&'a Scene3D, f32);
+impl Source3D for Sample<'_> {
+    fn motion(&self, id: NodeId) -> (Transform3D, bool) {
+        let scene = self.0;
+        let version = scene.tree.props(id).unwrap().version();
+        match scene.nodes.get(&id) {
+            Some(node) => match node.motion {
+                Some(m) => (m.sample(self.1), true),
+                None => (Transform3D::ID, version != node.initial_version),
+            },
+            None => (
+                Transform3D::ID,
+                id == scene.tree.root() && version != scene.root_version,
+            ),
+        }
+    }
+    fn material(&self, id: ResId) -> Result<(Material3D, bool), String> {
+        self.0.library.sample(id, self.1)
+    }
+}
+fn camera(data: CameraData) -> raster::Camera {
+    let [x, y, z] = data.eye;
+    let [a, b, c] = data.target;
+    raster::Camera {
+        eye: V(x, y, z),
+        target: V(a, b, c),
+        fov_y: data.fov_y,
+    }
+}
+fn lights(frame: &RenderFrame3D) -> raster::Lights {
+    let [x, y, z] = frame.sun;
+    raster::Lights(V(x, y, z), frame.lighting)
 }
 #[cfg(test)]
 mod tests;
@@ -409,13 +451,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/harbor.scene"));
     let world = Scene3D::load(&path)?;
-    let mut update = |t: f32, mesh: &mut Mesh| world.evaluate(t, mesh, false);
-    let motion = world.nodes.values().any(|node| node.motion.is_some());
+    let first = world.frame(0.)?;
+    let mut update = |t: f32, mesh: &mut Mesh| -> Result<_, String> {
+        world.bake(&world.frame(t)?, mesh, false)
+    };
+    let motion = world.library.animated() || world.nodes.values().any(|node| node.motion.is_some());
     demo::run(
-        world.extract()?,
-        world.rig.extract(&world.tree)?,
+        world.build(&first)?,
+        lights(&first),
         scene.as_deref(),
-        world.camera()?,
+        first.camera.map(camera),
         if motion { Some(&mut update) } else { None },
     )
 }

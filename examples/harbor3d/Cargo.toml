@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+nes-render-extract = { path = "../../nes-render-extract" }
 nes-media = { path = "../../nes-media" }
 nes-scene = { path = "../../nes-scene" }
 nes-render-wgpu = { path = "../../nes-render-wgpu" }

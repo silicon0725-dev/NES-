@@ -40,6 +40,50 @@ cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --scene examp
 
 示例仅面向可信本地素材。每场景最多 64 张不同图片，单张 PNG/JPEG 不超过 4 MiB，解码后不超过 256×256。相同规范路径复用图像；不同材质可指向同一图片。图像由示例应用调用 nes-media 解码，渲染后端不依赖媒体层。
 
+## v0.12：环境背景和 IBL
+
+在展台命令中加入 `--environment`，位置在 `--wgpu` 和可选的 `--shadows` 之后：
+
+~~~sh
+cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --scene examples/harbor3d/assets/studio.scene --wgpu --shadows --environment --png studio-ibl.png
+~~~
+
+移除该参数即可在相同机位和直接光下对照基础 PBR。也可改用 `--view`，转动视角观察背景和金属反射。内置环境使用程序生成的暖主光板、冷补光板和渐变天光，不依赖外部图片。
+
+- `EnvironmentMap::bake` 接收返回线性辐射的方向采样函数。CPU 预计算六档 GGX 镜面反射和一档余弦加权漫反射，之后以 RGBM 上传一次。GPU 在解码后做双线性过滤、经纬度接缝回绕和粗糙度档位插值。镜面 BRDF 使用解析分裂求和近似，不依赖 BRDF LUT。
+- 启用时，IBL 取代 PBR 的常量环境项；方向光、点光、聚光和方向阴影仍按原规则工作。Lambert 和 Unlit 材质不受环境照明影响，但会显示同一张天空背景。
+- 当前仅为低分辨率静态全局环境，没有 HDR 文件导入、局部反射探针或独立 HDR 帧缓冲。
+
+## v0.11：PBR 材质展台
+
+从仓库根目录运行[展台](assets/studio.scene)，从左到右为金属、瓷器与粗糙蓝塑料。可把 --png studio.png 换为 --view 进入交互视图。
+
+~~~sh
+cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --scene examples/harbor3d/assets/studio.scene --wgpu --shadows --png studio.png
+~~~
+
+示例：`mat3d-v1 pbr ffb848 0 1 0.29`。最后两项为金属度、感知粗糙度，各在 0–1 内，上传时量化到 8 位，着色时粗糙度下限为 0.08。仅支持 --wgpu，包括可选的方向光阴影；CPU 光栅器遇到 PBR 会报错。@sphere 使用平滑法线，@plinth 是圆形展台。OBJ 仍使用面法线。
+
+PBR 将基础色与纹理的组合从 sRGB 转到线性空间，使用 GGX、Smith 和 Schlick 计算直接光，沿用示例灯光的有限范围衰减。环境项为常量近似，不含环境反射贴图。片元内以浮点数累加光照，再执行 Reinhard 映射与 sRGB 编码；不是独立 HDR 帧缓冲或全屏后处理。
+
+## 共享材质与脉冲自发光
+
+[信号船场景](assets/signals.scene) 在模型行的 RGB 乘色后追加可选材质路径。两艘侧船引用同一份 [lantern.mat3d](assets/lantern.mat3d)，前景船用 [signal.mat3d](assets/signal.mat3d) 演示无光照模式。省略路径保持原有效果。
+
+~~~sh
+cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --scene examples/harbor3d/assets/signals.scene --wgpu --shadows --view
+~~~
+
+材质文件是单条记录（最大 4 KiB，限场景目录内），顺序为版本、模式、基础色、发光倍数、金属度、粗糙度：
+
+~~~text
+mat3d-v1 lit ffe7b4 0.85 0 0.8
+~~~
+
+- lit 使用现有漫反射光照，unlit 使用恒定亮度 1，仍写深度和投射方向光阴影。两种模式都把发光倍数（0–16）加到照明系数上，再乘以网格颜色、实例乘色、材质基础色和原 OBJ 纹理。发光不会照亮邻近物体，不包含泛光。这两种旧模式忽略金属度与粗糙度。
+- 场景指令 `pulse lantern.mat3d 3` 让使用该资源的所有网格按 3 秒周期同步调节发光，从峰值降到 0 再恢复。对比截图可把 --view 换成 --time 0 --png bright.png 或 --time 1.5 --png dim.png。
+- Material3D 复用 Data 资源槽。MeshInstance3D.material 存储 ResId，0 表示未绑定；同一路径只解析一次。用 write_ron_with_resources 保存槽位与路径，材质内容保留在外部文件中。pulse 和 motion 是港湾示例指令，不写入引擎 RON。修改外部文件需要重新加载。
+
 ## 彩色光照与夜景
 
 ~~~sh
@@ -114,4 +158,10 @@ on "move" { pivot.pos3_x = pivot.pos3_x + arg }
 
 ## 实现范围
 
-这是独立应用，不改变引擎的 2D 契约和正式场景格式。应用组合 nes-scene 和 nes-render-wgpu，用 SceneTree 管理正式三维节点，三维局部变换由 nes-scene 保存，网格键存入场景，网格数据和动画参数仍由应用管理。建树提交后，按前序提取静态世界空间网格。同路径的实例共享源网格，展开上传并非 GPU 硬件实例化。运行时更新相机与已配置的动画；编辑场景后重新启动。当前不提供编辑器或热重载。
+### v0.10：三维帧提取
+
+提交场景变更后调用 `extract_frame3d(&tree, &source, ambient)`。场景只依赖自身数据；nes-render-extract 一次前序遍历生成 nes-render-api 的 RenderFrame3D，不修改 2D 命令流。无动画、无外部材质时可用 &() 作为 source。宿主负责资源解析与时钟；Source3D 提供局部动画增量和材质采样。场景变换、mesh_key、tint_rgb 和材质槽可随场景保存，源网格和动画配置仍由应用管理。
+
+- 隐藏祖先会隐藏整棵子树。取第一个可见且激活的相机；预览使用 +Y 向上，不支持垂直俯视。可见平行光最多一盏，局部光最多两盏，超限返回错误。
+- 空网格键跳过；材质槽 0 使用默认值，非零槽解析失败时报错。帧拥有绘制参数，不复制网格顶点或纹理。当前仍逐次构建帧并复制键名。
+- 港湾启动时从首帧设置相机与灯光；交互相机由查看器控制。动画采样只刷新固定布局中的动态三角形区间，非硬件实例化。修改层级、可见性或资产绑定后请重启示例，不支持热重载。

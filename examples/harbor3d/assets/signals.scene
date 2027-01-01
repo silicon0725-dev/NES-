@@ -1,0 +1,21 @@
+texture canvas canvas.png
+texture hull hull.jpg
+# name parent mesh   tx ty tz   rx ry rz (degrees)   sx sy sz   tint
+ambient 779aff 0.32
+sun -0.5 1 0.65 91bfff 0.45
+point 0 3.85 0.72 3.9 ff992a 2.6
+spot 0 3.85 0.8 8 ffe1a0 2.7 -52 -159 22
+# camera name x y z pitch yaw vertical_fov (degrees)
+camera overlook 3 4.2 11 -16 15 45
+pulse lantern.mat3d 3
+land root @island 0 0 0  0 0 0  1 1 1 ffffff
+fleet root - 0 -0.50 0  0 0 0  1 1 1 ffffff
+coral fleet sailboat.obj 1.25 0 3.96  0 17 0  1 1 1 ffdfb0 signal.mat3d
+mint fleet sailboat.obj -2.84 0 3.05  0 -43 0  0.76 0.76 0.76 aaffef lantern.mat3d
+gold fleet sailboat.obj 4.05 0 0.9  0 77 0  0.83 0.83 0.83 ffc864 lantern.mat3d
+
+# motion node yaw_deg_per_sec lift roll_deg period_sec phase_deg
+motion fleet 12 0 0 1 0
+motion coral 0 0.028 4 2.5 0
+motion mint 0 0.022 5 3.0 180
+motion gold 0 0.024 3 2.0 0

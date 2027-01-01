@@ -24,19 +24,31 @@ impl V {
     fn dot(self, b: V) -> f32 {
         self.0 * b.0 + self.1 * b.1 + self.2 * b.2
     }
-    fn cross(self, b: V) -> V {
+    pub fn cross(self, b: V) -> V {
         V(
             self.1 * b.2 - self.2 * b.1,
             self.2 * b.0 - self.0 * b.2,
             self.0 * b.1 - self.1 * b.0,
         )
     }
-    fn unit(self) -> V {
+    pub fn unit(self) -> V {
         self * (1. / self.dot(self).sqrt().max(1e-8))
     }
 }
+use nes_render_wgpu::mesh3d::SurfaceResponse;
 use nes_render_wgpu::mesh3d::{SurfaceMap, Texture3DInput};
-pub struct Face(pub [V; 3], pub [u8; 3], pub Option<SurfaceMap>);
+pub struct Face(
+    pub [V; 3],
+    pub [u8; 3],
+    pub Option<SurfaceMap>,
+    pub SurfaceResponse,
+    pub Option<[V; 3]>,
+);
+impl Face {
+    pub fn new(points: [V; 3], color: [u8; 3], map: Option<SurfaceMap>) -> Self {
+        Self(points, color, map, SurfaceResponse::default(), None)
+    }
+}
 use nes_render_wgpu::mesh3d::Lighting;
 #[derive(Clone, Copy)]
 pub struct Lights(pub V, pub Lighting);
@@ -101,11 +113,16 @@ impl Camera {
 impl Face {
     pub fn vertices(&self) -> [nes_render_wgpu::mesh3d::Vertex3D; 3] {
         let [a, b, c] = self.0;
-        let V(x, y, z) = (b - a).cross(c - a).unit();
-        self.0.map(|V(i, j, k)| nes_render_wgpu::mesh3d::Vertex3D {
-            position: [i, j, k],
-            normal: [x, y, z],
-            color: self.1.map(|v| v as f32 / 255.),
+        let normals = self.4.unwrap_or_else(|| [(b - a).cross(c - a).unit(); 3]);
+        std::array::from_fn(|idx| {
+            let V(i, j, k) = self.0[idx];
+            let V(x, y, z) = normals[idx];
+            nes_render_wgpu::mesh3d::Vertex3D {
+                position: [i, j, k],
+                normal: [x, y, z],
+                surface: self.3,
+                color: self.1.map(|v| v as f32 / 255.),
+            }
         })
     }
 }
@@ -145,21 +162,23 @@ impl Image {
         let cx = self.w as f32 * 0.5;
         let cy = self.h as f32 * 0.5;
         let local = lights.1.local.iter().any(|l| l.range > 0.);
-        for Face(points, color, map) in faces {
+        for Face(points, color, map, response, _) in faces {
             let points = *points;
             let [a, b, c] = points;
             let n = (b - a).cross(c - a).unit();
             let direct = n.dot(sun).max(0.);
             let base = std::array::from_fn(|k| lights.1.ambient[k] + lights.1.sunlight[k] * direct);
             let rgb = |p: V, z: f32| {
-                let illumination = if local {
+                let illumination = if response.unlit {
+                    [1.; 3]
+                } else if local {
                     let world = camera.eye
                         + (f + r * ((p.0 - cx) / scale) + u * ((cy - p.1) / scale)) * (1. / z);
                     lights.diffuse(world, n, base)
                 } else {
                     base
                 };
-                std::array::from_fn(|k| color[k] as f32 * illumination[k])
+                std::array::from_fn(|k| color[k] as f32 * (illumination[k] + response.emission))
             };
             let view = points.map(|p| {
                 let d = p - camera.eye;
@@ -279,7 +298,8 @@ mod tests {
     }
     #[test]
     fn depth_is_order_independent() {
-        let face = |z: f32, color| Face([V(-1., -1., z), V(1., -1., z), V(0., 1., z)], color, None);
+        let face =
+            |z: f32, color| Face::new([V(-1., -1., z), V(1., -1., z), V(0., 1., z)], color, None);
         let near = || face(-2., [255, 0, 0]);
         let far = || face(-3., [0, 255, 0]);
         let a = draw(&[near(), far()]);
@@ -289,7 +309,7 @@ mod tests {
     #[test]
     fn clip_near_plane() {
         let face = |z| {
-            Face(
+            Face::new(
                 [V(-0.3, -0.3, z), V(0.3, -0.3, z), V(0., 0.2, 0.5)],
                 [255; 3],
                 None,

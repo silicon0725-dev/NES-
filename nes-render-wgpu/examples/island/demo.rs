@@ -9,7 +9,7 @@ const H: usize = 600;
 pub struct Mesh(pub Vec<Face>);
 impl Mesh {
     // A capped regular frustum; the position is the centre of its base.
-    fn layer(&mut self, base: V, lower: f32, upper: f32, height: f32, sides: usize, hex: u32) {
+    pub fn layer(&mut self, base: V, lower: f32, upper: f32, height: f32, sides: usize, hex: u32) {
         let color = [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8];
         let top = base + V(0., height, 0.);
         let dir = |i: usize| {
@@ -23,11 +23,11 @@ impl Mesh {
             let r = base + b * lower;
             let u = top + a * upper;
             let v = top + b * upper;
-            self.0.push(Face([l, u, r], color, None));
-            self.0.push(Face([base, l, r], color, None));
+            self.0.push(Face::new([l, u, r], color, None));
+            self.0.push(Face::new([base, l, r], color, None));
             if upper > 0. {
-                self.0.push(Face([r, u, v], color, None));
-                self.0.push(Face([top, v, u], color, None));
+                self.0.push(Face::new([r, u, v], color, None));
+                self.0.push(Face::new([top, v, u], color, None));
             }
         }
     }
@@ -146,10 +146,20 @@ pub fn run(
     if native {
         mode = args.next();
     }
+    if !native && mesh.0.iter().any(|f| f.3.pbr.is_some()) {
+        return Err("PBR materials require --wgpu".into());
+    }
     let shadows = mode.as_deref() == Some("--shadows");
     if shadows {
         if !native {
             return Err("--shadows requires --wgpu".into());
+        }
+        mode = args.next();
+    }
+    let environment = mode.as_deref() == Some("--environment");
+    if environment {
+        if !native {
+            return Err("--environment requires --wgpu".into());
         }
         mode = args.next();
     }
@@ -166,7 +176,11 @@ pub fn run(
             .args(["-c", include_str!("view.py")])
             .arg(std::env::current_exe()?)
             .args([W.to_string(), H.to_string()])
-            .arg(if shadows {
+            .arg(if shadows && environment {
+                "wgpu+shadows+environment"
+            } else if environment {
+                "wgpu+environment"
+            } else if shadows {
                 "wgpu+shadows"
             } else if native {
                 "wgpu"
@@ -201,8 +215,15 @@ pub fn run(
     let mut gpu = if let Some(ctx) = &ctx {
         let vertices: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
         let maps: Vec<_> = mesh.0.iter().map(|face| face.2.clone()).collect();
-        Some(nes_render_wgpu::mesh3d::MeshPass::configured(
-            ctx, W as u32, H as u32, &vertices, &maps, shadows,
+        let environment = environment.then(nes_render_wgpu::mesh3d::EnvironmentMap::studio);
+        Some(nes_render_wgpu::mesh3d::MeshPass::with_environment(
+            ctx,
+            W as u32,
+            H as u32,
+            &vertices,
+            &maps,
+            shadows,
+            environment.as_ref(),
         )?)
     } else {
         None

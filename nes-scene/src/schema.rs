@@ -285,6 +285,10 @@ fn own_props(tag: NodeKindTag) -> Vec<PropDesc> {
                 H::Number { min: 1.0, max: 175.0, step: 1.0 }, "垂直视场角（度）"),
         ],
         NodeKindTag::MeshInstance3D => vec![
+            PropDesc::new("tint_rgb", ValueType::I64, Value::I64(0xffffff),
+                H::Number { min: 0.0, max: 16777215.0, step: 1.0 }, "实例乘色 0xRRGGBB"),
+            PropDesc::new("material", ValueType::Resource, Value::Resource(0),
+                H::Resource { kind: "data" }, "共享 .mat3d 资源，0 表示默认材质"),
             PropDesc::new("mesh_key", ValueType::Str, Value::Str(String::new()), H::None,
                 "由宿主解析的网格资源键，空字符串表示未绑定"),
         ],

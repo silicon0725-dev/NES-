@@ -103,7 +103,7 @@ pub fn parse_with(text: &str, materials: &Materials) -> Result<Mesh, String> {
                         uv: [uv[0], uv[k - 1], uv[k]],
                     });
                     mesh.0
-                        .push(Face([face[0], face[k - 1], face[k]], color, map));
+                        .push(Face::new([face[0], face[k - 1], face[k]], color, map));
                 }
             }
             "usemtl" => {
