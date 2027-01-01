@@ -1,7 +1,16 @@
 @group(0) @binding(0) var albedo: texture_2d<f32>;
 @group(0) @binding(1) var nearest: sampler;
 
-@group(1) @binding(0) var shadow_map: texture_depth_2d;
+@group(1) @binding(0) var<uniform> frame: array<vec4f,12>;
+struct Model { @location(3) x:vec4f, @location(4) y:vec4f, @location(5) z:vec4f }
+fn world(m:Model,p:vec4f)->vec4f {return vec4f(dot(m.x,p),dot(m.y,p),dot(m.z,p),1.);}
+fn world_normal(m:Model,n:vec3f)->vec3f {
+    let a=m.x.xyz; let b=m.y.xyz; let c=m.z.xyz;
+    if all(a==vec3f(1,0,0)) && all(b==vec3f(0,1,0)) && all(c==vec3f(0,0,1)) {return n;}
+    let v=vec3f(dot(cross(b,c),n),dot(cross(c,a),n),dot(cross(a,b),n));
+    return v/max(length(v),1e-20);
+}
+@group(2) @binding(0) var shadow_map: texture_depth_2d;
 
 // Orthographic light volume centred at world origin, radius 6, depth ±10.
 fn light_space(p: vec3f, sun: vec3f) -> vec3f {
@@ -12,8 +21,8 @@ fn light_space(p: vec3f, sun: vec3f) -> vec3f {
 }
 
 struct ShadowOut { @builtin(position) position: vec4f, @location(0) mapping: vec4f }
-@vertex fn vs_shadow(@location(0) pos: vec4f, @location(6) light: vec4f, @location(7) mapping: vec4f) -> ShadowOut {
-    return ShadowOut(vec4f(light_space(pos.xyz,light.xyz),1.),mapping);
+@vertex fn vs_shadow(@location(0) pos: vec4f, model:Model, @location(7) mapping: vec4f) -> ShadowOut {
+    return ShadowOut(vec4f(light_space(world(model,pos).xyz,frame[3].xyz),1.),mapping);
 }
 
 struct Out {
@@ -36,14 +45,13 @@ struct Out {
     // Environment coordinates share the four light .w lanes to leave room for front_facing.
 }
 
-// One instance record holds the three view-projection rows and sun direction.
-@vertex fn vs_main(@builtin(vertex_index) id: u32,
-    @location(0) pos: vec4f, @location(1) normal: vec4f, @location(2) color: vec4f,
-    @location(3) right: vec4f, @location(4) up: vec4f, @location(5) forward: vec4f,
-    @location(6) light: vec4f, @location(7) mapping: vec4f,
-    @location(8) ambient: vec4f, @location(9) sunlight: vec4f,
-    @location(10) p0: vec4f, @location(11) c0: vec4f, @location(12) a0: vec4f,
-    @location(13) p1: vec4f, @location(14) c1: vec4f, @location(15) a1: vec4f) -> Out {
+@vertex fn vs_main(@builtin(vertex_index) id: u32,model:Model,
+    @location(0) local:vec4f,@location(1) normal:vec4f,@location(2) color:vec4f,@location(7) mapping:vec4f)->Out {
+    let right=frame[0]; let up=frame[1]; let forward=frame[2]; let light=frame[3];
+    let ambient=frame[4]; let sunlight=frame[5];
+    let p0=frame[6]; let c0=frame[7]; let a0=frame[8];
+    let p1=frame[9]; let c1=frame[10]; let a1=frame[11];
+    let pos=world(model,local);
     let env = vec4f(ambient.w,sunlight.w,a0.w,a1.w);
     // Full-screen triangle at the far end of the depth range.
     if id < 3u {
@@ -69,7 +77,7 @@ struct Out {
     let clip = vec4f(dot(pos,right), dot(pos,up), distance - light.w, distance);
     // Pack response in the spare normal/color lanes; position.w stays homogeneous.
     let unlit = color.w > 0.5;
-    let n = select(normal.xyz, vec3f(0.), unlit);
+    let n = select(world_normal(model,normal.xyz), vec3f(0.), unlit);
     let fill = select(ambient.rgb, vec3f(1.), unlit) + vec3f(normal.w);
     let direct = max(0.,dot(n,light.xyz));
     // Orthogonal view rows include projection scale. Undo it to recover the eye.
@@ -154,6 +162,8 @@ fn image_light(env: vec4f, b: Brdf, rough: f32) -> vec3f {
     return diffuse + reflected*spec_weight;
 }
 fn display_color(hdr: vec3f) -> vec4f {
+    // LINEAR_OUTPUT is specialized with the render target format.
+    if LINEAR_OUTPUT { return vec4f(clamp(hdr,vec3f(0.),vec3f(65504.)),1.); }
     let mapped = hdr/(1.+hdr);
     let display = select(1.055*pow(mapped,vec3f(1./2.4))-0.055,12.92*mapped,mapped<=vec3f(0.0031308));
     return vec4f(display,1.);
@@ -305,13 +315,19 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> vec4f {
         }
         return vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity);
     }
-    let lit = in.color * (in.ambient.rgb + in.direct_rgb.rgb * visibility
-        + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b));
+    let illumination = in.ambient.rgb + in.direct_rgb.rgb * visibility
+        + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);
+    var pigment = in.color;
+    if LINEAR_OUTPUT { pigment = linear_rgb(pigment); }
+    let lit = pigment * illumination;
     if in.mapping.z > 0.5 {
         let p=material_origin(in.mapping);
-        let base = rgba(p,in.mapping.xy,vec3f(1.),g,false);
-        return vec4f(lit * base.rgb, coverage(p,record(p).w,base.a,front));
+        let base = rgba(p,in.mapping.xy,vec3f(1.),g,LINEAR_OUTPUT);
+        let alpha = coverage(p,record(p).w,base.a,front);
+        if LINEAR_OUTPUT { return vec4f(display_color(lit * base.rgb).rgb,alpha); }
+        return vec4f(lit * base.rgb,alpha);
     }
+    if LINEAR_OUTPUT { return display_color(lit); }
     return vec4f(lit, 1.);
 }
 

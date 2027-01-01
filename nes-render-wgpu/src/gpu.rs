@@ -37,6 +37,23 @@ use crate::ffi::{self, CallbackInfo, Extent3D, NativeLib, StringView, WgpuApi};
 /// 等待异步回调的上限（远超单帧耗时；超时即视为驱动侧卡死并如实报错）。
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A single 3D submission can include first-use CPU shader compilation and
+/// software rasterization before its copy completes. Other maps only wait for
+/// the copy or previously submitted counters. Never extend hardware timeouts.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadbackKind {
+    Copy,
+    Render3D,
+}
+impl ReadbackKind {
+    fn timeout(self, info: &DeviceInfo) -> Duration {
+        match (self, info.adapter_type) {
+            (Self::Render3D, 3) => Duration::from_secs(180), // WGPUAdapterType_CPU
+            _ => CALLBACK_TIMEOUT,
+        }
+    }
+}
+
 /// 事件轮询间隔（1ms：足够让回调推进，又不至于把单帧拖成忙等）。
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -682,11 +699,6 @@ impl GpuContext {
             || std::thread::sleep(POLL_INTERVAL),
         )
     }
-
-    /// 轮询缓冲映射回调。
-    fn pump_map(&self, tag: &'static str) -> Result<CallbackOutcome, BackendError> {
-        self.pump(&self.callbacks.map, tag)
-    }
 }
 
 impl Drop for GpuContext {
@@ -816,6 +828,51 @@ pub struct RenderTarget {
     ops: TargetOps,
 }
 
+impl GpuContext {
+    /// # Safety
+    /// The caller owns a live, unmapped MAP_READ buffer on this device with at least size bytes.
+    pub(crate) unsafe fn with_readback<T>(
+        &self,
+        buffer: *mut c_void,
+        size: usize,
+        kind: ReadbackKind,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, BackendError> {
+        // 每次读回前必须重新映射：缓冲可能仍处于上一帧的映射状态。
+        let callback: ffi::MapCallback = on_map;
+        let info = CallbackInfo::process_events(callback as *mut c_void, self.callbacks_ptr());
+        unsafe {
+            (self.api().buffer_map_async)(buffer, ffi::WGPU_MAP_MODE_READ, 0, size, info);
+        }
+
+        let outcome = pump_callback(
+            &self.callbacks.map,
+            "wgpuBufferMapAsync",
+            Instant::now() + kind.timeout(&self.info),
+            || self.flush_events(),
+            || std::thread::sleep(POLL_INTERVAL),
+        )?;
+        if outcome.status != ffi::WGPU_MAP_ASYNC_STATUS_SUCCESS {
+            return Err(BackendError::MapFailed {
+                status: outcome.status,
+                message: outcome.message,
+            });
+        }
+
+        let mapped = unsafe { (self.api().buffer_get_mapped_range)(buffer, 0, size) };
+        if mapped.is_null() {
+            unsafe { (self.api().buffer_unmap)(buffer) };
+            return Err(BackendError::NullHandle("mapped range(readback)"));
+        }
+
+        let src = unsafe { std::slice::from_raw_parts(mapped as *const u8, size) };
+
+        let result = read(src);
+        unsafe { (self.api().buffer_unmap)(buffer) };
+        Ok(result)
+    }
+}
+
 impl RenderTarget {
     /// 默认 64x64 目标。
     pub const DEFAULT_SIZE: (u32, u32) = (64, 64);
@@ -936,6 +993,27 @@ impl RenderTarget {
     ///
     /// 这里只做**一次**提交；映射回调走 [`GpuContext::flush_events`] 轮询。
     pub fn read_back(&self, ctx: &GpuContext) -> Result<FrameImage, BackendError> {
+        let encoder =
+            unsafe { (ctx.api().device_create_command_encoder)(ctx.device(), ptr::null()) };
+        if encoder.is_null() {
+            return Err(BackendError::NullHandle("WGPUCommandEncoder(readback)"));
+        }
+        // SAFETY: fresh command encoder on the target's device.
+        unsafe { self.encode_readback(ctx, encoder) };
+        // 无可选链式结构：`WGPUCommandEncoderDescriptor.nextInChain` 传空指针。
+        let command_buffer = unsafe { (ctx.api().command_encoder_finish)(encoder, ptr::null()) };
+        unsafe { (ctx.api().command_encoder_release)(encoder) };
+        if command_buffer.is_null() {
+            return Err(BackendError::NullHandle("WGPUCommandBuffer(readback)"));
+        }
+        unsafe { (ctx.api().queue_submit)(ctx.queue(), 1, &command_buffer) };
+        unsafe { (ctx.api().command_buffer_release)(command_buffer) };
+        self.map_readback(ctx, ReadbackKind::Copy)
+    }
+
+    /// # Safety
+    /// Encoder is open, outside a pass, and belongs to this target's device.
+    pub(crate) unsafe fn encode_readback(&self, ctx: &GpuContext, encoder: *mut c_void) {
         let layout = ffi::CopyBufferLayout {
             offset: 0,
             bytes_per_row: self.bytes_per_row,
@@ -952,11 +1030,6 @@ impl RenderTarget {
             buffer: self.readback,
         };
 
-        let encoder =
-            unsafe { (ctx.api().device_create_command_encoder)(ctx.device(), ptr::null()) };
-        if encoder.is_null() {
-            return Err(BackendError::NullHandle("WGPUCommandEncoder(readback)"));
-        }
         // 拷贝范围 = 整张目标纹理（`webgpu.h` 现行 ABI 要求显式传 `WGPUExtent3D`）。
         let extent = Extent3D::rect(self.size.0, self.size.1);
         unsafe {
@@ -967,54 +1040,28 @@ impl RenderTarget {
                 &extent,
             );
         }
-        // 无可选链式结构：`WGPUCommandEncoderDescriptor.nextInChain` 传空指针。
-        let command_buffer = unsafe { (ctx.api().command_encoder_finish)(encoder, ptr::null()) };
-        unsafe { (ctx.api().command_encoder_release)(encoder) };
-        if command_buffer.is_null() {
-            return Err(BackendError::NullHandle("WGPUCommandBuffer(readback)"));
-        }
-        unsafe { (ctx.api().queue_submit)(ctx.queue(), 1, &command_buffer) };
-        unsafe { (ctx.api().command_buffer_release)(command_buffer) };
+    }
+
+    /// Map only after submitting the command buffer containing encode_readback.
+    pub(crate) fn map_readback(
+        &self,
+        ctx: &GpuContext,
+        kind: ReadbackKind,
+    ) -> Result<FrameImage, BackendError> {
         ctx.flush_events();
 
-        // 每次读回前必须重新映射：缓冲可能仍处于上一帧的映射状态。
-        let callback: ffi::MapCallback = on_map;
-        let info = CallbackInfo::process_events(callback as *mut c_void, ctx.callbacks_ptr());
-        unsafe {
-            (ctx.api().buffer_map_async)(
-                self.readback,
-                ffi::WGPU_MAP_MODE_READ,
-                0,
-                self.buffer_size as usize,
-                info,
-            );
-        }
-
-        let outcome = ctx.pump_map("wgpuBufferMapAsync")?;
-        if outcome.status != ffi::WGPU_MAP_ASYNC_STATUS_SUCCESS {
-            return Err(BackendError::MapFailed {
-                status: outcome.status,
-                message: outcome.message,
-            });
-        }
-
-        let mapped = unsafe {
-            (ctx.api().buffer_get_mapped_range)(self.readback, 0, self.buffer_size as usize)
+        // SAFETY: this target owns the unmapped staging buffer for its full padded extent.
+        let packed = unsafe {
+            ctx.with_readback(self.readback, self.buffer_size as usize, kind, |src| {
+                let row_bytes = (self.size.0 * 4) as usize;
+                let mut packed = Vec::with_capacity(row_bytes * self.size.1 as usize);
+                for row in 0..self.size.1 as usize {
+                    let start = row * self.bytes_per_row as usize;
+                    packed.extend_from_slice(&src[start..start + row_bytes]);
+                }
+                packed
+            })?
         };
-        if mapped.is_null() {
-            unsafe { (ctx.api().buffer_unmap)(self.readback) };
-            return Err(BackendError::NullHandle("mapped range(readback)"));
-        }
-
-        let src =
-            unsafe { std::slice::from_raw_parts(mapped as *const u8, self.buffer_size as usize) };
-        let row_bytes = (self.size.0 * 4) as usize;
-        let mut packed = Vec::with_capacity(row_bytes * self.size.1 as usize);
-        for row in 0..self.size.1 as usize {
-            let start = row * self.bytes_per_row as usize;
-            packed.extend_from_slice(&src[start..start + row_bytes]);
-        }
-        unsafe { (ctx.api().buffer_unmap)(self.readback) };
 
         Ok(FrameImage {
             width: self.size.0,
@@ -2440,6 +2487,21 @@ mod initialization_tests {
         assert_eq!((actual.status, actual.object), (1, 73));
         assert_eq!(actual.message, "completed");
         assert!(cell.take().is_none());
+    }
+
+    #[test]
+    fn software_render_budget_is_scoped_to_combined_readback() {
+        for adapter_type in 0..=4 {
+            let info = DeviceInfo {
+                adapter_type,
+                ..Default::default()
+            };
+            assert_eq!(ReadbackKind::Copy.timeout(&info), CALLBACK_TIMEOUT);
+            assert_eq!(
+                ReadbackKind::Render3D.timeout(&info) > CALLBACK_TIMEOUT,
+                adapter_type == 3
+            );
+        }
     }
 
     #[test]

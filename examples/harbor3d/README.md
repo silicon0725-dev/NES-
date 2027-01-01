@@ -1,5 +1,103 @@
 # NES 3D · 港湾场景示例
 
+## v0.24 · 线性 HDR、Bloom 与相机曝光
+
+在 examples/harbor3d 下运行。前两张图只有 Bloom 强度不同；把最后的 `--png 文件名` 换成 `--view` 可交互查看。轨道场景使用程序化圆环 `@ring`、共享的 [plasma 材质](assets/plasma.mat3d) 和按时间旋转的父节点。
+
+~~~sh
+cargo run --locked -- --scene assets/orbit.scene --wgpu --shadows --hdr assets/twilight.hdr --ev -2 --post --exposure -0.6 --png orbit-tone.png
+cargo run --locked -- --scene assets/orbit.scene --wgpu --shadows --hdr assets/twilight.hdr --ev -2 --post --exposure -0.6 --bloom 0.25 --graph --png orbit-bloom.png
+cargo run --locked -- --scene assets/glass.scene --wgpu --shadows --hdr assets/twilight.hdr --ev -1 --post --bloom 0.45 --graph --png glass-post.png
+~~~
+
+`--post` 放在阴影、环境设置之后，`--graph`、时间和输出之前。以下三个参数可在 `--post` 后任意排序，不接受非有限值。
+
+| 参数 | 默认 | 范围及作用 |
+| --- | ---: | --- |
+| `--exposure` | 0 | −16 至 16 EV，合成后全画面乘 2 的 EV 次方。与仅影响环境贴图烘焙的 `--hdr FILE --ev EV` 独立。 |
+| `--bloom` | 0 | 0 至 4，线性加法光晕增益。0 跳过高光提取和两次模糊，不创建两张中间纹理。 |
+| `--threshold` | 1 | 0 至 65504，曝光前最大 RGB 通道的线性阈值；保留超出部分并保持色相。 |
+
+- 不加 `--post` 保留原 RGBA8 路径。开启后天空、PBR、传统材质都写 RGBA16Float，BLEND 用线性颜色做 source-over。最终在 ToneMap 中叠加 Bloom、应用曝光、ACES 风格近似曲线和 sRGB 编码。输出仍是 SDR PNG 或 RGB 流，不是 HDR 显示输出，也不会解除环境图 RGBM 的范围限制。
+- [渲染图](../../nes-render-wgpu/src/mesh3d_graph.rs)在最后一个场景颜色写入者后插入 BloomExtract → BlurX → BlurY → ToneMap，再执行 Readback。先逐像素提取再对 4×4 区域求均值，边缘按实际像素数处理。低分辨率下横纵各做 17 点高斯模糊，合成时双线性放大。半径固定在像素空间，不做自动曝光、镜头模拟或时域滤波。
+- [后处理实现](../../nes-render-wgpu/src/mesh3d_post.rs)按 MeshPass 生命周期缓存管线和附件；两张宽高各向上取整至原尺寸四分之一的浮点纹理交替读写。图编译器检查高光与纵向模糊结果的使用区间不重叠。800×600 下额外纹理净数据量约 3.66 MiB，开启 Bloom 后约 4.12 MiB，不含驱动对齐。单帧仍只提交一次。
+- 宿主使用 `MeshPass::with_options` 和 `MeshOptions3D { post: Some(PostProcess3D { exposure: -0.6, bloom: 0.25, threshold: 1.0 }), ..Default::default() }`。尺寸或设置改变需重建 MeshPass，模型和相机更新不需要。设备须支持 RGBA16Float 渲染、采样与所需混合；CPU 光栅路径不支持此开关。
+
+## v0.23 · 原生 3D 渲染图
+
+在 examples/harbor3d 下运行。wgpu 离屏路径默认使用渲染图；`--graph` 只打印编译结果，不改变画面。参数放在环境设置之后、时间和输出之前：
+
+~~~sh
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --gpu-cull --hysteresis --shadows --environment --graph --time 1 --png wave-graph.png
+cargo run --locked -- --scene assets/glass.scene --wgpu --shadows --hdr assets/twilight.hdr --ev -1 --graph --png glass-graph.png
+~~~
+
+| 场景 | 节点执行顺序 | 主深度附件 |
+| --- | --- | --- |
+| 千实例 | Cull → Shadow → Opaque → Readback | 主通道清除，用完丢弃 |
+| 彩窗 | Prepare → Shadow → Opaque → Transparent → Readback | 不透明阶段保存，透明阶段加载、测试后丢弃 |
+
+- [图编译器](../../nes-render-wgpu/src/mesh3d_graph.rs)按资源的读写声明稳定拓扑排序。缺少生产者、重复写入、循环依赖和覆盖仍在使用的颜色版本都会在编码前报错。创建 MeshPass 时编译，启用 GPU 剔除时替换计划，之后逐帧复用。宿主可用 `pass.render_graph()` 显示节点和资源使用区间，编号从 0 开始、两端均包含。
+- Prepare 负责 CPU 可见性或非实例的单位变换。Cull 将三个计算 dispatch 封装为一个节点，产生压紧的矩阵和间接命令。阴影可选，透明仅在有 BLEND 时启用；MASK 仍在不透明队列。透明阶段在同一颜色目标上混合，不额外复制整张图。刚性实例和 BLEND 仍不能混用。
+- [三维编码器](../../nes-render-wgpu/src/mesh3d.rs)将绘制和最终像素拷贝放在同一个命令缓冲区，每帧仅调用一次 queue_submit；提交后仍需等待映射与去除行填充。PNG 模式的可选剔除计数拷贝在 Cull 内部。--graph 输出到标准错误，不污染 --stream 的 RGB 数据。
+- 合并提交后，画面映射的等待时间包括绘制。在 CPU 软件适配器上首次编译着色器或绘制可能超过 10 秒，因此仅该适配器的 3D 整帧映射允许等待至多 180 秒；物理 GPU、2D 读回和间接计数映射仍为 10 秒。超时仍会返回错误。
+- 当前只调度固定的离屏节点。帧内生命周期指内容的有效区间，底层纹理和缓冲区仍跨帧复用；没有通用显存别名分配器、异步多队列或外部自定义通道。资源状态转换由 wgpu 管理。本改动不更改场景层、二维绘制接口或 CPU 光栅器。
+
+## v0.22 · GPU 剔除、间接绘制与阴影可见性
+
+在 examples/harbor3d 下运行。前两行除剔除路径外设置一致；第三行可用鼠标拉近、拉远观察细节切换。
+
+~~~sh
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --shadows --environment --time 1 --png cpu-cull.png
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --gpu-cull --shadows --environment --time 1 --png gpu-cull.png
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --gpu-cull --hysteresis --shadows --environment --view
+~~~
+
+- 参数顺序为 `--wgpu --instances [--full-detail] [--gpu-cull] [--hysteresis] [--shadows]`，之后接环境和输出。默认仍由 CPU 剔除；两种路径都用 wgpu 绘制。需要支持计算和间接绘制的设备，不支持时请去掉 --gpu-cull。仅覆盖刚性实例，不做遮挡剔除。
+- 两条路径都独立测试相机视锥和定向光正交体（世界原点，横纵 ±6，沿光轴 ±10）。画外投影仍参与阴影，阴影固定用最精细一级。--hysteresis 按原始实例槽记忆上一次可见的等级，首次按原阈值选择；112 px 的边界在退远时低于 100.8 才降级，靠近时达到 123.2 才升级。离开视锥不清空历史；确定性跳帧对照请关闭滞回。
+- 计算模式按 64 个实例分块，三次 dispatch 依次完成分类与块内扫描、批次前缀和与间接命令计数、按源槽顺序写出矩阵。每个有效等级和阴影各预留独立输出段，firstInstance 固定为 0。最多 65,535 块，压紧输出缓冲上限 128 MiB。首次上传所有模型矩阵，随后合并连续变动槽，单纯转动相机不重传矩阵。宿主仍然提取场景和动画，未把整个帧循环迁移至 GPU。
+- 宿主可在第一次绘制前调用 MeshPass::set_lod_hysteresis(0.1)，然后 enable_gpu_culling(measure)。PNG 模式开启 measure，在绘制后读取间接参数；--view / --stream 不读回计数（counts_available=false），但离屏预览仍需读回图像。indirect_commands 包含零实例命令；draws / shadow_draws 只统计非空绘制。instance_bytes 不含静态计算元数据及内部缓冲写入。
+- Vulkan 软件适配器，800×600、第 1 秒：两条路径与 v0.21 的 PNG 逐字节相同。主视图保留 459/1025 个实例，LOD 为 19/62/378；阴影保留 699 个，提交 628968 个三角形（原 922368）。这些是提交量，不是物理显卡的帧率测量。
+
+## v0.21 · 动态实例和按屏幕尺寸切换的 LOD
+
+在 examples/harbor3d 下运行，第一条打开可交互预览，后两条固定时间与相机，仅改变 LOD：
+
+```sh
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --shadows --environment --view
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --shadows --environment --time 1 --png wave-lod.png
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --full-detail --shadows --environment --time 1 --png wave-full.png
+```
+
+示例有 32 × 32 个花瓶，其中 352 个随 11 个父节点运动，其余静止。运行 python3 make_vase.py 可重建模型和场景。在场景中首次引用原模型之后声明低精度替代资产；每行格式为 lod 原模型键 像素阈值 替代模型。示例：
+
+```text
+lod vase30.glb 112 vase16.glb
+lod vase30.glb 68 vase10.glb
+```
+
+- 替代资产应为场景目录内、具有相同原点与单位的刚性 glTF/GLB。最多两条，阈值为正、严格递减；三角形数也须逐级减少。按各级联合 AABB 的八角投影取最大像素跨度；≥112 px 使用 900 三角形，68 至不足 112 px 使用 480，低于 68 px 使用 300。穿过近面时保留最高精度。默认不做滞回或淡化。
+- 只在 --instances 模式启用，--full-detail 紧跟 --instances，用于跳过替代几何上传和切换。主画面按等级分组，阴影仍用完整精度，从 v0.22 起按光源体积筛选。不同 GLB 内相同尺寸和内容的纹理按颜色空间共享图集页，保留各自的采样状态。
+- 按原始槽号更新实例，整组校验成功才应用，变换同步刷新世界包围盒。CPU 剔除模式每帧在排好序的变换缓冲中只写首尾差异之间的一段，因此相隔较远的修改或重新分桶可能连同中间未变的实例一起上传。网格、材质或拓扑变化需重建。
+- 上述 PNG 对照在 800×600、1 秒时同为 459 个可见对象（含底座）。LOD 分布 19/62/378，主画面三角形 412968 → 160128，几何载荷 320256 → 470016 字节，绘制 2 → 4 次。阴影另计，不能从这些数字直接推断帧率。
+
+## v0.20 · 实例化基础与视锥剔除
+
+在 examples/harbor3d 下对照运行（也可把最后两个参数换成 --view）：
+
+```sh
+cargo run --locked -- --scene assets/array.scene --wgpu --shadows --environment --png baseline.png
+cargo run --locked -- --scene assets/array.scene --wgpu --instances --shadows --environment --png array.png
+```
+
+--instances 紧跟 --wgpu。只合并相邻且 mesh_key、颜色和材质一致的刚体，保持批次顺序。支持 OPAQUE、MASK 和正行列式变换；材质动画、蒙皮、BLEND 请去掉该选项，继续走世界空间烘焙路径。实例模式不接受局部顶点更新，模型改变需重建。场景读取仍按展开后的三角形数执行百万上限。
+
+主相机在 CPU 上用世界 AABB 检查近面与四个侧面（无限远投影），将可见实例排在批次前部；阴影通道不复用相机的剔除结果，避免丢失画外投影。变换记录每个 48 字节，另有天空单位矩阵；矩阵和排列均未变时不重传。PNG 模式在 stderr 输出 DrawStats3D，geometry_bytes 是一次性顶点与 UV 有效载荷，不含天空、纹理、帧常量及读回；instance_bytes 是本帧变换写入量。draws 不单计天空，triangles 不含阴影。非实例模式 instances 和 visible 记为零。
+
+固定机位下，135 个花瓶与底座共 136 个对象，55 个通过测试。唯一几何从 195168 降至 2208 个三角形，主画面提交 78528 个；原版已将全场景烘焙成一次绘制，按两个批次提交不会减少调用数。此结果不代表帧率提升。
+
+## 基本示例
+
 从 NES 仓库根目录运行：
 
 ~~~sh

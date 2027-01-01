@@ -57,6 +57,25 @@ mod texture;
 pub use environment::EnvironmentMap;
 pub use nes_render_api::frame3d::{Lighting, LocalLight, SurfaceResponse};
 pub use texture::{Address3D, Sampler3D, TextureStats3D};
+#[path = "mesh3d_graph.rs"]
+mod graph;
+#[path = "mesh3d_post.rs"]
+mod post;
+pub use post::PostProcess3D;
+
+/// Optional features for a fixed-size offscreen pass. Defaults preserve RGBA8 output.
+#[derive(Default)]
+pub struct MeshOptions3D<'a> {
+    /// Render a directional shadow map.
+    pub shadows: bool,
+    /// Prefiltered sky and indirect lighting.
+    pub environment: Option<&'a EnvironmentMap>,
+    /// Keep scene radiance linear through transparency, then map to sRGB.
+    pub post: Option<PostProcess3D>,
+}
+#[path = "mesh3d_instances.rs"]
+mod instances;
+pub use instances::{DrawStats3D, InstanceBatch3D, Lod3D};
 const FRAME_BYTES: u64 = 12 * 16;
 /// Static positions (xyz), unit normals and linear numeric RGB values in [0,1].
 #[derive(Clone, Copy)]
@@ -202,12 +221,16 @@ impl ShadowMap {
 pub struct MeshPass<'a> {
     ctx: &'a GpuContext,
     target: RenderTarget,
+    graph: graph::Graph,
+    post: Option<post::Post>,
     pipeline: Handle,
     blend: Option<Handle>,
     queues: DrawQueues,
     view: Handle,
     vertices: Handle,
     frame: Handle,
+    frame_group: Handle,
+    instances: instances::Instances,
     count: u32,
     atlas: crate::TextureRegistry,
     texture_stats: TextureStats3D,
@@ -320,6 +343,56 @@ impl<'a> MeshPass<'a> {
         shadows: bool,
         environment: Option<&EnvironmentMap>,
     ) -> Result<Self, BackendError> {
+        Self::with_instances(
+            ctx,
+            [width, height],
+            vertices,
+            maps,
+            shadows,
+            environment,
+            &[],
+        )
+    }
+    /// Static object-space triangles in batch order. Empty batches use world-space vertices.
+    pub fn with_instances(
+        ctx: &'a GpuContext,
+        [width, height]: [u32; 2],
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+        shadows: bool,
+        environment: Option<&EnvironmentMap>,
+        batches: &[InstanceBatch3D],
+    ) -> Result<Self, BackendError> {
+        Self::with_options(
+            ctx,
+            [width, height],
+            vertices,
+            maps,
+            batches,
+            MeshOptions3D {
+                shadows,
+                environment,
+                post: None,
+            },
+        )
+    }
+    /// Build once per resolution and feature set; reuse across camera/pose changes.
+    pub fn with_options(
+        ctx: &'a GpuContext,
+        [width, height]: [u32; 2],
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+        batches: &[InstanceBatch3D],
+        options: MeshOptions3D<'_>,
+    ) -> Result<Self, BackendError> {
+        let MeshOptions3D {
+            shadows,
+            environment,
+            post,
+        } = options;
+        if let Some(settings) = post {
+            settings.validate()?;
+        }
         if (!maps.is_empty() && maps.len() != vertices.len() / 3)
             || vertices.is_empty()
             || vertices.len() % 3 != 0
@@ -328,6 +401,12 @@ impl<'a> MeshPass<'a> {
             return Err(BackendError::ConfigMismatch("invalid triangle list".into()));
         }
         let queues = DrawQueues::new(vertices, maps);
+        if !batches.is_empty() && !queues.transparent.is_empty() {
+            return Err(BackendError::ConfigMismatch(
+                "BLEND requires sorted world geometry".into(),
+            ));
+        }
+        let instances = instances::Instances::new(ctx, vertices, batches, [width, height])?;
         let target = RenderTarget::with_padded_size(ctx, width, height)?;
         let api = ctx.api();
         let device = ctx.device();
@@ -362,7 +441,57 @@ impl<'a> MeshPass<'a> {
         let mut texture_stats = pool.stats;
         texture_stats.atlas_bytes = atlas.capacity() as usize * 256 * 256 * 4;
         let shadow = shadows.then(|| ShadowMap::new(ctx)).transpose()?;
-        let mut layouts = vec![atlas.bind_group_layout()];
+        // Frame and lighting data are shared across all instances and both passes.
+        let (frame, frame_layout, frame_group) = unsafe {
+            let desc = ffi::BufferDescriptor {
+                size: FRAME_BYTES,
+                usage: ffi::WGPU_BUFFER_USAGE_UNIFORM | ffi::WGPU_BUFFER_USAGE_COPY_DST,
+                ..Default::default()
+            };
+            let frame = Handle::new(
+                (api.device_create_buffer)(device, &desc),
+                api.buffer_release,
+                "frame uniform",
+            )?;
+            let entry = ffi::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ffi::WGPU_SHADER_STAGE_VERTEX,
+                buffer: ffi::BufferBindingLayout {
+                    binding_type: ffi::WGPU_BUFFER_BINDING_TYPE_UNIFORM,
+                    min_binding_size: FRAME_BYTES,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let desc = ffi::BindGroupLayoutDescriptor {
+                entry_count: 1,
+                entries: &entry,
+                ..Default::default()
+            };
+            let layout = Handle::new(
+                (api.device_create_bind_group_layout)(device, &desc),
+                api.bind_group_layout_release,
+                "frame layout",
+            )?;
+            let entry = ffi::BindGroupEntry {
+                buffer: frame.0,
+                size: FRAME_BYTES,
+                ..Default::default()
+            };
+            let desc = ffi::BindGroupDescriptor {
+                layout: layout.0,
+                entry_count: 1,
+                entries: &entry,
+                ..Default::default()
+            };
+            let group = Handle::new(
+                (api.device_create_bind_group)(device, &desc),
+                api.bind_group_release,
+                "frame group",
+            )?;
+            (frame, layout, group)
+        };
+        let mut layouts = vec![atlas.bind_group_layout(), frame_layout.0];
         if let Some(map) = &shadow {
             layouts.push(map.layout.0);
         }
@@ -376,7 +505,11 @@ impl<'a> MeshPass<'a> {
             api.pipeline_layout_release,
             "mesh layout",
         )?;
-        let format = ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM;
+        let format = if post.is_some() {
+            post::RGBA16_FLOAT
+        } else {
+            ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM
+        };
         let tex = ffi::TextureDescriptor {
             usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
             dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
@@ -402,7 +535,14 @@ impl<'a> MeshPass<'a> {
                 next: ptr::null_mut(),
                 s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
             },
-            code: ffi::StringView::from_static(include_str!("mesh3d.wgsl")),
+            code: ffi::StringView::from_static(if post.is_some() {
+                concat!("const LINEAR_OUTPUT = true;\n", include_str!("mesh3d.wgsl"))
+            } else {
+                concat!(
+                    "const LINEAR_OUTPUT = false;\n",
+                    include_str!("mesh3d.wgsl")
+                )
+            }),
         };
         let module_desc = ffi::ShaderModuleDescriptor {
             next_in_chain: &source as *const ffi::ShaderSourceWgsl as *mut c_void,
@@ -416,13 +556,12 @@ impl<'a> MeshPass<'a> {
             "mesh shader",
         )?;
         let module = shader.0;
-        let attrs =
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|i| ffi::VertexAttribute {
-                next_in_chain: ptr::null_mut(),
-                format: ffi::WGPU_VERTEX_FORMAT_FLOAT32X4,
-                offset: u64::from(if i < 3 { i } else { i - 3 }) * 16,
-                shader_location: if i < 7 { i } else { i + 1 },
-            });
+        let attrs = [0, 1, 2, 3, 4, 5].map(|i| ffi::VertexAttribute {
+            next_in_chain: ptr::null_mut(),
+            format: ffi::WGPU_VERTEX_FORMAT_FLOAT32X4,
+            offset: u64::from(if i < 3 { i } else { i - 3 }) * 16,
+            shader_location: i,
+        });
         let layout = |step_mode, attrs: &[ffi::VertexAttribute]| ffi::VertexBufferLayout {
             next_in_chain: ptr::null_mut(),
             step_mode,
@@ -544,7 +683,7 @@ impl<'a> MeshPass<'a> {
         let shadow = if let Some(map) = shadow {
             // Alpha testing needs the atlas, never the depth map being written.
             let caster_layout = ffi::PipelineLayoutDescriptor {
-                bind_group_layout_count: 1,
+                bind_group_layout_count: 2,
                 bind_group_layouts: layouts.as_ptr(),
                 ..Default::default()
             };
@@ -589,7 +728,7 @@ impl<'a> MeshPass<'a> {
         data.resize(36, 0f32);
         Self::pack(&mut data, vertices);
         let vertices = buffer(data.len() as u64 * 4)?;
-        let frame = buffer(FRAME_BYTES)?;
+
         let uv = buffer(uvs.len() as u64 * 16)?;
         // SAFETY: one vec4 per vertex, including the three sky vertices.
         unsafe {
@@ -604,17 +743,25 @@ impl<'a> MeshPass<'a> {
                 data.len() * 4,
             );
         }
+        let graph = graph::Graph::build(false, shadows, blend.is_some(), post)?;
+        let post = post
+            .map(|settings| post::Post::new(ctx, [width, height], settings))
+            .transpose()?;
         ctx.flush_events();
         Self::check(ctx)?;
         Ok(Self {
             ctx,
             target,
+            graph,
+            post,
             pipeline,
             blend,
             queues,
             view,
             vertices,
             frame,
+            frame_group,
+            instances,
             count,
             atlas,
             texture_stats,
@@ -630,7 +777,7 @@ impl<'a> MeshPass<'a> {
             data.extend(v.normal);
             data.push(v.surface.emission);
             data.extend(v.color);
-            // All 16 attributes are occupied. Negative color.w encodes two UNORM8s
+            // Negative color.w encodes two UNORM8s
             // as exact integers, leaving 0 (Lambert) and 1 (unlit) unchanged.
             data.push(if v.surface.unlit {
                 1.
@@ -649,6 +796,11 @@ impl<'a> MeshPass<'a> {
         first: usize,
         vertices: &[Vertex3D],
     ) -> Result<(), BackendError> {
+        if self.instances.active() {
+            return Err(BackendError::ConfigMismatch(
+                "static instance bounds require rebuild".into(),
+            ));
+        }
         let capacity = (self.count as usize - 3) / 3;
         if first > capacity || vertices.len() % 3 != 0 || vertices.len() / 3 > capacity - first {
             return Err(BackendError::ConfigMismatch(
@@ -708,51 +860,12 @@ impl<'a> MeshPass<'a> {
         }
         let ctx = self.ctx;
         let api = ctx.api();
-        let target_view = self.target.view;
-        let mut depth = DepthAttachment {
-            chain: ptr::null_mut(),
-            view: self.view.0,
-            load: ffi::WGPU_LOAD_OP_CLEAR,
-            store: ffi::WGPU_STORE_OP_STORE,
-            clear: 1.,
-            read_only: 0,
-            stencil_load: 0,
-            stencil_store: 0,
-            stencil_clear: 0,
-            stencil_read_only: 1,
-        };
-        let attachment = ffi::ColorAttachment {
-            next_in_chain: ptr::null_mut(),
-            view: target_view,
-            depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
-            resolve_target: ptr::null_mut(),
-            load_op: ffi::WGPU_LOAD_OP_CLEAR,
-            store_op: ffi::WGPU_STORE_OP_STORE,
-            clear_value: ffi::ClearColor {
-                r: 0.,
-                g: 0.,
-                b: 0.,
-                a: 1.,
-            },
-        };
-        let attachments = [attachment];
-        let mut pass_desc = ffi::RenderPassDescriptor {
-            next_in_chain: ptr::null_mut(),
-            label: ffi::StringView::from_static("nes-mesh3d-pass"),
-            color_attachment_count: attachments.len(),
-            color_attachments: attachments.as_ptr(),
-            depth_stencil_attachment: (&depth as *const DepthAttachment).cast(),
-            occlusion_query_set: ptr::null_mut(),
-            timestamp_writes: ptr::null(),
-        };
-        // SAFETY: 描述符在本次调用期间存活；encoder 归本函数独有。
-
         let enc = Handle::new(
             unsafe { (api.device_create_command_encoder)(ctx.device(), ptr::null()) },
             api.command_encoder_release,
             "mesh encoder",
         )?;
-        // Both passes use the same frame data and updated world-space vertices.
+        // Frame uniforms are external to the graph; queue writes precede this submission.
         unsafe {
             (api.queue_write_buffer)(
                 ctx.queue(),
@@ -762,110 +875,168 @@ impl<'a> MeshPass<'a> {
                 std::mem::size_of_val(&frame),
             );
         }
-        if let Some((map, caster)) = &self.shadow {
-            depth.view = map.view.0;
-            pass_desc.depth_stencil_attachment = (&depth as *const DepthAttachment).cast();
-            pass_desc.color_attachment_count = 0;
-            pass_desc.color_attachments = ptr::null();
-            let shadow_pass = Handle::new(
-                unsafe { (api.command_encoder_begin_render_pass)(enc.0, &pass_desc) },
-                api.render_pass_encoder_release,
-                "shadow pass",
-            )?;
-            unsafe {
-                let p = shadow_pass.0;
-                (api.render_pass_encoder_set_pipeline)(p, caster.0);
-                (api.render_pass_encoder_set_vertex_buffer)(
-                    p,
-                    0,
-                    self.vertices.0,
-                    0,
-                    u64::from(self.count) * 48,
-                );
-                (api.render_pass_encoder_set_vertex_buffer)(p, 1, self.frame.0, 0, FRAME_BYTES);
-                (api.render_pass_encoder_set_bind_group)(
-                    p,
-                    0,
-                    self.atlas.bind_group(),
-                    0,
-                    ptr::null(),
-                );
-                (api.render_pass_encoder_set_vertex_buffer)(
-                    p,
-                    2,
-                    self.uv.0,
-                    0,
-                    u64::from(self.count) * 16,
-                );
-                for r in &self.queues.solid {
-                    (api.render_pass_encoder_draw)(p, r.end - r.start, 1, r.start, 0);
+        use graph::Pass::*;
+        for index in 0..self.graph.steps.len() {
+            let step = self.graph.steps[index];
+            match step.pass {
+                Prepare | Cull => {
+                    self.instances
+                        .prepare(ctx, rows, self.shadow.is_some(), &self.queues, enc.0)?
                 }
-                (api.render_pass_encoder_end)(p);
+                Shadow | Opaque | Transparent => self.encode_render(enc.0, step, rows[2])?,
+                BloomExtract | BlurX | BlurY | ToneMap => self
+                    .post
+                    .as_ref()
+                    .expect("compiled post")
+                    .encode(ctx, enc.0, step.pass, self.target.view)?,
+                // SAFETY: the encoder is open and each previous pass has ended.
+                Readback => unsafe { self.target.encode_readback(ctx, enc.0) },
             }
-            depth.view = self.view.0;
-            pass_desc.depth_stencil_attachment = (&depth as *const DepthAttachment).cast();
-            pass_desc.color_attachment_count = 1;
-            pass_desc.color_attachments = attachments.as_ptr();
         }
-        let pass = Handle::new(
-            unsafe { (api.command_encoder_begin_render_pass)(enc.0, &pass_desc) },
-            api.render_pass_encoder_release,
-            "mesh pass",
-        )?;
-        // Both buffers are allocated at the exact sizes bound below. queue_write_buffer copies the data.
-        unsafe {
-            if let Some((map, _)) = &self.shadow {
-                (api.render_pass_encoder_set_bind_group)(pass.0, 1, map.group.0, 0, ptr::null());
-            }
-            (api.render_pass_encoder_set_pipeline)(pass.0, self.pipeline.0);
-            (api.render_pass_encoder_set_vertex_buffer)(
-                pass.0,
-                0,
-                self.vertices.0,
-                0,
-                u64::from(self.count) * 48,
-            );
-            (api.render_pass_encoder_set_vertex_buffer)(pass.0, 1, self.frame.0, 0, FRAME_BYTES);
-            (api.render_pass_encoder_set_bind_group)(
-                pass.0,
-                0,
-                self.atlas.bind_group(),
-                0,
-                ptr::null(),
-            );
-            (api.render_pass_encoder_set_vertex_buffer)(
-                pass.0,
-                2,
-                self.uv.0,
-                0,
-                u64::from(self.count) * 16,
-            );
-            if let Some(blend) = &self.blend {
-                (api.render_pass_encoder_draw)(pass.0, 3, 1, 0, 0);
-                for r in &self.queues.solid {
-                    (api.render_pass_encoder_draw)(pass.0, r.end - r.start, 1, r.start, 0);
-                }
-                self.queues.sort(rows[2]);
-                (api.render_pass_encoder_set_pipeline)(pass.0, blend.0);
-                for &(offset, _) in &self.queues.order {
-                    (api.render_pass_encoder_draw)(pass.0, 3, 1, offset, 0);
-                }
-            } else {
-                (api.render_pass_encoder_draw)(pass.0, self.count, 1, 0, 0);
-            }
-            (api.render_pass_encoder_end)(pass.0);
-        }
-        drop(pass);
         let cmd = Handle::new(
             unsafe { (api.command_encoder_finish)(enc.0, ptr::null()) },
             api.command_buffer_release,
             "mesh commands",
         )?;
-        unsafe {
-            (api.queue_submit)(ctx.queue(), 1, &cmd.0);
-        }
-        let image = self.target.read_back(ctx)?;
+        unsafe { (api.queue_submit)(ctx.queue(), 1, &cmd.0) };
+        let image = self
+            .target
+            .map_readback(ctx, crate::gpu::ReadbackKind::Render3D)?;
+        self.instances.measure(ctx)?;
         Self::check(ctx)?;
         Ok(image)
+    }
+
+    /// Describe the cached execution order and frame-local lifetime intervals.
+    pub fn render_graph(&self) -> impl std::fmt::Display + '_ {
+        &self.graph
+    }
+
+    fn encode_render(
+        &mut self,
+        encoder: Raw,
+        step: graph::Step,
+        forward: [f32; 4],
+    ) -> Result<(), BackendError> {
+        use graph::Pass::*;
+        let ctx = self.ctx;
+        let api = ctx.api();
+        let shadow = step.pass == Shadow;
+        let (label, view, pipeline) = match step.pass {
+            Shadow => {
+                let (map, caster) = self.shadow.as_ref().expect("compiled shadow pipeline");
+                ("nes-sun-depth", map.view.0, caster.0)
+            }
+            Opaque => ("nes-opaque", self.view.0, self.pipeline.0),
+            Transparent => {
+                self.queues.sort(forward);
+                (
+                    "nes-transparent",
+                    self.view.0,
+                    self.blend.as_ref().expect("compiled blend pipeline").0,
+                )
+            }
+            _ => unreachable!("not a render node"),
+        };
+        let load = |keep| {
+            if keep {
+                ffi::WGPU_LOAD_OP_LOAD
+            } else {
+                ffi::WGPU_LOAD_OP_CLEAR
+            }
+        };
+        let depth = DepthAttachment {
+            chain: ptr::null_mut(),
+            view,
+            load: load(step.load_depth),
+            store: if step.store_depth {
+                ffi::WGPU_STORE_OP_STORE
+            } else {
+                ffi::WGPU_STORE_OP_DISCARD
+            },
+            clear: 1.,
+            read_only: 0,
+            stencil_load: 0,
+            stencil_store: 0,
+            stencil_clear: 0,
+            stencil_read_only: 1,
+        };
+        let color = ffi::ColorAttachment {
+            next_in_chain: ptr::null_mut(),
+            view: self.post.as_ref().map_or(self.target.view, |p| p.scene.0),
+            depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
+            resolve_target: ptr::null_mut(),
+            load_op: load(step.load_color),
+            store_op: ffi::WGPU_STORE_OP_STORE,
+            clear_value: ffi::ClearColor {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+        };
+        let desc = ffi::RenderPassDescriptor {
+            next_in_chain: ptr::null_mut(),
+            label: ffi::StringView::from_static(label),
+            color_attachment_count: usize::from(!shadow),
+            color_attachments: if shadow { ptr::null() } else { &color },
+            depth_stencil_attachment: (&depth as *const DepthAttachment).cast(),
+            occlusion_query_set: ptr::null_mut(),
+            timestamp_writes: ptr::null(),
+        };
+        // SAFETY: all descriptors are live, and this encoder has no other open pass.
+        let pass = Handle::new(
+            unsafe { (api.command_encoder_begin_render_pass)(encoder, &desc) },
+            api.render_pass_encoder_release,
+            label,
+        )?;
+        let p = pass.0;
+        // SAFETY: the pipelines share vertex layouts and groups 0..1. Only lit
+        // passes bind group 2; a shadow attachment cannot sample itself.
+        unsafe {
+            (api.render_pass_encoder_set_pipeline)(p, pipeline);
+            (api.render_pass_encoder_set_vertex_buffer)(
+                p,
+                0,
+                self.vertices.0,
+                0,
+                u64::from(self.count) * 48,
+            );
+            self.instances.bind(ctx, p, &self.frame_group);
+            (api.render_pass_encoder_set_bind_group)(p, 0, self.atlas.bind_group(), 0, ptr::null());
+            (api.render_pass_encoder_set_vertex_buffer)(
+                p,
+                2,
+                self.uv.0,
+                0,
+                u64::from(self.count) * 16,
+            );
+            if !shadow {
+                if let Some((map, _)) = &self.shadow {
+                    (api.render_pass_encoder_set_bind_group)(p, 2, map.group.0, 0, ptr::null());
+                }
+            }
+            if step.pass == Transparent {
+                for &(offset, _) in &self.queues.order {
+                    (api.render_pass_encoder_draw)(p, 3, 1, offset, 0);
+                }
+            } else if !shadow && !self.instances.active() && self.blend.is_none() {
+                // World-space opaque geometry includes the sky prefix.
+                (api.render_pass_encoder_draw)(p, self.count, 1, 0, 0);
+            } else {
+                if !shadow {
+                    (api.render_pass_encoder_draw)(p, 3, 1, 0, 0);
+                }
+                if self.instances.active() {
+                    self.instances.draw(ctx, p, shadow);
+                } else {
+                    for r in &self.queues.solid {
+                        (api.render_pass_encoder_draw)(p, r.end - r.start, 1, r.start, 0);
+                    }
+                }
+            }
+            (api.render_pass_encoder_end)(p);
+        }
+        Ok(())
     }
 }

@@ -126,8 +126,12 @@ pub fn camera(yaw: f32, pitch: f32, distance: f32) -> Camera {
         fov_y: 0.78,
     }
 }
-pub type Animate<'a> =
-    dyn FnMut(f32, &mut Mesh) -> Result<Vec<std::ops::Range<usize>>, String> + 'a;
+pub type Animate<'a> = dyn FnMut(
+        f32,
+        &mut Mesh,
+        Option<&mut nes_render_wgpu::mesh3d::MeshPass<'_>>,
+    ) -> Result<Vec<std::ops::Range<usize>>, String>
+    + 'a;
 type HdrLoader = fn(&str, f32) -> Result<nes_render_wgpu::mesh3d::EnvironmentMap, String>;
 pub fn run(
     mut mesh: Mesh,
@@ -136,6 +140,7 @@ pub fn run(
     scene_camera: Option<Camera>,
     mut animate: Option<&mut Animate<'_>>,
     load_hdr: Option<HdrLoader>,
+    batches: &[nes_render_wgpu::mesh3d::InstanceBatch3D],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let lights = lights.into();
     let mut args = std::env::args().skip(1);
@@ -147,6 +152,25 @@ pub fn run(
     let native = mode.as_deref() == Some("--wgpu");
     if native {
         mode = args.next();
+    }
+    let mut compute = false;
+    let mut hysteresis = false;
+    if !batches.is_empty() {
+        if !native || mode.as_deref() != Some("--instances") {
+            return Err("expected --wgpu --instances".into());
+        }
+        mode = args.next();
+        if mode.as_deref() == Some("--full-detail") {
+            mode = args.next();
+        }
+        compute = mode.as_deref() == Some("--gpu-cull");
+        if compute {
+            mode = args.next();
+        }
+        hysteresis = mode.as_deref() == Some("--hysteresis");
+        if hysteresis {
+            mode = args.next();
+        }
     }
     if !native && mesh.0.iter().any(|f| f.3.pbr.is_some()) {
         return Err("PBR materials require --wgpu".into());
@@ -186,6 +210,43 @@ pub fn run(
     };
     if mode.as_deref() == Some("--ev") {
         return Err("--ev must follow --hdr FILE".into());
+    }
+    let post = if mode.as_deref() == Some("--post") {
+        if !native {
+            return Err("--post requires --wgpu".into());
+        }
+        let mut settings = nes_render_wgpu::mesh3d::PostProcess3D::default();
+        mode = args.next();
+        loop {
+            let slot = match mode.as_deref() {
+                Some("--exposure") => &mut settings.exposure,
+                Some("--bloom") => &mut settings.bloom,
+                Some("--threshold") => &mut settings.threshold,
+                _ => break,
+            };
+            *slot = args
+                .next()
+                .ok_or("missing post-processing value")?
+                .parse()?;
+            mode = args.next();
+        }
+        settings.validate()?;
+        Some(settings)
+    } else {
+        if matches!(
+            mode.as_deref(),
+            Some("--bloom" | "--exposure" | "--threshold")
+        ) {
+            return Err("--exposure, --bloom, --threshold require --post".into());
+        }
+        None
+    };
+    let graph = mode.as_deref() == Some("--graph");
+    if graph {
+        if !native {
+            return Err("--graph requires --wgpu".into());
+        }
+        mode = args.next();
     }
     let mut time = 0f32;
     if mode.as_deref() == Some("--time") {
@@ -253,19 +314,33 @@ pub fn run(
         } else {
             environment.then(nes_render_wgpu::mesh3d::EnvironmentMap::studio)
         };
-        Some(nes_render_wgpu::mesh3d::MeshPass::with_environment(
+        Some(nes_render_wgpu::mesh3d::MeshPass::with_options(
             ctx,
-            W as u32,
-            H as u32,
+            [W as u32, H as u32],
             &vertices,
             &maps,
-            shadows,
-            environment.as_ref(),
+            batches,
+            nes_render_wgpu::mesh3d::MeshOptions3D {
+                shadows,
+                environment: environment.as_ref(),
+                post,
+            },
         )?)
     } else {
         None
     };
-    if let Some(pass) = &gpu {
+    if let Some(pass) = &mut gpu {
+        if hysteresis {
+            pass.set_lod_hysteresis(0.1)?;
+        }
+        if compute {
+            pass.enable_gpu_culling(mode.as_deref() == Some("--png"))?;
+        }
+        if graph {
+            // Buffer the graph's many small formatter writes before sending it to stderr.
+            let report = format!("{}\n", pass.render_graph());
+            io::stderr().lock().write_all(report.as_bytes())?;
+        }
         eprintln!("{:?}", pass.texture_stats());
     }
     let mut previous = None;
@@ -273,7 +348,7 @@ pub fn run(
         |img: &mut Image, cam: Camera, seconds: f32| -> Result<(), Box<dyn std::error::Error>> {
             if previous != Some(seconds) {
                 if let Some(update) = &mut animate {
-                    let ranges = update(seconds, &mut mesh)?;
+                    let ranges = update(seconds, &mut mesh, gpu.as_mut())?;
                     if let Some(pass) = &mut gpu {
                         for range in ranges {
                             let start = range.start;
@@ -325,6 +400,9 @@ pub fn run(
             let path = args.next().unwrap_or_else(|| "island.png".into());
             let cam = scene_camera.unwrap_or_else(|| camera(0.57, 0.49, 13.4));
             draw(&mut img, cam, time)?;
+            if let Some(pass) = &gpu {
+                eprintln!("{:?}", pass.draw_stats());
+            }
             std::fs::write(
                 &path,
                 nes_render_wgpu::encode_rgba8(W as u32, H as u32, &img.rgba)?,

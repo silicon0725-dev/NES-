@@ -127,6 +127,8 @@ pub const WGPU_FRONT_FACE_UNDEFINED: i32 = 0;
 pub const WGPU_FRONT_FACE_CCW: i32 = 1;
 /// `WGPUCullMode_None`
 pub const WGPU_CULL_MODE_NONE: i32 = 1;
+/// `WGPULoadOp_Load`
+pub const WGPU_LOAD_OP_LOAD: i32 = 1;
 /// `WGPULoadOp_Clear`
 pub const WGPU_LOAD_OP_CLEAR: i32 = 2;
 /// `WGPU_DEPTH_SLICE_UNDEFINED`（`UINT32_MAX`；2D 纹理视图的颜色附件必须用它，
@@ -134,6 +136,8 @@ pub const WGPU_LOAD_OP_CLEAR: i32 = 2;
 pub const WGPU_DEPTH_SLICE_UNDEFINED: u32 = u32::MAX;
 /// `WGPUStoreOp_Store`
 pub const WGPU_STORE_OP_STORE: i32 = 1;
+/// `WGPUStoreOp_Discard`
+pub const WGPU_STORE_OP_DISCARD: i32 = 2;
 /// `WGPUColorWriteMask_All`
 pub const WGPU_COLOR_WRITE_MASK_ALL: u64 = 15;
 /// `WGPUCallbackMode_AllowProcessEvents`
@@ -418,6 +422,33 @@ pub struct VertexBufferLayout {
     pub attribute_count: usize,
     /// 属性数组。
     pub attributes: *const VertexAttribute,
+}
+
+/// Compute stage in webgpu.h v29 (no vertex buffer layouts).
+#[repr(C)]
+pub struct ComputeState {
+    /// No extensions.
+    pub next_in_chain: *mut c_void,
+    /// WGSL module.
+    pub module: *mut c_void,
+    /// Compute entry point.
+    pub entry_point: StringView,
+    /// Pipeline override count.
+    pub constant_count: usize,
+    /// Pipeline overrides.
+    pub constants: *const c_void,
+}
+/// Native compute pipeline descriptor.
+#[repr(C)]
+pub struct ComputePipelineDescriptor {
+    /// No extensions.
+    pub next_in_chain: *mut c_void,
+    /// Debug name.
+    pub label: StringView,
+    /// Bind group layouts.
+    pub layout: *mut c_void,
+    /// Shader and entry point.
+    pub compute: ComputeState,
 }
 
 /// `WGPUVertexState`。
@@ -1254,6 +1285,21 @@ wgpu_api! {
         (*mut c_void, *const BindGroupLayoutDescriptor) -> *mut c_void;
     device_create_pipeline_layout: "wgpuDeviceCreatePipelineLayout",
         (*mut c_void, *const PipelineLayoutDescriptor) -> *mut c_void;
+    device_create_compute_pipeline: "wgpuDeviceCreateComputePipeline",
+        (*mut c_void, *const ComputePipelineDescriptor) -> *mut c_void;
+    compute_pipeline_release: "wgpuComputePipelineRelease", (*mut c_void);
+    command_encoder_begin_compute_pass: "wgpuCommandEncoderBeginComputePass",
+        (*mut c_void, *const c_void) -> *mut c_void;
+    compute_pass_encoder_set_pipeline: "wgpuComputePassEncoderSetPipeline", (*mut c_void, *mut c_void);
+    compute_pass_encoder_set_bind_group: "wgpuComputePassEncoderSetBindGroup",
+        (*mut c_void, u32, *mut c_void, usize, *const u32);
+    compute_pass_encoder_dispatch_workgroups: "wgpuComputePassEncoderDispatchWorkgroups",
+        (*mut c_void, u32, u32, u32);
+    compute_pass_encoder_end: "wgpuComputePassEncoderEnd", (*mut c_void);
+    compute_pass_encoder_release: "wgpuComputePassEncoderRelease", (*mut c_void);
+    command_encoder_copy_buffer_to_buffer: "wgpuCommandEncoderCopyBufferToBuffer",
+        (*mut c_void, *mut c_void, u64, *mut c_void, u64, u64);
+    render_pass_encoder_draw_indirect: "wgpuRenderPassEncoderDrawIndirect", (*mut c_void, *mut c_void, u64);
     device_create_render_pipeline: "wgpuDeviceCreateRenderPipeline",
         (*mut c_void, *const RenderPipelineDescriptor) -> *mut c_void;
     device_create_bind_group: "wgpuDeviceCreateBindGroup",

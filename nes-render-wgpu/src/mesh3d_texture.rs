@@ -186,6 +186,10 @@ impl Pool {
         let mut materials = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut requests = HashMap::new();
+        // Separate GLBs often embed identical images at every LOD. Compare full
+        // texels once per Rc, keeping sampling flags and color usage independent.
+        let mut contents = HashMap::new();
+        let mut aliases = HashMap::new();
         for m in maps.iter().flatten() {
             if !seen.insert(identity(m)) {
                 continue;
@@ -198,7 +202,13 @@ impl Pool {
             materials.push(m);
             for slot in 0..5 {
                 if let Some((tex, sampler, _)) = binding(m, slot) {
-                    let key = (Rc::as_ptr(tex), slot == 0 || slot == 4);
+                    let ptr = Rc::as_ptr(tex);
+                    let canonical = *aliases.entry(ptr).or_insert_with(|| {
+                        *contents
+                            .entry((tex.width, tex.height, tex.rgba.as_slice()))
+                            .or_insert(ptr)
+                    });
+                    let key = (canonical, slot == 0 || slot == 4);
                     let entry = requests.entry(key).or_insert((tex, false));
                     entry.1 |= sampler.mip_linear.is_some();
                 }
@@ -242,7 +252,7 @@ impl Pool {
                     continue;
                 };
                 let srgb = slot == 0 || slot == 4;
-                let key = (Rc::as_ptr(tex), srgb);
+                let key = (aliases[&Rc::as_ptr(tex)], srgb);
                 let mip = requests[&key].1;
                 let first = if let Some(&page) = images.get(&key) {
                     page

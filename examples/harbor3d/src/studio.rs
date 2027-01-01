@@ -43,6 +43,32 @@ pub fn sphere() -> Mesh {
     }
     m
 }
+/// Thin torus around Y, with matching normals across both seams.
+pub fn ring() -> Mesh {
+    let mut m = Mesh::default();
+    let vertex = |i: usize, j: usize| {
+        let (s, c) = (TAU * (i % 128) as f32 / 128.).sin_cos();
+        let (y, r) = (TAU * (j % 12) as f32 / 12.).sin_cos();
+        let n = V(c * r, y, s * r);
+        (V(c, 0., s) + n * 0.017, n)
+    };
+    for i in 0..128 {
+        for j in 0..12 {
+            let (a, b, c, d) = (
+                vertex(i, j),
+                vertex(i, j + 1),
+                vertex(i + 1, j),
+                vertex(i + 1, j + 1),
+            );
+            for tri in [[a, b, c], [c, b, d]] {
+                let mut face = Face::new(tri.map(|v| v.0), [255; 3], None);
+                face.4 = Some(tri.map(|v| v.1));
+                m.0.push(face);
+            }
+        }
+    }
+    m
+}
 pub fn plinth() -> Mesh {
     let mut m = Mesh::default();
     m.layer(V(0., -0.25, 0.), 1., 1., 0.20, 96, 0xb4bbc7);

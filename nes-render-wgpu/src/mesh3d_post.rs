@@ -1,0 +1,374 @@
+//! Optional scene-linear attachments and fullscreen passes. Compiled once per MeshPass.
+use super::{ffi, graph::Pass, BackendError, GpuContext, Handle, Raw};
+use std::{ffi::c_void, ptr};
+
+pub(super) const RGBA16_FLOAT: i32 = 0x28; // WGPUTextureFormat_RGBA16Float, v29
+
+/// Scene-referred post-processing. Independent of the environment map's input EV.
+#[derive(Debug, Clone, Copy)]
+pub struct PostProcess3D {
+    /// Camera EV in [-16, 16], applied after combining the scene and bloom.
+    pub exposure: f32,
+    /// Additive bloom gain in [0, 4]. Zero omits all bloom passes and scratch targets.
+    pub bloom: f32,
+    /// Peak-channel threshold in linear scene units, before camera exposure.
+    pub threshold: f32,
+}
+impl Default for PostProcess3D {
+    fn default() -> Self {
+        Self {
+            exposure: 0.,
+            bloom: 0.,
+            threshold: 1.,
+        }
+    }
+}
+impl PostProcess3D {
+    /// Check settings before creating resources, including on machines without an adapter.
+    pub fn validate(&self) -> Result<(), BackendError> {
+        if !(-16. ..=16.).contains(&self.exposure)
+            || !(0. ..=4.).contains(&self.bloom)
+            || !(0. ..=65504.).contains(&self.threshold)
+        {
+            return Err(BackendError::ConfigMismatch(
+                "post: exposure -16..16 EV, bloom 0..4, threshold 0..65504".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+struct Stage {
+    pipeline: Handle,
+    group: Handle,
+    label: &'static str,
+}
+struct Bloom {
+    a: Handle,
+    b: Handle,
+    bright: Stage,
+    horizontal: Stage,
+    vertical: Stage,
+}
+pub(super) struct Post {
+    pub settings: PostProcess3D,
+    pub scene: Handle,
+    bloom: Option<Bloom>,
+    tone: Stage,
+}
+
+fn attachment(ctx: &GpuContext, [w, h]: [u32; 2]) -> Result<Handle, BackendError> {
+    let api = ctx.api();
+    let desc = ffi::TextureDescriptor {
+        usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT | ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING,
+        dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
+        size: ffi::Extent3D::rect(w, h),
+        format: RGBA16_FLOAT,
+        mip_level_count: 1,
+        sample_count: 1,
+        ..Default::default()
+    };
+    // SAFETY: view creation retains the texture; the local descriptor is read synchronously.
+    unsafe {
+        let tex = Handle::new(
+            (api.device_create_texture)(ctx.device(), &desc),
+            api.texture_release,
+            "HDR target",
+        )?;
+        Handle::new(
+            (api.texture_create_view)(tex.0, ptr::null()),
+            api.texture_view_release,
+            "HDR view",
+        )
+    }
+}
+impl Post {
+    pub fn new(
+        ctx: &GpuContext,
+        size: [u32; 2],
+        settings: PostProcess3D,
+    ) -> Result<Self, BackendError> {
+        let api = ctx.api();
+        let device = ctx.device();
+        let scene = attachment(ctx, size)?;
+        let params = [
+            settings.exposure.exp2(),
+            settings.bloom,
+            settings.threshold,
+            0.,
+        ];
+        let bd = ffi::BufferDescriptor {
+            size: 16,
+            usage: ffi::WGPU_BUFFER_USAGE_UNIFORM | ffi::WGPU_BUFFER_USAGE_COPY_DST,
+            ..Default::default()
+        };
+        // SAFETY: exactly one vec4f; queue_write_buffer copies its source before returning.
+        let uniform = unsafe {
+            let b = Handle::new(
+                (api.device_create_buffer)(device, &bd),
+                api.buffer_release,
+                "post settings",
+            )?;
+            (api.queue_write_buffer)(ctx.queue(), b.0, 0, params.as_ptr().cast(), 16);
+            b
+        };
+        let visibility = ffi::WGPU_SHADER_STAGE_FRAGMENT;
+        let tex = |binding| ffi::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            texture: ffi::TextureBindingLayout {
+                sample_type: ffi::WGPU_TEXTURE_SAMPLE_TYPE_FLOAT,
+                view_dimension: ffi::WGPU_TEXTURE_VIEW_DIMENSION_2D,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let entries = [
+            tex(0),
+            tex(1),
+            ffi::BindGroupLayoutEntry {
+                binding: 2,
+                visibility,
+                buffer: ffi::BufferBindingLayout {
+                    binding_type: ffi::WGPU_BUFFER_BINDING_TYPE_UNIFORM,
+                    min_binding_size: 16,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let layout_desc = ffi::BindGroupLayoutDescriptor {
+            entries: entries.as_ptr(),
+            entry_count: entries.len(),
+            ..Default::default()
+        };
+        let src = ffi::ShaderSourceWgsl {
+            chain: ffi::ChainedStruct {
+                next: ptr::null_mut(),
+                s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
+            },
+            code: ffi::StringView::from_static(include_str!("mesh3d_post.wgsl")),
+        };
+        let sd = ffi::ShaderModuleDescriptor {
+            next_in_chain: &src as *const _ as *mut c_void,
+            label: ffi::StringView::from_static("nes-post"),
+        };
+        // SAFETY: descriptor pointers borrow the arrays and chained WGSL above until creation returns.
+        let (layout, pl, shader) = unsafe {
+            let layout = Handle::new(
+                (api.device_create_bind_group_layout)(device, &layout_desc),
+                api.bind_group_layout_release,
+                "post layout",
+            )?;
+            let pd = ffi::PipelineLayoutDescriptor {
+                bind_group_layout_count: 1,
+                bind_group_layouts: &layout.0,
+                ..Default::default()
+            };
+            let pl = Handle::new(
+                (api.device_create_pipeline_layout)(device, &pd),
+                api.pipeline_layout_release,
+                "post pipeline layout",
+            )?;
+            let shader = Handle::new(
+                (api.device_create_shader_module)(device, &sd),
+                api.shader_module_release,
+                "post shader",
+            )?;
+            (layout, pl, shader)
+        };
+        let stage = |label: &'static str,
+                     format,
+                     input: &Handle,
+                     glow: &Handle|
+         -> Result<Stage, BackendError> {
+            let bind = |binding, texture_view| ffi::BindGroupEntry {
+                binding,
+                texture_view,
+                ..Default::default()
+            };
+            let entries = [
+                bind(0, input.0),
+                bind(1, glow.0),
+                ffi::BindGroupEntry {
+                    binding: 2,
+                    buffer: uniform.0,
+                    size: 16,
+                    ..Default::default()
+                },
+            ];
+            let group_desc = ffi::BindGroupDescriptor {
+                layout: layout.0,
+                entry_count: entries.len(),
+                entries: entries.as_ptr(),
+                ..Default::default()
+            };
+            let name = ffi::StringView::from_static(label);
+            let target = ffi::ColorTargetState {
+                next_in_chain: ptr::null_mut(),
+                format,
+                blend: ptr::null(),
+                write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
+            };
+            let fragment = ffi::FragmentState {
+                next_in_chain: ptr::null_mut(),
+                module: shader.0,
+                entry_point: name,
+                constant_count: 0,
+                constants: ptr::null(),
+                target_count: 1,
+                targets: &target,
+            };
+            let desc = ffi::RenderPipelineDescriptor {
+                next_in_chain: ptr::null_mut(),
+                label: name,
+                layout: pl.0,
+                vertex: ffi::VertexState {
+                    next_in_chain: ptr::null_mut(),
+                    module: shader.0,
+                    entry_point: ffi::StringView::from_static("fullscreen"),
+                    constant_count: 0,
+                    constants: ptr::null(),
+                    buffer_count: 0,
+                    buffers: ptr::null(),
+                },
+                primitive: ffi::PrimitiveState {
+                    next_in_chain: ptr::null_mut(),
+                    topology: ffi::WGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                    strip_index_format: ffi::WGPU_INDEX_FORMAT_UNDEFINED,
+                    front_face: ffi::WGPU_FRONT_FACE_CCW,
+                    cull_mode: ffi::WGPU_CULL_MODE_NONE,
+                    unclipped_depth: 0,
+                },
+                depth_stencil: ptr::null(),
+                multisample: ffi::MultisampleState {
+                    next_in_chain: ptr::null_mut(),
+                    count: 1,
+                    mask: u32::MAX,
+                    alpha_to_coverage_enabled: 0,
+                },
+                fragment: &fragment,
+            };
+            // SAFETY: descriptors stay in scope, and groups retain the referenced views and uniform.
+            unsafe {
+                Ok(Stage {
+                    group: Handle::new(
+                        (api.device_create_bind_group)(device, &group_desc),
+                        api.bind_group_release,
+                        "post group",
+                    )?,
+                    pipeline: Handle::new(
+                        (api.device_create_render_pipeline)(device, &desc),
+                        api.render_pipeline_release,
+                        label,
+                    )?,
+                    label,
+                })
+            }
+        };
+        // The second texture is unused outside the final composite. Alias the read-only input,
+        // never the output attachment. The graph verifies Bright and Bloom do not overlap.
+        let bloom = if settings.bloom > 0. {
+            let small = size.map(|dim| dim.div_ceil(4));
+            let a = attachment(ctx, small)?;
+            let b = attachment(ctx, small)?;
+            Some(Bloom {
+                bright: stage("bright_pass", RGBA16_FLOAT, &scene, &scene)?,
+                horizontal: stage("blur_x", RGBA16_FLOAT, &a, &a)?,
+                vertical: stage("blur_y", RGBA16_FLOAT, &b, &b)?,
+                a,
+                b,
+            })
+        } else {
+            None
+        };
+        let tone = stage(
+            "tone_map",
+            ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
+            &scene,
+            bloom.as_ref().map_or(&scene, |b| &b.a),
+        )?;
+        Ok(Self {
+            settings,
+            scene,
+            bloom,
+            tone,
+        })
+    }
+    pub fn encode(
+        &self,
+        ctx: &GpuContext,
+        encoder: Raw,
+        node: Pass,
+        output: Raw,
+    ) -> Result<(), BackendError> {
+        let (stage, view) = match (node, &self.bloom) {
+            (Pass::BloomExtract, Some(b)) => (&b.bright, b.a.0),
+            (Pass::BlurX, Some(b)) => (&b.horizontal, b.b.0),
+            (Pass::BlurY, Some(b)) => (&b.vertical, b.a.0),
+            (Pass::ToneMap, _) => (&self.tone, output),
+            _ => unreachable!("post graph and attachments must agree"),
+        };
+        let api = ctx.api();
+        let color = ffi::ColorAttachment {
+            next_in_chain: ptr::null_mut(),
+            view,
+            depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
+            resolve_target: ptr::null_mut(),
+            load_op: ffi::WGPU_LOAD_OP_CLEAR,
+            store_op: ffi::WGPU_STORE_OP_STORE,
+            clear_value: ffi::ClearColor {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+        };
+        let desc = ffi::RenderPassDescriptor {
+            next_in_chain: ptr::null_mut(),
+            label: ffi::StringView::from_static(stage.label),
+            color_attachment_count: 1,
+            color_attachments: &color,
+            depth_stencil_attachment: ptr::null(),
+            occlusion_query_set: ptr::null_mut(),
+            timestamp_writes: ptr::null(),
+        };
+        // SAFETY: the graph ends the preceding pass first. No vertex buffers or depth attachment.
+        unsafe {
+            let pass = Handle::new(
+                (api.command_encoder_begin_render_pass)(encoder, &desc),
+                api.render_pass_encoder_release,
+                stage.label,
+            )?;
+            (api.render_pass_encoder_set_pipeline)(pass.0, stage.pipeline.0);
+            (api.render_pass_encoder_set_bind_group)(pass.0, 0, stage.group.0, 0, ptr::null());
+            (api.render_pass_encoder_draw)(pass.0, 3, 1, 0, 0);
+            (api.render_pass_encoder_end)(pass.0);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validate_camera_and_bloom_ranges() {
+        for (exposure, bloom, threshold) in [
+            (f32::NAN, 0., 1.),
+            (-17., 1., 1.),
+            (0., f32::INFINITY, 1.),
+            (0., -0.01, 1.),
+            (0., 0., -1.),
+            (0., 0., 65505.),
+        ] {
+            assert!(PostProcess3D {
+                exposure,
+                bloom,
+                threshold
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(PostProcess3D::default().validate().is_ok());
+    }
+}

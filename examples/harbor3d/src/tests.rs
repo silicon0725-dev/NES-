@@ -1,4 +1,218 @@
 use super::*;
+
+#[test]
+fn rigid_lod_chain_and_parent_motion() {
+    let scene = Scene3D::load(&assets().join("wave.scene")).unwrap();
+    let a = scene.frame(0.).unwrap();
+    let b = scene.frame(1.).unwrap();
+    let (mesh, batches) = scene.rigid_batches(&a, true).unwrap();
+    assert_eq!(mesh.0.len(), 2448);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[1].worlds.len(), 1024);
+    assert_eq!(batches[1].lods.len(), 2);
+    assert_eq!(scene.rigid_batches(&a, false).unwrap().0 .0.len(), 1668);
+    let changed = rigid_updates(&a, &b).unwrap();
+    assert_eq!(changed.len(), 352);
+    assert_eq!(changed[0].0, 33);
+    assert!(rigid_updates(&a, &a).unwrap().is_empty());
+    for (index, world) in rigid_updates(&b, &a).unwrap() {
+        assert_eq!(world, a.draws[index].world);
+    }
+    let mut bad = b.clone();
+    bad.draws[0].tint = [0; 3];
+    assert!(rigid_updates(&a, &bad).is_err());
+    bad.draws.pop();
+    assert!(rigid_updates(&a, &bad).is_err());
+    let prefix = "pot root vase30.glb 0 0 0 0 0 0 1 1 1 ffffff\n";
+    for lod in [
+        "lod missing 60 vase16.glb",
+        "lod vase30.glb -1 vase16.glb",
+        "lod vase30.glb 40 vase.glb",
+        "lod vase30.glb 50 vase16.glb\nlod vase30.glb 60 vase10.glb",
+        "lod vase30.glb 50 bloom.gltf",
+    ] {
+        assert!(
+            Scene3D::parse(&format!("{prefix}{lod}"), &assets()).is_err(),
+            "{lod}"
+        );
+    }
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn rigid_lod_switch_and_sparse_rewind() {
+    use nes_render_wgpu::{mesh3d::MeshPass, GpuContext};
+    let scene = Scene3D::parse(
+        "camera shot 0 1 5 0 0 42
+pot root vase30.glb 0 0 0 0 0 0 1 1 1 ffffff
+motion pot 0 0.2 0 4 0
+lod vase30.glb 112 vase16.glb
+lod vase30.glb 68 vase10.glb",
+        &assets(),
+    )
+    .unwrap();
+    let a = scene.frame(0.).unwrap();
+    let b = scene.frame(1.).unwrap();
+    let (mesh, batches) = scene.rigid_batches(&a, true).unwrap();
+    let v: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+    let maps: Vec<_> = mesh.0.iter().map(|f| f.2.clone()).collect();
+    let ctx = GpuContext::open().unwrap();
+    let mut pass =
+        MeshPass::with_instances(&ctx, [160, 120], &v, &maps, true, None, &batches).unwrap();
+    assert_eq!(pass.texture_stats().images, 2);
+    let mut rows = camera(a.camera.unwrap()).rows(4. / 3., lights(&a).0);
+    let first = pass.draw(rows).unwrap().rgba;
+    assert_eq!(pass.draw_stats().lod_counts, [0, 1, 0]);
+    let edit = rigid_updates(&a, &b).unwrap();
+    assert!(pass.update_instances(&[edit[0], (1, edit[0].1)]).is_err());
+    assert!(pass.update_instances(&[(0, [[0.; 3]; 4])]).is_err());
+    assert_eq!(first, pass.draw(rows).unwrap().rgba);
+    assert_eq!(pass.draw_stats().instance_bytes, 0);
+    pass.update_instances(&edit).unwrap();
+    assert_ne!(first, pass.draw(rows).unwrap().rgba);
+    assert_eq!(pass.draw_stats().instance_bytes, 48);
+    pass.update_instances(&rigid_updates(&b, &a).unwrap())
+        .unwrap();
+    assert_eq!(first, pass.draw(rows).unwrap().rgba);
+    for (d, triangles) in [(12., 300), (2., 900), (5., 480)] {
+        rows[2][3] = d;
+        pass.draw(rows).unwrap();
+        let stats = pass.draw_stats();
+        assert_eq!(stats.triangles, triangles);
+        assert_eq!(stats.instance_bytes, 0);
+        assert_eq!(stats.shadow_draws, 1);
+    }
+    assert_eq!(first, pass.draw(rows).unwrap().rgba);
+    assert_eq!(ctx.errors_len(), 0);
+}
+
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn indirect_culling_matches_cpu_across_frames() {
+    use nes_render_wgpu::{mesh3d::MeshPass, GpuContext};
+    let scene = Scene3D::load(&assets().join("wave.scene")).unwrap();
+    let a = scene.frame(0.).unwrap();
+    let b = scene.frame(1.).unwrap();
+    let (mesh, batches) = scene.rigid_batches(&a, true).unwrap();
+    let v: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+    let maps: Vec<_> = mesh.0.iter().map(|f| f.2.clone()).collect();
+    let ctx = GpuContext::open().unwrap();
+    let make = |shadow| {
+        MeshPass::with_instances(&ctx, [160, 120], &v, &maps, shadow, None, &batches).unwrap()
+    };
+    let mut cpu = make(true);
+    let mut gpu = make(true);
+    for pass in [&mut cpu, &mut gpu] {
+        assert!(pass.set_lod_hysteresis(f32::NAN).is_err());
+        pass.set_lod_hysteresis(0.1).unwrap();
+    }
+    gpu.enable_gpu_culling(true).unwrap();
+    assert!(gpu.enable_gpu_culling(false).is_err());
+    assert!(gpu.set_lod_hysteresis(0.).is_err());
+    let rows = camera(a.camera.unwrap()).rows(4. / 3., lights(&a).0);
+    let mut away = rows;
+    away[2][3] -= 100.;
+    let mut zoom = rows;
+    for row in &mut zoom[..2] {
+        for v in row {
+            *v *= 5.;
+        }
+    }
+    let changed = rigid_updates(&a, &b).unwrap();
+    let undo = rigid_updates(&b, &a).unwrap();
+    for (view, edits, uploads) in [
+        (rows, &[][..], 1025),
+        (zoom, &changed[..], 352),
+        (away, &[], 0),
+        (rows, &undo[..], 352),
+        (rows, &[], 0),
+    ] {
+        cpu.update_instances(edits).unwrap();
+        gpu.update_instances(edits).unwrap();
+        let expected = cpu.draw(view).unwrap();
+        let actual = gpu.draw(view).unwrap();
+        let c = cpu.draw_stats();
+        let g = gpu.draw_stats();
+        assert_eq!(g.instance_bytes, uploads * 48);
+        assert!(g.counts_available);
+        assert_eq!(g.indirect_commands, 6);
+        assert_eq!(
+            (g.visible, g.lod_counts, g.draws, g.triangles),
+            (c.visible, c.lod_counts, c.draws, c.triangles)
+        );
+        assert_eq!(
+            (g.shadow_instances, g.shadow_triangles, g.shadow_draws),
+            (c.shadow_instances, c.shadow_triangles, c.shadow_draws)
+        );
+        assert!(g.shadow_instances > 0 && g.shadow_instances < 1025);
+        if view == away {
+            assert_eq!(g.visible, 0);
+        }
+        assert!(
+            expected.rgba == actual.rgba,
+            "different image: {c:?} vs {g:?}"
+        );
+    }
+    // Without counter staging, indirect commands still render. No shadow output allocated.
+    let mut direct = make(false);
+    let mut stream = make(false);
+    stream.enable_gpu_culling(false).unwrap();
+    assert!(direct.draw(rows).unwrap().rgba == stream.draw(rows).unwrap().rgba);
+    assert!(!stream.draw_stats().counts_available);
+    assert_eq!(stream.draw_stats().indirect_commands, 4);
+    assert_eq!(ctx.errors_len(), 0);
+}
+
+#[test]
+fn batching_respects_surface_and_motion() {
+    let world = Scene3D::load(&assets().join("array.scene")).unwrap();
+    let mut frame = world.frame(0.).unwrap();
+    let (mesh, b) = world.rigid_batches(&frame, true).unwrap();
+    assert_eq!(mesh.0.len(), 2208);
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[1].worlds.len(), 135);
+    frame.draws[2].tint = [1, 2, 3];
+    assert_eq!(world.rigid_batches(&frame, true).unwrap().1.len(), 4);
+    frame.draws[2].dynamic = true;
+    assert!(world.rigid_batches(&frame, true).is_ok());
+    frame.draws[2].joints.push([[0.; 3]; 4]);
+    assert!(world.rigid_batches(&frame, true).is_err());
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn instance_camera_reuses_geometry_and_keeps_casters() {
+    use nes_render_wgpu::{mesh3d::MeshPass, GpuContext};
+    let world = Scene3D::load(&assets().join("array.scene")).unwrap();
+    let frame = world.frame(0.).unwrap();
+    let (mesh, b) = world.rigid_batches(&frame, true).unwrap();
+    let v: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+    let maps: Vec<_> = mesh.0.iter().map(|f| f.2.clone()).collect();
+    let ctx = GpuContext::open().unwrap();
+    let mut pass = MeshPass::with_instances(&ctx, [160, 120], &v, &maps, true, None, &b).unwrap();
+    let rows = camera(frame.camera.unwrap()).rows(4. / 3., lights(&frame).0);
+    let a = pass.draw(rows).unwrap();
+    let stats = pass.draw_stats();
+    assert_eq!((stats.visible, stats.draws, stats.shadow_draws), (55, 2, 2));
+    // All of the stage casts, so its one transform is shared. The vase batch
+    // intersects the light bounds only partially and needs a separate list.
+    assert_eq!(stats.shadow_instances, 120);
+    assert_eq!(stats.shadow_triangles, 768 + 119 * 1440);
+    assert_eq!(stats.instance_bytes, (1 + 136 + 119) * 48);
+    assert_eq!(a.rgba, pass.draw(rows).unwrap().rgba);
+    assert_eq!(pass.draw_stats().instance_bytes, 0);
+    let mut away = rows;
+    away[2][3] -= 100.;
+    pass.draw(away).unwrap();
+    let hidden = pass.draw_stats();
+    assert_eq!(hidden.shadow_instances, stats.shadow_instances);
+    assert_eq!(hidden.shadow_triangles, stats.shadow_triangles);
+    assert_eq!(
+        (hidden.visible, hidden.draws, hidden.shadow_draws),
+        (0, 0, 2)
+    );
+    assert_eq!(a.rgba, pass.draw(rows).unwrap().rgba);
+    assert!(pass.update_triangles(0, &v[..3]).is_err());
+    assert_eq!(ctx.errors_len(), 0);
+}
 #[test]
 fn skin_bind_pose_blending_and_rewind() {
     let world = Scene3D::load(&assets().join("bloom.scene")).unwrap();
@@ -203,6 +417,109 @@ fn alpha_layers_follow_depth_and_partial_updates() {
             "{actual:?} vs {expected:?}"
         );
     }
+    // Linear red 0.5 over blue 128/255 on black, mapped only AFTER source-over.
+    let options = nes_render_wgpu::mesh3d::MeshOptions3D {
+        shadows: true,
+        post: Some(Default::default()),
+        ..Default::default()
+    };
+    let mut linear =
+        MeshPass::with_options(&ctx, [64, 32], &vertices, &maps, &[], options).unwrap();
+    let image = linear.draw(rows).unwrap();
+    let k = (16 * 64 + 32) * 4;
+    let actual = &image.rgba[k..k + 4];
+    assert!(
+        actual
+            .iter()
+            .zip([206, 0, 165, 255])
+            .all(|(a, b)| a.abs_diff(b) <= 1),
+        "{actual:?}"
+    );
+}
+
+#[test]
+fn orbit_scene_shares_emission_and_moves() {
+    let scene = Scene3D::load(&assets().join("orbit.scene")).unwrap();
+    let a = scene.frame(0.).unwrap();
+    let b = scene.frame(1.).unwrap();
+    let mesh = scene.build(&a).unwrap();
+    assert!(mesh.0.iter().any(|f| f.3.emission > 1.));
+    assert!(a
+        .draws
+        .iter()
+        .zip(&b.draws)
+        .any(|(x, y)| x.world != y.world));
+    let glowing: Vec<_> = a.draws.iter().filter(|d| d.mesh_key == "@ring").collect();
+    assert_eq!(glowing.len(), 4);
+    assert_eq!(glowing[0].material, glowing[1].material);
+}
+
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
+    use nes_render_wgpu::mesh3d::{
+        MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 1., 0.1],
+    ];
+    let triangle = |emission| {
+        [[-0.22, -0.25, 1.], [0.22, -0.25, 1.], [0., 0.25, 1.]].map(|position| Vertex3D {
+            position,
+            normal: [0., 0., 1.],
+            color: [1., 0., 0.],
+            surface: SurfaceResponse {
+                unlit: true,
+                emission,
+                ..Default::default()
+            },
+        })
+    };
+    let make = |bloom, threshold| {
+        MeshPass::with_options(
+            &ctx,
+            [97, 65],
+            &triangle(7.),
+            &[],
+            &[],
+            MeshOptions3D {
+                post: Some(PostProcess3D {
+                    exposure: -3.,
+                    bloom,
+                    threshold,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut plain = make(0., 1.);
+    let mut with = make(1., 1.);
+    let baseline = plain.draw(rows).unwrap().rgba;
+    let bright = with.draw(rows).unwrap().rgba;
+    let center = (32 * 97 + 48) * 4;
+    // Unlit 1 + emission 7, exposed at -3 EV = 1.0, not 0.125 (clamped before exposure).
+    assert!(baseline[center].abs_diff(232) <= 1);
+    let nearby = center + 14 * 4;
+    assert!(bright[nearby] > baseline[nearby] + 8);
+    assert_eq!(
+        bright[nearby + 1..nearby + 4],
+        baseline[nearby + 1..nearby + 4]
+    );
+    assert_eq!(make(1., 9.).draw(rows).unwrap().rgba, baseline);
+    for pass in [&mut plain, &mut with] {
+        pass.update_triangles(0, &triangle(0.)).unwrap();
+    }
+    assert_eq!(
+        plain.draw(rows).unwrap().rgba,
+        with.draw(rows).unwrap().rgba
+    );
+    with.update_triangles(0, &triangle(7.)).unwrap();
+    assert_eq!(with.draw(rows).unwrap().rgba, bright);
 }
 #[test]
 #[ignore = "requires wgpu-native and an adapter"]

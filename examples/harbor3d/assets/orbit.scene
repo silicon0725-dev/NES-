@@ -1,0 +1,21 @@
+# Miniature orrery. The cyan and amber emitters share one HDR material.
+camera exhibit 0 2.85 8.8 -9.3 0 34
+ambient 8198ff 0.12
+sun -0.6 1 0.5 aaccff 1.1
+point -1.42 1.25 0.4 4 00baff 4
+point 1.26 1.6 0.3 4 ff6420 4
+stage root @plinth 0 -0.45 0 0 0 0 4.8 1 4.2 1d274a stone.mat3d
+base root @plinth 0 -0.10 0 0 0 0 1.65 1.4 1.65 253453 stone.mat3d
+rim root @ring 0 -0.18 0 0 0 0 1.65 1 1.65 12bcff plasma.mat3d
+top root @plinth 0 0 0 0 0 0 1.42 0.4 1.42 ffffff gold.mat3d
+well root @plinth 0 0.04 0 0 0 0 1.32 0.16 1.32 182349 stone.mat3d
+axis root - 0 1.67 0 0 0 0 1 1 1 ffffff
+core axis @sphere 0 0 0 0 0 0 0.84 0.84 0.84 ffffff gold.mat3d
+outer axis - 0 0 0 12 0 -28 1 1 1 ffffff
+blue outer @ring 0 0 0 0 0 0 2.15 1 2.15 00bbff plasma.mat3d
+moon outer @sphere -2.15 0 0 0 0 0 0.23 0.23 0.23 00bbff plasma.mat3d
+inner axis - 0 0 0 21 0 32 1 1 1 ffffff
+orange inner @ring 0 0 0 0 0 0 1.79 1 1.79 ff640d plasma.mat3d
+sunlet inner @sphere 1.79 0 0 0 0 0 0.17 0.17 0.17 ff770c plasma.mat3d
+halo axis @ring 0 0 0 78 0 0 1.32 1.32 1.32 ffffff gold.mat3d
+motion axis 30 0.09 0 4 0

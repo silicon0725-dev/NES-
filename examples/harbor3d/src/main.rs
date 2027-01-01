@@ -58,6 +58,7 @@ struct InstanceData {
 struct Scene3D {
     library: material::Library,
     meshes: HashMap<String, Rc<Mesh>>,
+    lods: HashMap<String, Vec<(f32, String)>>,
     skins: HashMap<String, gltf::Skin>,
     players: HashMap<NodeId, gltf::Player>,
     bends: HashMap<NodeId, Vec<gltf::Bend>>,
@@ -95,6 +96,7 @@ impl Scene3D {
         let mut players = HashMap::new();
         let mut bends = HashMap::<NodeId, Vec<gltf::Bend>>::new();
         let mut meshes = HashMap::<String, Rc<Mesh>>::new();
+        let mut lods = HashMap::<String, Vec<(f32, String)>>::new();
         let mut rig = lighting::Rig::default();
         let mut library = material::Library::default();
         let mut materials = obj::Materials::new();
@@ -113,6 +115,53 @@ impl Scene3D {
                     .filter(|n| n.is_finite() && n.abs() <= 1e5)
                     .ok_or_else(|| err("invalid number"))
             };
+            if let ["lod", key, px, coarse] = fields.as_slice() {
+                // Alternatives are assets, not scene nodes. Keep a single flat chain per source.
+                meshes
+                    .get(*key)
+                    .ok_or_else(|| err("lod requires a preceding mesh"))?;
+                if skins.contains_key(*key) {
+                    return Err(err("lod requires rigid geometry"));
+                }
+                let threshold = number(px)?;
+                let levels = lods.entry((*key).into()).or_default();
+                if threshold <= 0.
+                    || levels.len() >= 2
+                    || levels.last().is_some_and(|(p, _)| threshold >= *p)
+                {
+                    return Err(err("expected up to two descending positive LOD thresholds"));
+                }
+                if !meshes.contains_key(*coarse) {
+                    let p = base
+                        .join(coarse)
+                        .canonicalize()
+                        .map_err(|e| err(&e.to_string()))?;
+                    if !p.starts_with(base)
+                        || !p.is_file()
+                        || !matches!(
+                            p.extension().and_then(|ext| ext.to_str()),
+                            Some("gltf" | "glb")
+                        )
+                    {
+                        return Err(err("lod expects a local glTF or GLB"));
+                    }
+                    let (mesh, skin) = gltf::load(&p, base).map_err(|e| err(&e))?;
+                    if skin.is_some() {
+                        return Err(err("skinned LOD unsupported"));
+                    }
+                    triangles += mesh.0.len();
+                    if triangles > 1_000_000 {
+                        return Err(err("too many triangles"));
+                    }
+                    meshes.insert((*coarse).into(), Rc::new(mesh));
+                }
+                let prev = levels.last().map_or(*key, |(_, k)| k.as_str());
+                if skins.contains_key(*coarse) || meshes[*coarse].0.len() >= meshes[prev].0.len() {
+                    return Err(err("LOD must be rigid with fewer triangles"));
+                }
+                levels.push((threshold, (*coarse).into()));
+                continue;
+            }
             if let ["pulse", file, seconds] = fields.as_slice() {
                 let slot = library.load(base, file).map_err(|e| err(&e))?;
                 library.pulse(slot, number(seconds)?).map_err(|e| err(&e))?;
@@ -312,6 +361,8 @@ impl Scene3D {
                         Mesh::island()
                     } else if key == "@sphere" {
                         studio::sphere()
+                    } else if key == "@ring" {
+                        studio::ring()
                     } else if key == "@plinth" {
                         studio::plinth()
                     } else {
@@ -382,6 +433,7 @@ impl Scene3D {
         }
         Ok(Self {
             library,
+            lods,
             meshes,
             skins,
             bends,
@@ -492,6 +544,57 @@ impl Scene3D {
     fn extract(&self) -> Result<Mesh, String> {
         self.build(&self.frame(0.)?)
     }
+    // Preserve draw order at coincident depths. Only merge adjacent identical surfaces.
+    fn rigid_batches(
+        &self,
+        frame: &RenderFrame3D,
+        use_lods: bool,
+    ) -> Result<(Mesh, Vec<nes_render_wgpu::mesh3d::InstanceBatch3D>), String> {
+        use nes_render_wgpu::mesh3d::InstanceBatch3D;
+        let mut local = frame.clone();
+        local.draws.clear();
+        let mut batches: Vec<InstanceBatch3D> = Vec::new();
+        let mut previous = None::<&nes_render_extract::frame3d::MeshDrawData>;
+        if self.library.animated() {
+            return Err("animated materials require baked geometry".into());
+        }
+        for draw in &frame.draws {
+            if !draw.joints.is_empty() {
+                return Err("--instances requires rigid geometry".into());
+            }
+            if previous.is_some_and(|d| {
+                d.mesh_key == draw.mesh_key && d.tint == draw.tint && d.material == draw.material
+            }) {
+                batches.last_mut().unwrap().worlds.push(draw.world);
+                continue;
+            }
+            let asset = self
+                .meshes
+                .get(&draw.mesh_key)
+                .ok_or("unknown instance mesh")?;
+            previous = Some(draw);
+            let mut d = draw.clone();
+            d.world = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
+            local.draws.push(d.clone());
+            let mut lods = Vec::new();
+            if let Some(chain) = self.lods.get(&draw.mesh_key).filter(|_| use_lods) {
+                for (below_px, key) in chain {
+                    d.mesh_key = key.clone();
+                    local.draws.push(d.clone());
+                    lods.push(nes_render_wgpu::mesh3d::Lod3D {
+                        below_px: *below_px,
+                        triangles: self.meshes[key].0.len(),
+                    });
+                }
+            }
+            batches.push(InstanceBatch3D {
+                triangles: asset.0.len(),
+                lods,
+                worlds: vec![draw.world],
+            });
+        }
+        Ok((self.build(&local)?, batches))
+    }
     fn build(&self, frame: &RenderFrame3D) -> Result<Mesh, String> {
         let mut out = Mesh::default();
         self.bake(frame, &mut out, true)?;
@@ -536,6 +639,29 @@ impl Source3D for Sample<'_> {
         self.0.library.sample(id, self.1)
     }
 }
+type RigidUpdate = (usize, nes_render_extract::frame3d::JointMatrix);
+fn rigid_updates(
+    initial: &RenderFrame3D,
+    frame: &RenderFrame3D,
+) -> Result<Vec<RigidUpdate>, String> {
+    if initial.draws.len() != frame.draws.len() {
+        return Err("instance count changed; rebuild".into());
+    }
+    let mut updates = Vec::new();
+    for (i, (a, b)) in initial.draws.iter().zip(&frame.draws).enumerate() {
+        if a.mesh_key != b.mesh_key
+            || a.tint != b.tint
+            || a.material != b.material
+            || !b.joints.is_empty()
+        {
+            return Err("instance mesh or material changed; rebuild".into());
+        }
+        if a.world != b.world {
+            updates.push((i, b.world))
+        }
+    }
+    Ok(updates)
+}
 fn camera(data: CameraData) -> raster::Camera {
     let [x, y, z] = data.eye;
     let [a, b, c] = data.target;
@@ -565,19 +691,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/harbor.scene"));
     let world = Scene3D::load(&path)?;
     let first = world.frame(0.)?;
-    let mut update = |t: f32, mesh: &mut Mesh| -> Result<_, String> {
-        world.bake(&world.frame(t)?, mesh, false)
-    };
     let motion = !world.players.is_empty()
         || !world.bends.is_empty()
         || world.library.animated()
         || world.nodes.values().any(|node| node.motion.is_some());
+    let (mesh, batches) = if std::env::args()
+        .skip(if scene.is_some() { 3 } else { 1 })
+        .take(2)
+        .eq(["--wgpu", "--instances"])
+    {
+        let full = std::env::args()
+            .nth(if scene.is_some() { 5 } else { 3 })
+            .as_deref()
+            == Some("--full-detail");
+        world.rigid_batches(&first, !full)?
+    } else {
+        (world.build(&first)?, Vec::new())
+    };
+    let mut previous = first.clone();
+    let mut update = |t: f32,
+                      mesh: &mut Mesh,
+                      pass: Option<&mut nes_render_wgpu::mesh3d::MeshPass<'_>>|
+     -> Result<_, String> {
+        let frame = world.frame(t)?;
+        if batches.is_empty() {
+            return world.bake(&frame, mesh, false);
+        }
+        let changed = rigid_updates(&previous, &frame)?;
+        pass.ok_or("instances require wgpu")?
+            .update_instances(&changed)
+            .map_err(|e| e.to_string())?;
+        previous = frame;
+        Ok(Vec::new())
+    };
     demo::run(
-        world.build(&first)?,
+        mesh,
         lights(&first),
         scene.as_deref(),
         first.camera.map(camera),
         if motion { Some(&mut update) } else { None },
         Some(hdr::load),
+        &batches,
     )
 }
