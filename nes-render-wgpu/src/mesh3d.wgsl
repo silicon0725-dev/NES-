@@ -276,9 +276,12 @@ fn coverage(p:vec2i, flags:u32, alpha:f32, front:bool) -> f32 {
         _ = coverage(p,flags,a,front);
     }
 }
-fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> vec4f {
+// Only the opaque SSAO pipelines bind both outputs. The second target stores
+// exactly the part of scene radiance that screen-space occlusion may remove.
+struct Shading { @location(0) color:vec4f, @location(1) indirect:vec4f }
+fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
     let env=vec4f(in.ambient.w,in.direct_rgb.w,in.axis0.w,in.axis1.w);
-    if in.mapping.z < 0. { return display_color(environment(env,normalize(in.world),0)); }
+    if in.mapping.z < 0. { return Shading(display_color(environment(env,normalize(in.world),0)),vec4f(0.)); }
     var b: Brdf;
     var opacity=1.;
     if in.eye_mode.w < 0. {
@@ -309,31 +312,44 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> vec4f {
         rough = max(0.08,rough);
         b = Brdf(base, n, normalize(in.eye_mode.xyz-in.world),metal,rough*rough*rough*rough);
         let direct = reflectance(b,in.sun_emission.xyz)*in.direct_rgb.rgb*visibility;
-        let local = local_light(in,in.pos0,in.rgb0,in.axis0,b)+local_light(in,in.pos1,in.rgb1,in.axis1,b);
+        let local = accumulate(in,b,vec3f(0.));
         if env.z > 0. {
-            return vec4f(display_color(direct + local + image_light(env,b,rough)*ao + emissive + base*in.sun_emission.w).rgb,opacity);
+            let ibl = image_light(env,b,rough)*ao;
+            return Shading(vec4f(display_color(direct + local + ibl + emissive + base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
         }
-        return vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity);
+        return Shading(vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity),
+                       vec4f(base*in.ambient.rgb*ao,0.));
     }
-    let illumination = in.ambient.rgb + in.direct_rgb.rgb * visibility
-        + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);
+    let illumination = accumulate(in,b,in.ambient.rgb + in.direct_rgb.rgb * visibility);
     var pigment = in.color;
     if LINEAR_OUTPUT { pigment = linear_rgb(pigment); }
     let lit = pigment * illumination;
+    let indirect = select(vec3f(0.),pigment * max(in.ambient.rgb-in.sun_emission.w,vec3f(0.)),
+                          in.eye_mode.w<=0.5 && dot(in.normal,in.normal)>0.);
     if in.mapping.z > 0.5 {
         let p=material_origin(in.mapping);
         let base = rgba(p,in.mapping.xy,vec3f(1.),g,LINEAR_OUTPUT);
         let alpha = coverage(p,record(p).w,base.a,front);
-        if LINEAR_OUTPUT { return vec4f(display_color(lit * base.rgb).rgb,alpha); }
-        return vec4f(lit * base.rgb,alpha);
+        if LINEAR_OUTPUT { return Shading(vec4f(display_color(lit * base.rgb).rgb,alpha),vec4f(indirect*base.rgb,0.)); }
+        return Shading(vec4f(lit * base.rgb,alpha),vec4f(0.));
     }
-    if LINEAR_OUTPUT { return display_color(lit); }
-    return vec4f(lit, 1.);
+    if LINEAR_OUTPUT { return Shading(display_color(lit),vec4f(indirect,0.)); }
+    return Shading(vec4f(lit, 1.),vec4f(0.));
 }
 
-@fragment fn fs_main(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f { return surface(in,1.,gradients(in),front); }
-
+@fragment fn fs_main(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f {
+    return surface(in,1.,gradients(in),front).color;
+}
+@fragment fn fs_indirect(in: Out, @builtin(front_facing) front:bool) -> Shading {
+    return surface(in,1.,gradients(in),front);
+}
+@fragment fn fs_indirect_shadow(in: Out, @builtin(front_facing) front:bool) -> Shading {
+    return shadowed(in,front);
+}
 @fragment fn fs_shadow(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f {
+    return shadowed(in,front).color;
+}
+fn shadowed(in:Out, front:bool) -> Shading {
     let g = gradients(in);
     let p = in.shadow.xyz;
     var direct = in.shadow.w;

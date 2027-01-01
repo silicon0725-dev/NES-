@@ -1,5 +1,38 @@
 # NES 3D · 港湾场景示例
 
+## v0.26 · Forward+ 分簇光照
+
+[棱镜展台](assets/prism.scene)使用 60 盏点光和 4 盏聚光，另有一盏方向光。可用 [make_prism.py](make_prism.py) 重建。在 examples/harbor3d 下运行：
+
+~~~sh
+# 自动选择 Forward+；同时验证实例剔除、方向光阴影、SSAO 和 Bloom
+cargo run --locked -- --scene assets/prism.scene --wgpu --instances --gpu-cull --shadows --post --bloom 0.24 --ssao 1.5 --graph --png prism-auto.png
+# 相同场景和参数，跳过分簇，每个受光片元依次计算所有局部光源
+cargo run --locked -- --scene assets/prism.scene --wgpu --instances --gpu-cull --shadows --all-lights --post --bloom 0.24 --ssao 1.5 --graph --png prism-reference.png
+# 少量光源也可以显式使用分簇模式
+cargo run --locked -- --scene assets/night.scene --wgpu --forward-plus --graph --png night-plus.png
+~~~
+
+- **模式选择**：示例在 0–2 盏局部灯时沿用双槽 Forward，3–256 盏时自动走 Forward+。可在可选的 `--shadows` 后、环境和后处理参数前指定 `--forward-plus` 或 `--all-lights`，二选一，均要求 `--wgpu`。软件光栅仍用逐灯 Lambert，不支持 PBR。分簇需要计算管线和片元只读存储缓冲；逐灯对照也需要后者。
+- **接口变化**：实验性 `Lighting.local` 改为 `Vec<LocalLight>`，不再补空槽，Lighting 不再是 Copy。直接使用后端时在 `MeshOptions3D.lighting` 选择 `LightMode3D::Clustered { measure: false }` 或 `Reference`，默认 Forward 收到第三盏灯会报错。draw_lit 每帧可接收不同的光源列表；示例本身使用固定灯组。
+- **计算路径**：[ClusterLights](../../nes-render-wgpu/src/mesh3d_cluster.wgsl) 按 32×32 像素和 24 层深度划分视锥；从近裁面开始，每层远近比为 √2，末层延伸至无穷。每簇检查所有光源的影响球，用 8 个 u32 表示全部 256 个槽，避免密集处截断。每帧重写全部掩码；[片元阶段](../../nes-render-wgpu/src/mesh3d_lights.wgsl)按场景顺序只遍历命中的灯，再检查精确距离和聚光锥。透明层按自身深度查表，局部灯仍不投射阴影。
+- **如何读统计**：仅在分簇模式同时指定 `--graph --png 路径` 时读回实际掩码；预览与流式输出不读回。800×600 下共 25×19×24 = 11,400 簇，掩码占 364,800 字节。该机位实测 1,377 个非空簇（occupied），共 10,519 个候选灯记录（memberships），平均每个非空簇约 7.64 盏，峰值（peak）25 盏。这是视锥内的空间统计，不按实际着色片元加权，也不是帧率提升倍数。
+
+## v0.25 · 屏幕空间环境遮蔽（SSAO）
+
+在 examples/harbor3d 下运行。用[叠塔场景](assets/contact.scene)对比各层接缝、球体底部和托盘边缘。两张图都启用方向光阴影，第二张才开启 SSAO。
+
+~~~sh
+cargo run --locked -- --scene assets/contact.scene --wgpu --shadows --post --png stack-off.png
+cargo run --locked -- --scene assets/contact.scene --wgpu --shadows --post --ssao 2 --ao-radius 1 --graph --png stack-on.png
+cargo run --locked -- --scene assets/glass.scene --wgpu --shadows --environment --post --ssao 2 --bloom 0.25 --view
+~~~
+
+- 在 `--post` 后、`--graph` 或输出选项前设置 `--ssao 强度`（0–4，默认 0）和 `--ao-radius 半径`（0.001–1000 场景单位，默认 0.65）。两者都必须是有限值。半径只改变采样范围，不会自动开启遮蔽。
+- 通过 `MeshPass::with_ssao` 传入 `Ssao3D { strength: 2., radius: 1. }`，并在 `MeshOptions3D.post` 中启用线性后处理。已有构造函数仍默认关闭，不创建遮蔽附件，不增加渲染节点。开启时新增一张全分辨率和两张宽高各减半、向上取整的 RGBA16Float 附件；800×600 约多 5.49 MiB，不含驱动对齐。
+- Opaque 同时写入 HDR 颜色、深度和可被遮蔽的间接光。之后是 `Ssao → Bilateral → ApplyAo`，再执行透明绘制、可选 Bloom 和色调映射。合成时只减去被挡住的环境光或 IBL，保留材质自发光、直射光、天空和无光照材质。glTF 材质 AO 已作用在间接光上，叠加过暗时降低强度。MASK 只在通过测试的像素写深度，BLEND 不参与估计，但能透出已遮蔽的背景。
+- [着色器](../../nes-render-wgpu/src/mesh3d_ssao.wgsl)由深度和相机投影重建视空间位置、几何法线。每个半分辨率像素探测 8 个方向，每方向 4 个距离，投影半径上限 128 像素；5×5 双边滤波后按深度、切平面和法线引导上采样。只使用当前帧可见的最前层，无法恢复屏外或被挡住的几何，细边和运动中可能漏遮或闪烁，不能代替光源阴影。
+
 ## v0.24 · 线性 HDR、Bloom 与相机曝光
 
 在 examples/harbor3d 下运行。前两张图只有 Bloom 强度不同；把最后的 `--png 文件名` 换成 `--view` 可交互查看。轨道场景使用程序化圆环 `@ring`、共享的 [plasma 材质](assets/plasma.mat3d) 和按时间旋转的父节点。
@@ -288,7 +321,7 @@ spot x y z 半径 RRGGBB 强度 俯仰 偏航 半角
 ~~~
 
 - ambient 是应用环境参数；sun 指向光源（非零），默认白色。默认环境和方向光强度各 0.55。颜色按通道除以 255 后乘强度（0–100），不做 HDR 或伽马校正。
-- 支持一个方向光和至多两个局部光；半径 0.01–100000，聚光灯朝本地 -Z 发光，角度单位为度，半角 1–89。按 Lambert 漫反射、半径内 (1−距离²/半径²)² 衰减及平滑锥边计算。局部光不投影，可能穿墙。
+- 支持一个方向光和至多 256 个局部光（模式见 v0.26）；半径 0.01–100000，聚光灯朝本地 -Z 发光，角度单位为度，半角 1–89。按 Lambert 漫反射、半径内 (1−距离²/半径²)² 衰减及平滑锥边计算。局部光不投影，可能穿墙。
 - 光源是根级三维节点，名称前缀 __light_ 保留。light_rgb、energy、visible 及适用的 range、cone_deg 可保存到 RON。示例启动时提取一次灯光，不随 motion 更新。方向光阴影不遮蔽环境和局部光。
 
 ## 方向光阴影（可选）
@@ -350,7 +383,7 @@ on "move" { pivot.pos3_x = pivot.pos3_x + arg }
 
 提交场景变更后调用 `extract_frame3d(&tree, &source, ambient)`。场景只依赖自身数据；nes-render-extract 一次前序遍历生成 nes-render-api 的 RenderFrame3D，不修改 2D 命令流。无动画、无外部材质时可用 &() 作为 source。宿主负责资源解析与时钟；Source3D 提供局部动画增量和材质采样。场景变换、mesh_key、tint_rgb 和材质槽可随场景保存，源网格和动画配置仍由应用管理。
 
-- 隐藏祖先会隐藏整棵子树。取第一个可见且激活的相机；预览使用 +Y 向上，不支持垂直俯视。可见平行光最多一盏，局部光最多两盏，超限返回错误。
+- 隐藏祖先会隐藏整棵子树。取第一个可见且激活的相机；预览使用 +Y 向上，不支持垂直俯视。可见平行光最多一盏，可见局部光最多 256 盏，超限返回错误。
 - 空网格键跳过；材质槽 0 使用默认值，非零槽解析失败时报错。帧拥有绘制参数，不复制网格顶点或纹理。当前仍逐次构建帧并复制键名。
 - 港湾启动时从首帧设置相机与灯光；交互相机由查看器控制。动画采样只刷新固定布局中的动态三角形区间，非硬件实例化。修改层级、可见性或资产绑定后请重启示例，不支持热重载。
 

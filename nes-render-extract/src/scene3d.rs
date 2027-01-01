@@ -106,7 +106,6 @@ pub fn extract_frame3d(
         draws: Vec::new(),
     };
     let mut have_sun = false;
-    let mut count = 0;
     let mut states = HashMap::new();
     for id in tree.preorder() {
         let (parent, inherited, visible) = match tree.parent(id) {
@@ -169,12 +168,10 @@ pub fn extract_frame3d(
                     frame.lighting.sunlight = radiance;
                 } else {
                     let spot = tag == Tag::SpotLight3D;
-                    let slot = frame
-                        .lighting
-                        .local
-                        .get_mut(count)
-                        .ok_or("more than two local lights")?;
-                    *slot = LocalLight {
+                    if frame.lighting.local.len() >= MAX_LOCAL_LIGHTS {
+                        return Err(format!("more than {MAX_LOCAL_LIGHTS} visible local lights"));
+                    }
+                    frame.lighting.local.push(LocalLight {
                         position: pose.point([0.; 3]),
                         range: float("range", 0.01, 1e5)?,
                         radiance,
@@ -184,8 +181,7 @@ pub fn extract_frame3d(
                         } else {
                             0.
                         },
-                    };
-                    count += 1;
+                    });
                 }
             }
             _ => {}

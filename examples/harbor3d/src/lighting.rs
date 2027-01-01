@@ -1,5 +1,6 @@
 //! Static light rig: scene properties are authoritative; no GPU types in nes-scene.
 use super::*;
+use nes_render_extract::frame3d::MAX_LOCAL_LIGHTS;
 
 fn rgb(s: &str) -> Result<i64, String> {
     if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -84,7 +85,9 @@ impl Rig {
                     None,
                 )?);
             }
-            [kind, x, y, z, range, color, power, tail @ ..] if self.local.len() < 2 => {
+            [kind, x, y, z, range, color, power, tail @ ..]
+                if self.local.len() < MAX_LOCAL_LIGHTS =>
+            {
                 let (tag, pitch, yaw, cone) = match (*kind, tail) {
                     ("point", []) => (NodeKind::PointLight3D, 0., 0., None),
                     ("spot", [p, y, c]) => (NodeKind::SpotLight3D, coord(p)?, coord(y)?, Some(*c)),
@@ -103,7 +106,11 @@ impl Rig {
                 )?;
                 self.local.push(id);
             }
-            _ => return Err("expected one ambient, one sun and up to two local lights".into()),
+            _ => {
+                return Err(format!(
+                    "expected one ambient, one sun and up to {MAX_LOCAL_LIGHTS} local lights"
+                ))
+            }
         }
         Ok(())
     }

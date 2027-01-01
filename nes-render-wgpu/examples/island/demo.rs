@@ -182,6 +182,22 @@ pub fn run(
         }
         mode = args.next();
     }
+    use nes_render_wgpu::mesh3d::LightMode3D;
+    let lighting = match mode.as_deref() {
+        Some("--forward-plus" | "--all-lights") if !native => {
+            return Err("multi-light modes require --wgpu".into())
+        }
+        Some("--forward-plus") => {
+            mode = args.next();
+            LightMode3D::Clustered { measure: false }
+        }
+        Some("--all-lights") => {
+            mode = args.next();
+            LightMode3D::Reference
+        }
+        _ if native && lights.1.local.len() > 2 => LightMode3D::Clustered { measure: false },
+        _ => LightMode3D::Forward,
+    };
     let environment = mode.as_deref() == Some("--environment");
     if environment {
         if !native {
@@ -211,6 +227,7 @@ pub fn run(
     if mode.as_deref() == Some("--ev") {
         return Err("--ev must follow --hdr FILE".into());
     }
+    let mut ssao = nes_render_wgpu::mesh3d::Ssao3D::default();
     let post = if mode.as_deref() == Some("--post") {
         if !native {
             return Err("--post requires --wgpu".into());
@@ -222,6 +239,8 @@ pub fn run(
                 Some("--exposure") => &mut settings.exposure,
                 Some("--bloom") => &mut settings.bloom,
                 Some("--threshold") => &mut settings.threshold,
+                Some("--ssao") => &mut ssao.strength,
+                Some("--ao-radius") => &mut ssao.radius,
                 _ => break,
             };
             *slot = args
@@ -231,13 +250,16 @@ pub fn run(
             mode = args.next();
         }
         settings.validate()?;
+        ssao.validate()?;
         Some(settings)
     } else {
         if matches!(
             mode.as_deref(),
-            Some("--bloom" | "--exposure" | "--threshold")
+            Some("--bloom" | "--exposure" | "--threshold" | "--ssao" | "--ao-radius")
         ) {
-            return Err("--exposure, --bloom, --threshold require --post".into());
+            return Err(
+                "--exposure, --bloom, --threshold, --ssao, --ao-radius require --post".into(),
+            );
         }
         None
     };
@@ -314,7 +336,7 @@ pub fn run(
         } else {
             environment.then(nes_render_wgpu::mesh3d::EnvironmentMap::studio)
         };
-        Some(nes_render_wgpu::mesh3d::MeshPass::with_options(
+        Some(nes_render_wgpu::mesh3d::MeshPass::with_ssao(
             ctx,
             [W as u32, H as u32],
             &vertices,
@@ -322,9 +344,16 @@ pub fn run(
             batches,
             nes_render_wgpu::mesh3d::MeshOptions3D {
                 shadows,
+                lighting: match lighting {
+                    LightMode3D::Clustered { .. } => LightMode3D::Clustered {
+                        measure: graph && mode.as_deref() == Some("--png"),
+                    },
+                    other => other,
+                },
                 environment: environment.as_ref(),
                 post,
             },
+            ssao,
         )?)
     } else {
         None
@@ -365,7 +394,7 @@ pub fn run(
                     .draw_lit(cam.rows(W as f32 / H as f32, lights.0), &lights.1)?
                     .rgba;
             } else {
-                img.render(&mesh.0, cam, lights);
+                img.render(&mesh.0, cam, lights.clone());
             }
             Ok(())
         };
@@ -402,6 +431,9 @@ pub fn run(
             draw(&mut img, cam, time)?;
             if let Some(pass) = &gpu {
                 eprintln!("{:?}", pass.draw_stats());
+                if let Some(stats) = pass.cluster_stats() {
+                    eprintln!("{stats:?}");
+                }
             }
             std::fs::write(
                 &path,

@@ -1,0 +1,21 @@
+# Stacking toys. Soft fill dominates so that contact darkening is easy to compare.
+camera tabletop -0.32 5.95 8.35 -31.7 0 33
+ambient fff7ee 0.57
+sun -0.72 1 0.45 fff1df 1.6
+point 3 3 -1 7 bbdcff 2
+floor root @plinth 0 0 0 0 0 0 19 1 19 d8e0e2 stone.mat3d
+plate root @plinth -0.38 0.19 -0.15 0 0 0 2.85 0.76 2.85 7797a5 stone.mat3d
+tray root @plinth -0.38 0.24 -0.15 0 0 0 2.75 0.2 2.75 f5ead9 stone.mat3d
+stack root - -0.72 0.24 -0.38 0 0 0 1 1 1 ffffff
+navy stack @plinth 0 0.34 0 0 0 0 1.09 1.36 1.09 22405a stone.mat3d
+teal stack @plinth 0 0.68 0 0 0 0 0.97 1.36 0.97 269c98 stone.mat3d
+mint stack @plinth 0 1.02 0 0 0 0 0.85 1.36 0.85 86d1c0 stone.mat3d
+cream stack @plinth 0 1.36 0 0 0 0 0.73 1.36 0.73 f5e5bd stone.mat3d
+yellow stack @plinth 0 1.70 0 0 0 0 0.61 1.36 0.61 f7af31 stone.mat3d
+orange stack @plinth 0 2.04 0 0 0 0 0.49 1.36 0.49 f46b35 stone.mat3d
+cherry stack @sphere 0 2.43 0 0 0 0 0.39 0.39 0.39 d83439 stone.mat3d
+large root @sphere 1.21 1.06 -0.36 0 0 0 0.82 0.82 0.82 217578 stone.mat3d
+medium root @sphere 0.60 0.77 0.81 0 0 0 0.53 0.53 0.53 f8a937 stone.mat3d
+small root @sphere 1.42 0.57 1.01 0 0 0 0.33 0.33 0.33 da4141 stone.mat3d
+pearl root @sphere -0.03 0.47 1.18 0 0 0 0.23 0.23 0.23 fff9dc stone.mat3d
+left root @sphere -1.98 0.68 0.56 0 0 0 0.44 0.44 0.44 e5684d stone.mat3d

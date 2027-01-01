@@ -456,6 +456,98 @@ fn orbit_scene_shares_emission_and_moves() {
 
 #[test]
 #[ignore = "requires wgpu-native and an adapter"]
+fn ssao_preserves_direct_emission_and_clears_disocclusion() {
+    use nes_render_wgpu::mesh3d::{
+        Lighting, MeshOptions3D, MeshPass, Ssao3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., -1., 0.1],
+    ];
+    // Red has direct light + emission, green ambient + emission, blue emission only.
+    let lighting = Lighting {
+        ambient: [0., 0.45, 0.],
+        sunlight: [0.3, 0., 0.],
+        ..Default::default()
+    };
+    let plane = |half: f32, z: f32| {
+        [
+            [-1., -1.],
+            [1., -1.],
+            [1., 1.],
+            [-1., -1.],
+            [1., 1.],
+            [-1., 1.],
+        ]
+        .map(|[x, y]| Vertex3D {
+            position: [x * half, y * half, z],
+            normal: [0., 0., -1.],
+            color: [0.8; 3],
+            surface: SurfaceResponse {
+                emission: 0.1,
+                ..Default::default()
+            },
+        })
+    };
+    let mut vertices = [plane(1.75, 2.), plane(0.4, 1.84)].concat();
+    let make = |strength| {
+        MeshPass::with_ssao(
+            &ctx,
+            [161, 121],
+            &vertices,
+            &[],
+            &[],
+            MeshOptions3D {
+                post: Some(Default::default()),
+                ..Default::default()
+            },
+            Ssao3D {
+                strength,
+                radius: 0.75,
+            },
+        )
+        .unwrap()
+    };
+    let mut plain = make(0.);
+    let mut ao = make(2.);
+    let baseline = plain.draw_lit(rows, &lighting).unwrap().rgba;
+    let shaded = ao.draw_lit(rows, &lighting).unwrap().rgba;
+    let mut darker = 0;
+    for (i, (a, b)) in baseline.chunks(4).zip(shaded.chunks(4)).enumerate() {
+        assert_eq!(a[0], b[0]);
+        assert_eq!(&a[2..], &b[2..]);
+        assert!(b[1] <= a[1]);
+        let x = (i % 161).abs_diff(80);
+        let y = (i / 161).abs_diff(60);
+        if x > 55 || y > 44 || (x <= 17 && y <= 13) {
+            assert_eq!(a, b, "sky, distant plane or raised face changed at {i}");
+        }
+        if a[1] - b[1] > 4 {
+            darker += 1;
+        }
+    }
+    assert!(darker > 75, "only {darker} contact pixels");
+    // Moving the occluder behind the plane must remove every trace of the previous AO.
+    ao.update_triangles(2, &plane(0.4, 3.)).unwrap();
+    assert!(ao.draw_lit(rows, &lighting).unwrap().rgba == baseline);
+    ao.update_triangles(2, &vertices[6..]).unwrap();
+    assert!(ao.draw_lit(rows, &lighting).unwrap().rgba == shaded);
+    for v in &mut vertices {
+        v.surface.unlit = true;
+    }
+    for pass in [&mut plain, &mut ao] {
+        pass.update_triangles(0, &vertices).unwrap();
+    }
+    assert!(
+        plain.draw_lit(rows, &lighting).unwrap().rgba == ao.draw_lit(rows, &lighting).unwrap().rgba
+    );
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
 fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
     use nes_render_wgpu::mesh3d::{
         MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
@@ -872,7 +964,7 @@ fn compare_scene(name: &str) {
         let image = gpu
             .draw_lit(camera.rows(4. / 3., lights.0), &lights.1)
             .unwrap();
-        cpu.render(&mesh.0, camera, lights);
+        cpu.render(&mesh.0, camera, lights.clone());
         let delta = image
             .rgba
             .chunks(4)
@@ -1001,6 +1093,138 @@ fn camera_projection_and_asset_binding() {
     }
 }
 #[test]
+fn prism_rig_uses_both_light_kinds() {
+    let scene = Scene3D::load(&assets().join("prism.scene")).unwrap();
+    let lights = scene.frame(0.).unwrap().lighting.local;
+    assert_eq!(lights.len(), 64);
+    assert!(lights[..60].iter().all(|l| l.axis == [0.; 3]));
+    assert!(lights[60..].iter().all(|l| l.cutoff_cos > 0.));
+}
+
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn clustered_lights_match_exhaustive_across_words_depth_and_frames() {
+    use nes_render_wgpu::mesh3d::{
+        AlphaMode, LightMode3D, Lighting, LocalLight, MeshOptions3D, MeshPass, PbrMaps, SurfaceMap,
+        Texture3DInput, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    // A translucent sheet two octaves in front of a diffuse surface. The
+    // non-aligned target exercises partial tiles. Lights in the two slices
+    // must not be culled against a single depth buffer value.
+    let mut vertices = Vec::new();
+    for z in [8., 2.] {
+        for [x, y] in [[-1., -1.], [3., -1.], [-1., 3.]] {
+            vertices.push(Vertex3D {
+                position: [x * z, y * z, z],
+                normal: [0., 0., -1.],
+                color: [1.; 3],
+                surface: Default::default(),
+            });
+        }
+    }
+    let maps = [
+        None,
+        Some(SurfaceMap {
+            uv: [[0.; 2]; 3],
+            texture: Rc::new(Texture3DInput {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            }),
+            detail: Some(Rc::new(PbrMaps {
+                alpha: AlphaMode::Blend(0.5),
+                double_sided: true,
+                samplers: Default::default(),
+                maps: Default::default(),
+                normal_scale: 1.,
+                strength: 1.,
+                emission: [0.; 3],
+            })),
+        }),
+    ];
+    let make = |lighting| {
+        MeshPass::with_options(
+            &ctx,
+            [97, 69],
+            &vertices,
+            &maps,
+            &[],
+            MeshOptions3D {
+                lighting,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut grid = make(LightMode3D::Clustered { measure: true });
+    let mut all = make(LightMode3D::Reference);
+    let mut rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., -1., 0.125],
+    ];
+    let mut lights = Lighting {
+        ambient: [0.; 3],
+        sunlight: [0.; 3],
+        local: vec![
+            LocalLight {
+                position: [0., 0., 1.5],
+                range: 1.1,
+                radiance: [0.002, 0., 0.],
+                ..Default::default()
+            };
+            256
+        ],
+    };
+    let compare = |g: &mut MeshPass<'_>, r: &mut MeshPass<'_>, rows, l: &Lighting| {
+        let a = g.draw_lit(rows, l).unwrap().rgba;
+        let b = r.draw_lit(rows, l).unwrap().rgba;
+        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1));
+        a
+    };
+    let image = compare(&mut grid, &mut all, rows, &lights);
+    assert_eq!(grid.cluster_stats().unwrap().peak, 256);
+    assert!(image.chunks(4).any(|p| p[0] > 30));
+    lights.local.fill(LocalLight::default());
+    lights.local[255] = LocalLight {
+        position: [0., 0., 7.],
+        range: 2.,
+        radiance: [0., 1., 0.],
+        axis: [0., 0., 1.],
+        cutoff_cos: 0.8,
+    };
+    lights.local[32] = LocalLight {
+        position: [0., 0., 1.5],
+        range: 1.,
+        radiance: [0., 0., 1.],
+        ..Default::default()
+    };
+    lights.local[31] = LocalLight {
+        position: [2.1, 1.5, 1.7],
+        range: 0.9,
+        radiance: [1., 0., 0.],
+        ..Default::default()
+    };
+    for near in [0.125, 0.0001] {
+        // exact slice boundaries, then the infinite last slice
+        rows[3][3] = near;
+        let image = compare(&mut grid, &mut all, rows, &lights);
+        for c in 0..3 {
+            assert!(image.chunks(4).any(|p| p[c] > 15), "channel {c}");
+        }
+    }
+    lights.local.push(LocalLight::default());
+    assert!(grid.draw_lit(rows, &lights).is_err());
+    lights.local.clear();
+    let empty = compare(&mut grid, &mut all, rows, &lights);
+    assert_eq!(grid.cluster_stats().unwrap().memberships, 0);
+    assert!(empty.chunks(4).all(|p| p[..3] == [0; 3]));
+    assert_eq!(ctx.errors_len(), 0);
+}
+
+#[test]
 fn light_nodes_and_limits() {
     let mut scene = Scene3D::load(&assets().join("night.scene")).unwrap();
     let spot = scene.tree.children_named(scene.tree.root(), "__light_1")[0];
@@ -1017,16 +1241,16 @@ fn light_nodes_and_limits() {
     assert_eq!(
         super::lights(&extract_frame3d(t, &(), scene.rig.ambient()).unwrap())
             .1
-            .local[1]
-            .radiance,
-        [0.; 3]
+            .local
+            .len(),
+        1
     );
     for bad in [
         "sun 1 1 1\nsun 1 1 1",
         "point 0 1 0 0 ffffff 1",
         "spot 0 1 0 1 ffffff 1 0 0 90",
         "ambient 123456 NaN",
-        "point 0 1 0 1 ffffff 1\npoint 1 1 0 1 ffffff 1\npoint 0 1 2 1 ffffff 1",
+        &"point 0 1 0 1 ffffff 1\n".repeat(257),
     ] {
         assert!(Scene3D::parse(bad, &assets()).is_err());
     }

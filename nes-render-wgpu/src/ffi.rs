@@ -485,6 +485,8 @@ pub struct BlendState {
 }
 
 pub const WGPU_BLEND_OPERATION_ADD: i32 = 1;
+pub const WGPU_BLEND_OPERATION_REVERSE_SUBTRACT: i32 = 3;
+pub const WGPU_BLEND_FACTOR_ZERO: i32 = 1;
 pub const WGPU_BLEND_FACTOR_ONE: i32 = 2;
 pub const WGPU_BLEND_FACTOR_SRC_ALPHA: i32 = 5;
 pub const WGPU_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: i32 = 6;

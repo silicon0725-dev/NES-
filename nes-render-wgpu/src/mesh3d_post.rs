@@ -37,6 +37,41 @@ impl PostProcess3D {
         Ok(())
     }
 }
+/// Ambient occlusion of visible opaque surfaces in the linear HDR path.
+#[derive(Debug, Clone, Copy)]
+pub struct Ssao3D {
+    /// Gain in [0, 4]; zero disables SSAO and all associated attachments.
+    pub strength: f32,
+    /// Sampling radius in scene units, in [0.001, 1000].
+    pub radius: f32,
+}
+impl Default for Ssao3D {
+    fn default() -> Self {
+        Self {
+            strength: 0.,
+            radius: 0.65,
+        }
+    }
+}
+impl Ssao3D {
+    /// Check finite values before allocating any GPU resources.
+    pub fn validate(&self) -> Result<(), BackendError> {
+        if !(0. ..=4.).contains(&self.strength) || !(0.001..=1000.).contains(&self.radius) {
+            return Err(BackendError::ConfigMismatch(
+                "ssao: strength 0..4, radius 0.001..1000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+struct Occlusion {
+    indirect: Handle,
+    raw: Handle,
+    filtered: Handle,
+    estimate: Stage,
+    bilateral: Stage,
+    apply: Stage,
+}
 struct Stage {
     pipeline: Handle,
     group: Handle,
@@ -52,6 +87,7 @@ struct Bloom {
 pub(super) struct Post {
     pub settings: PostProcess3D,
     pub scene: Handle,
+    ao: Option<Occlusion>,
     bloom: Option<Bloom>,
     tone: Stage,
 }
@@ -82,10 +118,16 @@ fn attachment(ctx: &GpuContext, [w, h]: [u32; 2]) -> Result<Handle, BackendError
     }
 }
 impl Post {
+    pub fn indirect(&self) -> Option<Raw> {
+        self.ao.as_ref().map(|ao| ao.indirect.0)
+    }
     pub fn new(
         ctx: &GpuContext,
         size: [u32; 2],
         settings: PostProcess3D,
+        ssao: Ssao3D,
+        depth: &Handle,
+        frame: &Handle,
     ) -> Result<Self, BackendError> {
         let api = ctx.api();
         let device = ctx.device();
@@ -94,21 +136,25 @@ impl Post {
             settings.exposure.exp2(),
             settings.bloom,
             settings.threshold,
+            ssao.strength,
+            ssao.radius,
+            0.,
+            0.,
             0.,
         ];
         let bd = ffi::BufferDescriptor {
-            size: 16,
+            size: 32,
             usage: ffi::WGPU_BUFFER_USAGE_UNIFORM | ffi::WGPU_BUFFER_USAGE_COPY_DST,
             ..Default::default()
         };
-        // SAFETY: exactly one vec4f; queue_write_buffer copies its source before returning.
+        // SAFETY: exactly two vec4f; queue_write_buffer copies its source before returning.
         let uniform = unsafe {
             let b = Handle::new(
                 (api.device_create_buffer)(device, &bd),
                 api.buffer_release,
                 "post settings",
             )?;
-            (api.queue_write_buffer)(ctx.queue(), b.0, 0, params.as_ptr().cast(), 16);
+            (api.queue_write_buffer)(ctx.queue(), b.0, 0, params.as_ptr().cast(), 32);
             b
         };
         let visibility = ffi::WGPU_SHADER_STAGE_FRAGMENT;
@@ -122,7 +168,8 @@ impl Post {
             },
             ..Default::default()
         };
-        let entries = [
+        let enabled = ssao.strength > 0.;
+        let mut entries = vec![
             tex(0),
             tex(1),
             ffi::BindGroupLayoutEntry {
@@ -130,12 +177,27 @@ impl Post {
                 visibility,
                 buffer: ffi::BufferBindingLayout {
                     binding_type: ffi::WGPU_BUFFER_BINDING_TYPE_UNIFORM,
-                    min_binding_size: 16,
+                    min_binding_size: 32,
                     ..Default::default()
                 },
                 ..Default::default()
             },
         ];
+        if enabled {
+            let mut depth_entry = tex(3);
+            depth_entry.texture.sample_type = 4; // WGPUTextureSampleType_Depth, v29
+            entries.push(depth_entry);
+            entries.push(ffi::BindGroupLayoutEntry {
+                binding: 4,
+                visibility,
+                buffer: ffi::BufferBindingLayout {
+                    binding_type: ffi::WGPU_BUFFER_BINDING_TYPE_UNIFORM,
+                    min_binding_size: super::FRAME_BYTES,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
         let layout_desc = ffi::BindGroupLayoutDescriptor {
             entries: entries.as_ptr(),
             entry_count: entries.len(),
@@ -146,7 +208,15 @@ impl Post {
                 next: ptr::null_mut(),
                 s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
             },
-            code: ffi::StringView::from_static(include_str!("mesh3d_post.wgsl")),
+            code: ffi::StringView::from_static(if enabled {
+                concat!(
+                    include_str!("mesh3d_post.wgsl"),
+                    "\n",
+                    include_str!("mesh3d_ssao.wgsl")
+                )
+            } else {
+                include_str!("mesh3d_post.wgsl")
+            }),
         };
         let sd = ffi::ShaderModuleDescriptor {
             next_in_chain: &src as *const _ as *mut c_void,
@@ -179,23 +249,33 @@ impl Post {
         let stage = |label: &'static str,
                      format,
                      input: &Handle,
-                     glow: &Handle|
+                     glow: &Handle,
+                     blend: Option<&ffi::BlendState>|
          -> Result<Stage, BackendError> {
             let bind = |binding, texture_view| ffi::BindGroupEntry {
                 binding,
                 texture_view,
                 ..Default::default()
             };
-            let entries = [
+            let mut entries = vec![
                 bind(0, input.0),
                 bind(1, glow.0),
                 ffi::BindGroupEntry {
                     binding: 2,
                     buffer: uniform.0,
-                    size: 16,
+                    size: 32,
                     ..Default::default()
                 },
             ];
+            if enabled {
+                entries.push(bind(3, depth.0));
+                entries.push(ffi::BindGroupEntry {
+                    binding: 4,
+                    buffer: frame.0,
+                    size: super::FRAME_BYTES,
+                    ..Default::default()
+                });
+            }
             let group_desc = ffi::BindGroupDescriptor {
                 layout: layout.0,
                 entry_count: entries.len(),
@@ -206,7 +286,7 @@ impl Post {
             let target = ffi::ColorTargetState {
                 next_in_chain: ptr::null_mut(),
                 format,
-                blend: ptr::null(),
+                blend: blend.map_or(ptr::null(), |b| b as *const _),
                 write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
             };
             let fragment = ffi::FragmentState {
@@ -265,16 +345,52 @@ impl Post {
                 })
             }
         };
-        // The second texture is unused outside the final composite. Alias the read-only input,
+        let ao = if enabled {
+            let indirect = attachment(ctx, size)?;
+            let half = size.map(|n| n.div_ceil(2));
+            let raw = attachment(ctx, half)?;
+            let filtered = attachment(ctx, half)?;
+            // HDR -= indirect * occlusion. Fixed-function blending avoids sampling the
+            // active color target and keeps alpha untouched for the later BLEND pass.
+            let subtract = ffi::BlendState {
+                color: ffi::BlendComponent {
+                    operation: ffi::WGPU_BLEND_OPERATION_REVERSE_SUBTRACT,
+                    src_factor: ffi::WGPU_BLEND_FACTOR_ONE,
+                    dst_factor: ffi::WGPU_BLEND_FACTOR_ONE,
+                },
+                alpha: ffi::BlendComponent {
+                    operation: ffi::WGPU_BLEND_OPERATION_ADD,
+                    src_factor: ffi::WGPU_BLEND_FACTOR_ZERO,
+                    dst_factor: ffi::WGPU_BLEND_FACTOR_ONE,
+                },
+            };
+            Some(Occlusion {
+                estimate: stage("estimate_ao", RGBA16_FLOAT, &indirect, &indirect, None)?,
+                bilateral: stage("bilateral_ao", RGBA16_FLOAT, &raw, &raw, None)?,
+                apply: stage(
+                    "apply_ao",
+                    RGBA16_FLOAT,
+                    &filtered,
+                    &indirect,
+                    Some(&subtract),
+                )?,
+                indirect,
+                raw,
+                filtered,
+            })
+        } else {
+            None
+        };
+        // For single-input filters alias the read-only input,
         // never the output attachment. The graph verifies Bright and Bloom do not overlap.
         let bloom = if settings.bloom > 0. {
             let small = size.map(|dim| dim.div_ceil(4));
             let a = attachment(ctx, small)?;
             let b = attachment(ctx, small)?;
             Some(Bloom {
-                bright: stage("bright_pass", RGBA16_FLOAT, &scene, &scene)?,
-                horizontal: stage("blur_x", RGBA16_FLOAT, &a, &a)?,
-                vertical: stage("blur_y", RGBA16_FLOAT, &b, &b)?,
+                bright: stage("bright_pass", RGBA16_FLOAT, &scene, &scene, None)?,
+                horizontal: stage("blur_x", RGBA16_FLOAT, &a, &a, None)?,
+                vertical: stage("blur_y", RGBA16_FLOAT, &b, &b, None)?,
                 a,
                 b,
             })
@@ -286,10 +402,12 @@ impl Post {
             ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
             &scene,
             bloom.as_ref().map_or(&scene, |b| &b.a),
+            None,
         )?;
         Ok(Self {
             settings,
             scene,
+            ao,
             bloom,
             tone,
         })
@@ -298,10 +416,18 @@ impl Post {
         &self,
         ctx: &GpuContext,
         encoder: Raw,
-        node: Pass,
+        step: super::graph::Step,
         output: Raw,
     ) -> Result<(), BackendError> {
-        let (stage, view) = match (node, &self.bloom) {
+        let (stage, view) = match (step.pass, &self.bloom) {
+            (Pass::Ssao | Pass::Bilateral | Pass::ApplyAo, _) => {
+                let a = self.ao.as_ref().expect("compiled SSAO");
+                match step.pass {
+                    Pass::Ssao => (&a.estimate, a.raw.0),
+                    Pass::Bilateral => (&a.bilateral, a.filtered.0),
+                    _ => (&a.apply, self.scene.0),
+                }
+            }
             (Pass::BloomExtract, Some(b)) => (&b.bright, b.a.0),
             (Pass::BlurX, Some(b)) => (&b.horizontal, b.b.0),
             (Pass::BlurY, Some(b)) => (&b.vertical, b.a.0),
@@ -314,7 +440,11 @@ impl Post {
             view,
             depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
             resolve_target: ptr::null_mut(),
-            load_op: ffi::WGPU_LOAD_OP_CLEAR,
+            load_op: if step.load_color {
+                ffi::WGPU_LOAD_OP_LOAD
+            } else {
+                ffi::WGPU_LOAD_OP_CLEAR
+            },
             store_op: ffi::WGPU_STORE_OP_STORE,
             clear_value: ffi::ClearColor {
                 r: 0.,
@@ -351,6 +481,21 @@ impl Post {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ssao_limits() {
+        for (strength, radius) in [
+            (f32::NAN, 1.),
+            (-0.1, 1.),
+            (5., 1.),
+            (1., 0.),
+            (1., f32::INFINITY),
+            (1., 1001.),
+        ] {
+            assert!(Ssao3D { strength, radius }.validate().is_err());
+        }
+        assert_eq!(Ssao3D::default().strength, 0.);
+        assert!(Ssao3D::default().validate().is_ok());
+    }
     #[test]
     fn validate_camera_and_bloom_ranges() {
         for (exposure, bloom, threshold) in [

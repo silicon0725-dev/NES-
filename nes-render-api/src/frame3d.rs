@@ -1,5 +1,7 @@
 //! Experimental 3D submission data, independent of the frozen 2D command stream.
-/// A finite-range Lambert light. Zero range disables this slot.
+/// Maximum number of visible point and spot emitters in an experimental frame.
+pub const MAX_LOCAL_LIGHTS: usize = 256;
+/// A finite-range local light. Zero range disables this slot.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct LocalLight {
     /// World-space emitter position.
@@ -14,14 +16,14 @@ pub struct LocalLight {
     pub cutoff_cos: f32,
 }
 /// Linear channel multipliers. Direction comes from the final camera row.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lighting {
     /// Constant diffuse fill.
     pub ambient: [f32; 3],
     /// Directional RGB intensity before shadowing.
     pub sunlight: [f32; 3],
-    /// Two unshadowed point or spot emitters.
-    pub local: [LocalLight; 2],
+    /// Visible unshadowed emitters in stable scene order, up to MAX_LOCAL_LIGHTS.
+    pub local: Vec<LocalLight>,
 }
 impl Default for Lighting {
     fn default() -> Self {

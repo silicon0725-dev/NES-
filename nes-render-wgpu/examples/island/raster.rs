@@ -50,7 +50,7 @@ impl Face {
     }
 }
 use nes_render_wgpu::mesh3d::Lighting;
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Lights(pub V, pub Lighting);
 impl From<V> for Lights {
     fn from(v: V) -> Self {
@@ -58,8 +58,8 @@ impl From<V> for Lights {
     }
 }
 impl Lights {
-    fn diffuse(self, world: V, n: V, mut rgb: [f32; 3]) -> [f32; 3] {
-        for l in self.1.local {
+    fn diffuse(&self, world: V, n: V, mut rgb: [f32; 3]) -> [f32; 3] {
+        for l in &self.1.local {
             if l.range <= 0. {
                 continue;
             }

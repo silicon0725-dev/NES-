@@ -1,7 +1,8 @@
 // Input and scratch buffers store scene-linear radiance. Only tone_map writes sRGB.
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var glow: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> settings: vec4f; // exposure multiplier, bloom, threshold, reserved
+struct Settings { x:f32, y:f32, z:f32, strength:f32, radius:f32, pad0:f32, pad1:f32, pad2:f32 }
+@group(0) @binding(2) var<uniform> settings: Settings;
 
 @vertex fn fullscreen(@builtin(vertex_index) id: u32) -> @builtin(position) vec4f {
     let xy = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[id];

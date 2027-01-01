@@ -1,5 +1,5 @@
 //! Fixed-size, single-queue frame graph. No GPU handles or per-frame compilation.
-use super::BackendError;
+use super::{BackendError, LightMode3D};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
@@ -7,8 +7,12 @@ use std::fmt::{self, Write};
 pub(super) enum Pass {
     Prepare,
     Cull,
+    ClusterLights,
     Shadow,
     Opaque,
+    Ssao,
+    Bilateral,
+    ApplyAo,
     Transparent,
     BloomExtract,
     BlurX,
@@ -23,6 +27,8 @@ pub(super) enum Pass {
 enum Resource {
     Frame,
     Models,
+    Emitters,
+    LightMasks,
     Geometry,
     Atlas,
     Rows,
@@ -30,6 +36,10 @@ enum Resource {
     ShadowDepth,
     Depth,
     OpaqueColor,
+    IndirectLight,
+    RawAo,
+    FilteredAo,
+    Shaded,
     Composited,
     Bright,
     Horizontal,
@@ -77,10 +87,18 @@ impl Graph {
         shadows: bool,
         blend: bool,
         post: Option<super::PostProcess3D>,
+        ssao: bool,
+        lighting: LightMode3D,
     ) -> Result<Self, BackendError> {
         use Pass::*;
         // Register from outputs back to inputs. Execution order is derived, not declared.
-        let output = if blend { Composited } else { OpaqueColor };
+        if ssao && post.is_none() {
+            return Err(BackendError::ConfigMismatch(
+                "SSAO requires linear post".into(),
+            ));
+        }
+        let solid = if ssao { Shaded } else { OpaqueColor };
+        let output = if blend { Composited } else { solid };
         let mut nodes = vec![Node::new(
             Readback,
             &[if post.is_some() { DisplayColor } else { output }],
@@ -103,15 +121,37 @@ impl Graph {
             visible.push(Indirect);
         }
         let mut lit = draw.clone();
+        if lighting != LightMode3D::Forward {
+            lit.push(Emitters);
+        }
+        if matches!(lighting, LightMode3D::Clustered { .. }) {
+            lit.push(LightMasks);
+            nodes.push(Node::new(ClusterLights, &[Frame, Emitters], &[LightMasks]));
+        }
         if shadows {
             lit.push(ShadowDepth);
         }
         if blend {
             let mut inputs = lit.clone();
-            inputs.extend([OpaqueColor, Depth]);
+            inputs.extend([solid, Depth]);
             nodes.push(Node::new(Transparent, &inputs, &[Composited]));
         }
-        nodes.push(Node::new(Opaque, &lit, &[OpaqueColor, Depth]));
+        if ssao {
+            nodes.push(Node::new(
+                ApplyAo,
+                &[Frame, Depth, OpaqueColor, IndirectLight, FilteredAo],
+                &[Shaded],
+            ));
+            nodes.push(Node::new(Bilateral, &[Frame, Depth, RawAo], &[FilteredAo]));
+            nodes.push(Node::new(Ssao, &[Frame, Depth], &[RawAo]));
+            nodes.push(Node::new(
+                Opaque,
+                &lit,
+                &[OpaqueColor, Depth, IndirectLight],
+            ));
+        } else {
+            nodes.push(Node::new(Opaque, &lit, &[OpaqueColor, Depth]));
+        }
         if shadows {
             nodes.push(Node::new(Shadow, &draw, &[ShadowDepth]));
         }
@@ -124,7 +164,7 @@ impl Graph {
     }
 
     fn compile(mut pending: Vec<Node>) -> Result<Self, String> {
-        let mut ready = BTreeSet::from([Frame, Models, Geometry, Atlas]);
+        let mut ready = BTreeSet::from([Frame, Models, Geometry, Atlas, Emitters]);
         let mut known = ready.clone();
         let mut passes = BTreeSet::new();
         for node in &pending {
@@ -170,10 +210,16 @@ impl Graph {
         }
         let mut steps = Vec::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
-            if n.writes.contains(&Composited)
-                && (!n.reads.contains(&OpaqueColor) || ranges[&OpaqueColor].1 != i)
-            {
-                return Err("in-place composite would overwrite live OpaqueColor".into());
+            let previous = match n.pass {
+                Pass::ApplyAo => Some(OpaqueColor),
+                Pass::Transparent if ranges.contains_key(&Shaded) => Some(Shaded),
+                Pass::Transparent => Some(OpaqueColor),
+                _ => None,
+            };
+            if let Some(r) = previous {
+                if !n.reads.contains(&r) || ranges[&r].1 != i {
+                    return Err(format!("in-place composite would overwrite live {r:?}"));
+                }
             }
             let depth = if n.pass == Pass::Shadow {
                 ShadowDepth
@@ -182,8 +228,8 @@ impl Graph {
             };
             steps.push(Step {
                 pass: n.pass,
-                load_color: n.writes.contains(&Composited),
-                load_depth: n.reads.contains(&Depth),
+                load_color: previous.is_some(),
+                load_depth: n.pass == Pass::Transparent,
                 store_depth: n.writes.contains(&depth) && ranges[&depth].1 > i,
             });
         }
@@ -212,7 +258,7 @@ impl fmt::Display for Graph {
         }
         f.write_str("  frame-local:")?;
         for (r, (first, last)) in &self.ranges {
-            if !matches!(r, Frame | Models | Geometry | Atlas | Staging) {
+            if !matches!(r, Frame | Models | Geometry | Atlas | Emitters | Staging) {
                 write!(f, " {r:?}[{first}..={last}]")?;
             }
         }
@@ -228,7 +274,7 @@ mod tests {
     fn options_drive_order_and_attachment_lifetimes() {
         for flags in 0..8 {
             let (gpu, sun, alpha) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
-            let g = Graph::build(gpu, sun, alpha, None).unwrap();
+            let g = Graph::build(gpu, sun, alpha, None, false, LightMode3D::Forward).unwrap();
             let mut want = vec![if gpu { Cull } else { Prepare }];
             if sun {
                 want.push(Shadow);
@@ -268,6 +314,8 @@ mod tests {
                             bloom,
                             ..Default::default()
                         }),
+                        false,
+                        LightMode3D::Forward,
                     )
                     .unwrap();
                     let end = g.steps.len() - 1;
@@ -282,6 +330,56 @@ mod tests {
                         assert_eq!(g.ranges[&Bloom], (end - 2, end - 1));
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn occlusion_samples_stored_depth_before_transparency() {
+        assert!(Graph::build(false, false, false, None, true, LightMode3D::Forward).is_err());
+        for alpha in [false, true] {
+            let g = Graph::build(
+                true,
+                true,
+                alpha,
+                Some(Default::default()),
+                true,
+                LightMode3D::Forward,
+            )
+            .unwrap();
+            let mut order = vec![Cull, Shadow, Opaque, Ssao, Bilateral, ApplyAo];
+            if alpha {
+                order.push(Transparent);
+            }
+            order.extend([ToneMap, Readback]);
+            assert_eq!(g.steps.iter().map(|s| s.pass).collect::<Vec<_>>(), order);
+            assert!(g.steps[2].store_depth);
+            assert_eq!(g.ranges[&Depth], (2, 5 + usize::from(alpha)));
+            assert_eq!(g.ranges[&IndirectLight], (2, 5));
+            assert_eq!(g.ranges[&OpaqueColor], (2, 5));
+            assert!(g.steps[5].load_color && !g.steps[5].load_depth);
+            if alpha {
+                assert!(g.steps[6].load_depth && g.steps[6].load_color);
+            }
+        }
+    }
+    #[test]
+    fn cluster_masks_feed_both_lit_passes_but_not_shadows() {
+        for mode in [
+            LightMode3D::Reference,
+            LightMode3D::Clustered { measure: false },
+        ] {
+            let g = Graph::build(true, true, true, Some(Default::default()), true, mode).unwrap();
+            let clustered = mode != LightMode3D::Reference;
+            assert_eq!(g.ranges.contains_key(&LightMasks), clustered);
+            for n in &g.nodes {
+                let lit = matches!(n.pass, Opaque | Transparent);
+                assert_eq!(n.reads.contains(&LightMasks), clustered && lit);
+                assert_eq!(n.reads.contains(&Emitters), lit || n.pass == ClusterLights);
+            }
+            if clustered {
+                let (begin, end) = g.ranges[&LightMasks];
+                assert_eq!(g.steps[begin].pass, ClusterLights);
+                assert_eq!(g.steps[end].pass, Transparent);
             }
         }
     }

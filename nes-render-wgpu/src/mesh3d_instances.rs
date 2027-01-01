@@ -555,6 +555,8 @@ impl MeshPass<'_> {
             self.shadow.is_some(),
             self.blend.is_some(),
             self.post.as_ref().map(|p| p.settings),
+            self.post.as_ref().is_some_and(|p| p.indirect().is_some()),
+            self.grid.as_ref().map(|g| g.mode()).unwrap_or_default(),
         )?;
         s.visibility = Visibility::Compute(Box::new(cull::Cull::new(
             self.ctx,

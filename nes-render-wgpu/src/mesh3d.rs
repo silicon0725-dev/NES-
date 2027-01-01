@@ -57,15 +57,20 @@ mod texture;
 pub use environment::EnvironmentMap;
 pub use nes_render_api::frame3d::{Lighting, LocalLight, SurfaceResponse};
 pub use texture::{Address3D, Sampler3D, TextureStats3D};
+#[path = "mesh3d_cluster.rs"]
+mod cluster;
 #[path = "mesh3d_graph.rs"]
 mod graph;
+pub use cluster::{ClusterStats3D, LightMode3D};
 #[path = "mesh3d_post.rs"]
 mod post;
-pub use post::PostProcess3D;
+pub use post::{PostProcess3D, Ssao3D};
 
 /// Optional features for a fixed-size offscreen pass. Defaults preserve RGBA8 output.
 #[derive(Default)]
 pub struct MeshOptions3D<'a> {
+    /// Local light selection and optional diagnostics.
+    pub lighting: LightMode3D,
     /// Render a directional shadow map.
     pub shadows: bool,
     /// Prefiltered sky and indirect lighting.
@@ -222,6 +227,7 @@ pub struct MeshPass<'a> {
     ctx: &'a GpuContext,
     target: RenderTarget,
     graph: graph::Graph,
+    grid: Option<cluster::Grid>,
     post: Option<post::Post>,
     pipeline: Handle,
     blend: Option<Handle>,
@@ -373,6 +379,7 @@ impl<'a> MeshPass<'a> {
                 shadows,
                 environment,
                 post: None,
+                lighting: LightMode3D::Forward,
             },
         )
     }
@@ -385,7 +392,30 @@ impl<'a> MeshPass<'a> {
         batches: &[InstanceBatch3D],
         options: MeshOptions3D<'_>,
     ) -> Result<Self, BackendError> {
+        Self::with_ssao(
+            ctx,
+            [width, height],
+            vertices,
+            maps,
+            batches,
+            options,
+            Ssao3D::default(),
+        )
+    }
+    /// Like with_options, with optional screen-space occlusion before transparency.
+    pub fn with_ssao(
+        ctx: &'a GpuContext,
+        [width, height]: [u32; 2],
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+        batches: &[InstanceBatch3D],
+        options: MeshOptions3D<'_>,
+        ssao: Ssao3D,
+    ) -> Result<Self, BackendError> {
+        ssao.validate()?;
+        let ao = ssao.strength > 0.;
         let MeshOptions3D {
+            lighting,
             shadows,
             environment,
             post,
@@ -406,6 +436,14 @@ impl<'a> MeshPass<'a> {
                 "BLEND requires sorted world geometry".into(),
             ));
         }
+        let graph = graph::Graph::build(
+            false,
+            shadows,
+            !queues.transparent.is_empty(),
+            post,
+            ao,
+            lighting,
+        )?;
         let instances = instances::Instances::new(ctx, vertices, batches, [width, height])?;
         let target = RenderTarget::with_padded_size(ctx, width, height)?;
         let api = ctx.api();
@@ -442,55 +480,20 @@ impl<'a> MeshPass<'a> {
         texture_stats.atlas_bytes = atlas.capacity() as usize * 256 * 256 * 4;
         let shadow = shadows.then(|| ShadowMap::new(ctx)).transpose()?;
         // Frame and lighting data are shared across all instances and both passes.
-        let (frame, frame_layout, frame_group) = unsafe {
+        let frame = unsafe {
             let desc = ffi::BufferDescriptor {
                 size: FRAME_BYTES,
                 usage: ffi::WGPU_BUFFER_USAGE_UNIFORM | ffi::WGPU_BUFFER_USAGE_COPY_DST,
                 ..Default::default()
             };
-            let frame = Handle::new(
+            Handle::new(
                 (api.device_create_buffer)(device, &desc),
                 api.buffer_release,
                 "frame uniform",
-            )?;
-            let entry = ffi::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ffi::WGPU_SHADER_STAGE_VERTEX,
-                buffer: ffi::BufferBindingLayout {
-                    binding_type: ffi::WGPU_BUFFER_BINDING_TYPE_UNIFORM,
-                    min_binding_size: FRAME_BYTES,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let desc = ffi::BindGroupLayoutDescriptor {
-                entry_count: 1,
-                entries: &entry,
-                ..Default::default()
-            };
-            let layout = Handle::new(
-                (api.device_create_bind_group_layout)(device, &desc),
-                api.bind_group_layout_release,
-                "frame layout",
-            )?;
-            let entry = ffi::BindGroupEntry {
-                buffer: frame.0,
-                size: FRAME_BYTES,
-                ..Default::default()
-            };
-            let desc = ffi::BindGroupDescriptor {
-                layout: layout.0,
-                entry_count: 1,
-                entries: &entry,
-                ..Default::default()
-            };
-            let group = Handle::new(
-                (api.device_create_bind_group)(device, &desc),
-                api.bind_group_release,
-                "frame group",
-            )?;
-            (frame, layout, group)
+            )?
         };
+        let grid = cluster::Grid::new(ctx, &frame, [width, height], lighting)?;
+        let (frame_layout, frame_group) = cluster::bindings(ctx, &frame, grid.as_ref(), false)?;
         let mut layouts = vec![atlas.bind_group_layout(), frame_layout.0];
         if let Some(map) = &shadow {
             layouts.push(map.layout.0);
@@ -511,7 +514,12 @@ impl<'a> MeshPass<'a> {
             ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM
         };
         let tex = ffi::TextureDescriptor {
-            usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+            usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
+                | if ao {
+                    ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING
+                } else {
+                    0
+                },
             dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
             size: ffi::Extent3D::rect(width, height),
             format: DEPTH32_FLOAT,
@@ -530,18 +538,22 @@ impl<'a> MeshPass<'a> {
             api.texture_view_release,
             "depth view",
         )?;
+        // Compile two actual shader variants: Forward retains its original uniform-only layout.
+        macro_rules! mesh_shader {
+            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),
+                "\nfn accumulate(in:Out,b:Brdf,initial:vec3f)->vec3f {return initial + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);}")};
+            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
+        }
         let source = ffi::ShaderSourceWgsl {
             chain: ffi::ChainedStruct {
                 next: ptr::null_mut(),
                 s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
             },
-            code: ffi::StringView::from_static(if post.is_some() {
-                concat!("const LINEAR_OUTPUT = true;\n", include_str!("mesh3d.wgsl"))
-            } else {
-                concat!(
-                    "const LINEAR_OUTPUT = false;\n",
-                    include_str!("mesh3d.wgsl")
-                )
+            code: ffi::StringView::from_static(match (post.is_some(), grid.is_some()) {
+                (true, true) => mesh_shader!("true", many),
+                (false, true) => mesh_shader!("false", many),
+                (true, false) => mesh_shader!("true", small),
+                (false, false) => mesh_shader!("false", small),
             }),
         };
         let module_desc = ffi::ShaderModuleDescriptor {
@@ -609,18 +621,23 @@ impl<'a> MeshPass<'a> {
             format,
             blend: ptr::null(),
             write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
-        }];
+        }; 2];
+        let single = ffi::StringView::from_static(if shadows { "fs_shadow" } else { "fs_main" });
         let fragment_state = ffi::FragmentState {
             next_in_chain: ptr::null_mut(),
             module,
-            entry_point: ffi::StringView::from_static(if shadows {
-                "fs_shadow"
+            entry_point: if ao {
+                ffi::StringView::from_static(if shadows {
+                    "fs_indirect_shadow"
+                } else {
+                    "fs_indirect"
+                })
             } else {
-                "fs_main"
-            }),
+                single
+            },
             constant_count: 0,
             constants: ptr::null(),
-            target_count: targets.len(),
+            target_count: if ao { 2 } else { 1 },
             targets: targets.as_ptr(),
         };
         let mut desc = ffi::RenderPipelineDescriptor {
@@ -667,6 +684,8 @@ impl<'a> MeshPass<'a> {
             };
             let fragment = ffi::FragmentState {
                 targets: &target,
+                target_count: 1,
+                entry_point: single,
                 ..fragment_state
             };
             let read_only = DepthState { write: 0, ..depth };
@@ -743,15 +762,15 @@ impl<'a> MeshPass<'a> {
                 data.len() * 4,
             );
         }
-        let graph = graph::Graph::build(false, shadows, blend.is_some(), post)?;
         let post = post
-            .map(|settings| post::Post::new(ctx, [width, height], settings))
+            .map(|settings| post::Post::new(ctx, [width, height], settings, ssao, &view, &frame))
             .transpose()?;
         ctx.flush_events();
         Self::check(ctx)?;
         Ok(Self {
             ctx,
             target,
+            grid,
             graph,
             post,
             pipeline,
@@ -845,12 +864,19 @@ impl<'a> MeshPass<'a> {
         rows: [[f32; 4]; 4],
         lights: &Lighting,
     ) -> Result<FrameImage, BackendError> {
+        if let Some(g) = &mut self.grid {
+            g.update(self.ctx, &lights.local, rows[3][3])?;
+        } else if lights.local.len() > 2 {
+            return Err(BackendError::ConfigMismatch(
+                "Forward supports two local lights; select Clustered or Reference".into(),
+            ));
+        }
         let row = |[x, y, z]: [f32; 3], w| [x, y, z, w];
         let mut frame = [[0.; 4]; 12];
         frame[..4].copy_from_slice(&rows);
         frame[4] = row(lights.ambient, 0.);
         frame[5] = row(lights.sunlight, 0.);
-        for (slot, l) in frame[6..].chunks_exact_mut(3).zip(lights.local) {
+        for (slot, l) in frame[6..].chunks_exact_mut(3).zip(&lights.local) {
             slot[0] = row(l.position, l.range);
             slot[1] = row(l.radiance, l.cutoff_cos);
             slot[2] = row(l.axis, 0.);
@@ -883,12 +909,17 @@ impl<'a> MeshPass<'a> {
                     self.instances
                         .prepare(ctx, rows, self.shadow.is_some(), &self.queues, enc.0)?
                 }
+                ClusterLights => self
+                    .grid
+                    .as_ref()
+                    .expect("compiled light grid")
+                    .encode(ctx, enc.0)?,
                 Shadow | Opaque | Transparent => self.encode_render(enc.0, step, rows[2])?,
-                BloomExtract | BlurX | BlurY | ToneMap => self
+                Ssao | Bilateral | ApplyAo | BloomExtract | BlurX | BlurY | ToneMap => self
                     .post
                     .as_ref()
                     .expect("compiled post")
-                    .encode(ctx, enc.0, step.pass, self.target.view)?,
+                    .encode(ctx, enc.0, step, self.target.view)?,
                 // SAFETY: the encoder is open and each previous pass has ended.
                 Readback => unsafe { self.target.encode_readback(ctx, enc.0) },
             }
@@ -903,8 +934,16 @@ impl<'a> MeshPass<'a> {
             .target
             .map_readback(ctx, crate::gpu::ReadbackKind::Render3D)?;
         self.instances.measure(ctx)?;
+        if let Some(g) = &mut self.grid {
+            g.measure(ctx)?;
+        }
         Self::check(ctx)?;
         Ok(image)
+    }
+
+    /// Actual GPU mask counts for the last measured frame, otherwise None.
+    pub fn cluster_stats(&self) -> Option<ClusterStats3D> {
+        self.grid.as_ref()?.stats
     }
 
     /// Describe the cached execution order and frame-local lifetime intervals.
@@ -975,11 +1014,19 @@ impl<'a> MeshPass<'a> {
                 a: 1.,
             },
         };
+        let mut colors = [color; 2];
+        let mut count = usize::from(!shadow);
+        if step.pass == Opaque {
+            if let Some(indirect) = self.post.as_ref().and_then(post::Post::indirect) {
+                colors[1].view = indirect;
+                count = 2;
+            }
+        }
         let desc = ffi::RenderPassDescriptor {
             next_in_chain: ptr::null_mut(),
             label: ffi::StringView::from_static(label),
-            color_attachment_count: usize::from(!shadow),
-            color_attachments: if shadow { ptr::null() } else { &color },
+            color_attachment_count: count,
+            color_attachments: if shadow { ptr::null() } else { colors.as_ptr() },
             depth_stencil_attachment: (&depth as *const DepthAttachment).cast(),
             occlusion_query_set: ptr::null_mut(),
             timestamp_writes: ptr::null(),

@@ -673,7 +673,7 @@ fn camera(data: CameraData) -> raster::Camera {
 }
 fn lights(frame: &RenderFrame3D) -> raster::Lights {
     let [x, y, z] = frame.sun;
-    raster::Lights(V(x, y, z), frame.lighting)
+    raster::Lights(V(x, y, z), frame.lighting.clone())
 }
 #[cfg(test)]
 mod tests;
