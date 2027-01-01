@@ -3,11 +3,28 @@ fn assets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
 }
 #[test]
+fn scene_edits_reach_static_mesh_and_restore() {
+    let mut scene = Scene3D::load(&assets().join("harbor.scene")).unwrap();
+    let mut mesh = scene.extract().unwrap();
+    let before = mesh.0[0].0[0].0;
+    let root = scene.tree.root();
+    for x in [3., 0.] {
+        scene
+            .tree
+            .set_local3d(root, [x, 0., 0., 0., 0., 0., 1., 1., 1.])
+            .unwrap();
+        let ranges = scene.evaluate(0., &mut mesh, false).unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0], 0..mesh.0.len());
+        assert!((mesh.0[0].0[0].0 - before - x).abs() < 1e-5);
+    }
+}
+#[test]
 fn transform_order() {
     let parent = Transform3D::trs([1., 2., 3., 0., 90., 0., 2., 3., 4.]);
     let child = Transform3D::trs([2., 1., 0., 0., 0., 90., 1., 1., 1.]);
-    let p = parent.compose(child).point(V(1., 0., 0.));
-    assert!((p.0 - 1.).abs() < 1e-5 && (p.1 - 8.).abs() < 1e-5 && (p.2 + 1.).abs() < 1e-5);
+    let [x, y, z] = parent.compose(child).point([1., 0., 0.]);
+    assert!((x - 1.).abs() < 1e-5 && (y - 8.).abs() < 1e-5 && (z + 1.).abs() < 1e-5);
 }
 #[test]
 fn shared_asset_and_committed_tree_changes() {
@@ -17,11 +34,8 @@ fn shared_asset_and_committed_tree_changes() {
     let boats = scene.tree.children(fleet);
     assert_eq!(boats.len(), 3);
     let boat = boats[0];
-    let asset = scene.nodes[&boat].mesh.as_ref().unwrap();
-    assert!(Rc::ptr_eq(
-        asset,
-        scene.nodes[&boats[1]].mesh.as_ref().unwrap()
-    ));
+    let asset = scene.mesh(boat).unwrap().unwrap();
+    assert!(Rc::ptr_eq(asset, scene.mesh(boats[1]).unwrap().unwrap()));
     let count = asset.0.len();
     let initial = scene.extract().unwrap();
     let first = initial.0.len() - 3 * count;
@@ -84,7 +98,16 @@ fn motion_requires_valid_target_and_period() {
 #[test]
 #[ignore = "requires wgpu-native and an adapter"]
 fn partial_updates_match_cpu_when_seeking() {
-    let scene = Scene3D::load(&assets().join("harbor.scene")).unwrap();
+    compare_scene("harbor.scene");
+}
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn local_lights_match_cpu_when_seeking() {
+    compare_scene("night.scene");
+}
+fn compare_scene(name: &str) {
+    let scene = Scene3D::load(&assets().join(name)).unwrap();
+    let lights = scene.rig.extract(&scene.tree).unwrap();
     let mut mesh = scene.extract().unwrap();
     let ctx = nes_render_wgpu::GpuContext::open().unwrap();
     let vertices: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
@@ -103,8 +126,10 @@ fn partial_updates_match_cpu_when_seeking() {
             gpu.update_triangles(offset, &patch).unwrap();
         }
         let camera = demo::camera(0.57, 0.49, 13.4);
-        let image = gpu.draw(camera.rows(4. / 3., scene.sun)).unwrap();
-        cpu.render(&mesh.0, camera, scene.sun);
+        let image = gpu
+            .draw_lit(camera.rows(4. / 3., lights.0), &lights.1)
+            .unwrap();
+        cpu.render(&mesh.0, camera, lights);
         let delta = image
             .rgba
             .chunks(4)
@@ -172,7 +197,8 @@ fn shadow_pass_darkens_receivers_and_tracks_motion() {
     };
     let mut lit = make(false);
     let mut shadow = make(true);
-    let rows = demo::camera(0.57, 0.49, 13.4).rows(4. / 3., scene.sun);
+    let rows =
+        demo::camera(0.57, 0.49, 13.4).rows(4. / 3., scene.rig.extract(&scene.tree).unwrap().0);
     let mut masks = Vec::new();
     for t in [0., 4., 0.] {
         for range in scene.evaluate(t, &mut mesh, false).unwrap() {
@@ -197,4 +223,59 @@ fn shadow_pass_darkens_receivers_and_tracks_motion() {
     assert!(masks[0] != masks[1]);
     assert!(masks[0] == masks[2]);
     assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+fn camera_projection_and_asset_binding() {
+    let mut scene = Scene3D::parse(
+        "camera shot 0 1 6 0 0 60\nship root sailboat.obj 0 0 0 0 0 0 1 1 1 ffffff",
+        &assets(),
+    )
+    .unwrap();
+    let camera = scene.camera().unwrap().unwrap();
+    assert_eq!(camera.eye.2, 6.);
+    assert_eq!(camera.target.2, 5.);
+    assert_eq!(camera.fov_y, 60f32.to_radians());
+    scene
+        .tree
+        .set_prop(scene.camera_id.unwrap(), "active", Value::Bool(false))
+        .unwrap();
+    assert!(scene.camera().unwrap().is_none());
+    let ship = scene.tree.children_named(scene.tree.root(), "ship")[0];
+    scene
+        .tree
+        .set_prop(ship, "mesh_key", Value::Str("missing".into()))
+        .unwrap();
+    assert!(scene.extract().is_err());
+    for bad in [
+        "camera a 0 1 2 90 0 60",
+        "camera a 0 1 2 0 0 0",
+        "camera a 0 1 2 0 0 45\ncamera b 0 1 2 0 0 45",
+    ] {
+        assert!(Scene3D::parse(bad, &assets()).is_err());
+    }
+}
+#[test]
+fn light_nodes_and_limits() {
+    let mut scene = Scene3D::load(&assets().join("night.scene")).unwrap();
+    let spot = scene.tree.children_named(scene.tree.root(), "__light_1")[0];
+    let t = &mut scene.tree;
+    assert!(t.kind(spot).unwrap().is_a(nes_scene::NodeKindTag::Light3D));
+    let lights = scene.rig.extract(t).unwrap();
+    assert!(lights.1.local[1].axis[1] < -0.5 && lights.1.local[1].axis[2] > 0.5);
+    assert!(lights.1.local[0].radiance[0] > lights.1.local[0].radiance[2]);
+    let copy = nes_scene::instantiate(&nes_scene::write_ron(t, &Default::default())).unwrap();
+    let id = copy.children_named(copy.root(), "__light_1")[0];
+    assert_eq!(copy.prop(id, "cone_deg"), Some(&Value::F32(22.)));
+    assert_eq!(copy.kind_tag(id), Some(nes_scene::NodeKindTag::SpotLight3D));
+    t.set_prop(spot, "visible", Value::Bool(false)).unwrap();
+    assert_eq!(scene.rig.extract(t).unwrap().1.local[1].radiance, [0.; 3]);
+    for bad in [
+        "sun 1 1 1\nsun 1 1 1",
+        "point 0 1 0 0 ffffff 1",
+        "spot 0 1 0 1 ffffff 1 0 0 90",
+        "ambient 123456 NaN",
+        "point 0 1 0 1 ffffff 1\npoint 1 1 0 1 ffffff 1\npoint 0 1 2 1 ffffff 1",
+    ] {
+        assert!(Scene3D::parse(bad, &assets()).is_err());
+    }
 }

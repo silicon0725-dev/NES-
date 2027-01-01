@@ -79,6 +79,8 @@ pub mod scene_io;
 pub mod schema;
 pub mod script;
 pub mod transform;
+pub mod transform3d;
+pub use transform3d::Transform3D;
 pub mod tree;
 pub mod ui;
 pub mod value;

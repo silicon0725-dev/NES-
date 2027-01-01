@@ -2,6 +2,8 @@ texture canvas canvas.png
 texture hull hull.jpg
 # name parent mesh   tx ty tz   rx ry rz (degrees)   sx sy sz   tint
 sun -0.5 1 0.65
+# camera name x y z pitch yaw vertical_fov (degrees)
+camera overlook 3 4.2 11 -16 15 45
 land root @island 0 0 0  0 0 0  1 1 1 ffffff
 fleet root - 0 -0.50 0  0 0 0  1 1 1 ffffff
 coral fleet sailboat.obj 1.25 0 3.96  0 17 0  1 1 1 ffdfb0

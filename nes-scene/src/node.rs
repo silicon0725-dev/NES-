@@ -45,11 +45,18 @@ pub enum NodeKindTag {
     /// 页签（S12-3 组件库）：`tabs` 属性按 '\n' 分隔页签文本，
     /// 活动页下标是宿主属性 `active`（UiVm 不写）。
     Tabs,
+    Node3D,
+    Camera3D,
+    MeshInstance3D,
+    Light3D,
+    DirectionalLight3D,
+    PointLight3D,
+    SpotLight3D,
 }
 
 impl NodeKindTag {
     /// 全部标签，按继承链自上而下排列（属性面板顺序直接用它）。
-    pub const ALL: [NodeKindTag; 13] = [
+    pub const ALL: [NodeKindTag; 20] = [
         NodeKindTag::Node,
         NodeKindTag::Node2D,
         NodeKindTag::Sprite2D,
@@ -63,6 +70,13 @@ impl NodeKindTag {
         NodeKindTag::ScrollView,
         NodeKindTag::ListView,
         NodeKindTag::Tabs,
+        NodeKindTag::Node3D,
+        NodeKindTag::Camera3D,
+        NodeKindTag::MeshInstance3D,
+        NodeKindTag::Light3D,
+        NodeKindTag::DirectionalLight3D,
+        NodeKindTag::PointLight3D,
+        NodeKindTag::SpotLight3D,
     ];
 
     /// 在 [`Self::ALL`] 里的下标。位集与表格化存储要用。
@@ -81,6 +95,13 @@ impl NodeKindTag {
             Self::ScrollView => 10,
             Self::ListView => 11,
             Self::Tabs => 12,
+            Self::Node3D => 13,
+            Self::Camera3D => 14,
+            Self::MeshInstance3D => 15,
+            Self::Light3D => 16,
+            Self::DirectionalLight3D => 17,
+            Self::PointLight3D => 18,
+            Self::SpotLight3D => 19,
         }
     }
 
@@ -103,6 +124,13 @@ impl NodeKindTag {
             Self::ScrollView => NodeKind::ScrollView,
             Self::ListView => NodeKind::ListView,
             Self::Tabs => NodeKind::Tabs,
+            Self::Node3D => NodeKind::Node3D,
+            Self::Camera3D => NodeKind::Camera3D,
+            Self::MeshInstance3D => NodeKind::MeshInstance3D,
+            Self::Light3D => NodeKind::Light3D,
+            Self::DirectionalLight3D => NodeKind::DirectionalLight3D,
+            Self::PointLight3D => NodeKind::PointLight3D,
+            Self::SpotLight3D => NodeKind::SpotLight3D,
         }
     }
 
@@ -122,6 +150,13 @@ impl NodeKindTag {
             Self::ScrollView => "ScrollView",
             Self::ListView => "ListView",
             Self::Tabs => "Tabs",
+            Self::Node3D => "Node3D",
+            Self::Camera3D => "Camera3D",
+            Self::MeshInstance3D => "MeshInstance3D",
+            Self::Light3D => "Light3D",
+            Self::DirectionalLight3D => "DirectionalLight3D",
+            Self::PointLight3D => "PointLight3D",
+            Self::SpotLight3D => "SpotLight3D",
         }
     }
 
@@ -141,6 +176,13 @@ impl NodeKindTag {
             "ScrollView" => Self::ScrollView,
             "ListView" => Self::ListView,
             "Tabs" => Self::Tabs,
+            "Node3D" => Self::Node3D,
+            "Camera3D" => Self::Camera3D,
+            "MeshInstance3D" => Self::MeshInstance3D,
+            "Light3D" => Self::Light3D,
+            "DirectionalLight3D" => Self::DirectionalLight3D,
+            "PointLight3D" => Self::PointLight3D,
+            "SpotLight3D" => Self::SpotLight3D,
             _ => return None,
         })
     }
@@ -149,7 +191,10 @@ impl NodeKindTag {
     pub fn base(self) -> Option<Self> {
         Some(match self {
             Self::Node | Self::Script | Self::Theme => return None,
-            Self::Node2D | Self::Control => Self::Node,
+            Self::DirectionalLight3D | Self::PointLight3D => Self::Light3D,
+            Self::SpotLight3D => Self::PointLight3D,
+            Self::Light3D | Self::Camera3D | Self::MeshInstance3D => Self::Node3D,
+            Self::Node3D | Self::Node2D | Self::Control => Self::Node,
             Self::Sprite2D | Self::Camera2D => Self::Node2D,
             Self::Label | Self::Button | Self::TextInput => Self::Control,
             Self::ScrollView | Self::ListView | Self::Tabs => Self::Control,
@@ -235,6 +280,13 @@ pub enum NodeKind {
     ListView,
     /// 页签（S12-3）：页签文本/页签宽/活动页全在属性表。
     Tabs,
+    Node3D,
+    Camera3D,
+    MeshInstance3D,
+    Light3D,
+    DirectionalLight3D,
+    PointLight3D,
+    SpotLight3D,
 }
 
 impl NodeKind {
@@ -254,6 +306,13 @@ impl NodeKind {
             Self::ScrollView => NodeKindTag::ScrollView,
             Self::ListView => NodeKindTag::ListView,
             Self::Tabs => NodeKindTag::Tabs,
+            Self::Node3D => NodeKindTag::Node3D,
+            Self::Camera3D => NodeKindTag::Camera3D,
+            Self::MeshInstance3D => NodeKindTag::MeshInstance3D,
+            Self::Light3D => NodeKindTag::Light3D,
+            Self::DirectionalLight3D => NodeKindTag::DirectionalLight3D,
+            Self::PointLight3D => NodeKindTag::PointLight3D,
+            Self::SpotLight3D => NodeKindTag::SpotLight3D,
         }
     }
 

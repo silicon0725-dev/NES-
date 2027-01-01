@@ -40,6 +40,25 @@ cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --scene examp
 
 示例仅面向可信本地素材。每场景最多 64 张不同图片，单张 PNG/JPEG 不超过 4 MiB，解码后不超过 256×256。相同规范路径复用图像；不同材质可指向同一图片。图像由示例应用调用 nes-media 解码，渲染后端不依赖媒体层。
 
+## 彩色光照与夜景
+
+~~~sh
+cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --scene examples/harbor3d/assets/night.scene --wgpu --shadows --png night.png
+~~~
+
+[夜景](assets/night.scene) 与日景使用同一相机和模型。省略 --wgpu 和 --shadows 可用软件光栅器渲染。
+
+~~~text
+ambient RRGGBB 强度
+sun x y z [RRGGBB 强度]
+point x y z 半径 RRGGBB 强度
+spot x y z 半径 RRGGBB 强度 俯仰 偏航 半角
+~~~
+
+- ambient 是应用环境参数；sun 指向光源（非零），默认白色。默认环境和方向光强度各 0.55。颜色按通道除以 255 后乘强度（0–100），不做 HDR 或伽马校正。
+- 支持一个方向光和至多两个局部光；半径 0.01–100000，聚光灯朝本地 -Z 发光，角度单位为度，半角 1–89。按 Lambert 漫反射、半径内 (1−距离²/半径²)² 衰减及平滑锥边计算。局部光不投影，可能穿墙。
+- 光源是根级三维节点，名称前缀 __light_ 保留。light_rgb、energy、visible 及适用的 range、cone_deg 可保存到 RON。示例启动时提取一次灯光，不随 motion 更新。方向光阴影不遮蔽环境和局部光。
+
 ## 方向光阴影（可选）
 
 ~~~sh
@@ -70,6 +89,29 @@ cargo test --locked --manifest-path examples/harbor3d/Cargo.toml -- --include-ig
 
 原生测试需要可用的 wgpu-native。动态预览使用相同的网格拓扑和绘制顺序，拓扑变化需重新构建。每帧只重算运动子树的顶点，合并相邻三角形区间并更新已有 wgpu 缓冲；岛屿仍参与绘制，但不随船队重复上传。静止时间下仅相机运动不触发网格更新。
 
+## 三维节点与相机
+
+空组使用 Node3D，模型使用 MeshInstance3D。每个实例从 mesh_key 解析已装入的共享网格；改变绑定时需要重建绘制列表和材质映射。三种节点均继承 Node3D 的九个变换属性（Node3D 本身直接声明它们）。
+
+港湾场景可选一台根级 Camera3D 用于 PNG 输出：
+
+~~~text
+# camera 名称 x y z 俯仰角 偏航角 垂直视场角
+camera overlook 3 4.2 11 -16 15 45
+~~~
+
+角度单位为度，初始朝向 -Z，世界上方 +Y。俯仰角在 (-90,90) 内，视场角在 [1,175] 内。没有相机或 active 为 false 时回退到默认视角。交互式 --view 保留鼠标轨道相机，不读取这台拍摄相机。
+
+## 场景树三维变换
+
+宿主调用 `SceneTree::set_local3d(id, [x,y,z, rx,ry,rz, sx,sy,sz])` 安装组件。单节点查询用 `local3d` / `world3d`，整帧按前序组合。未安装的节点只传递父变换，不借用二维位置。局部数据走原有 RON 扩展属性，九个字段为 pos3、rot3、scale3 分别加 _x、_y、_z。脚本可写已安装的字段，例如：
+
+~~~text
+on "move" { pivot.pos3_x = pivot.pos3_x + arg }
+~~~
+
+这是引擎 ScriptVm 的示例，不是港湾自定义场景语法。港湾仍用 motion 叠加动画，不自动挂载脚本。示例以载入时属性版本为基准，编辑过的子树在后续更新中保守重算。RON 可往返变换和脚本，不包含示例私有网格与动画。
+
 ## 实现范围
 
-这是独立应用，不改变引擎的 2D 契约和正式场景格式。应用组合 nes-scene 和 nes-render-wgpu，以 SceneTree 的普通 Node 承载层级，三维局部变换与网格引用按 NodeId 存储。建树提交后，按前序提取静态世界空间网格。同路径的实例共享源网格，展开上传并非 GPU 硬件实例化。运行时更新相机与已配置的动画；编辑场景后重新启动。当前不提供编辑器、热重载或正式的 NodeKind::Node3D。
+这是独立应用，不改变引擎的 2D 契约和正式场景格式。应用组合 nes-scene 和 nes-render-wgpu，用 SceneTree 管理正式三维节点，三维局部变换由 nes-scene 保存，网格键存入场景，网格数据和动画参数仍由应用管理。建树提交后，按前序提取静态世界空间网格。同路径的实例共享源网格，展开上传并非 GPU 硬件实例化。运行时更新相机与已配置的动画；编辑场景后重新启动。当前不提供编辑器或热重载。

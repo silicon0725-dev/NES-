@@ -50,6 +50,40 @@ impl Drop for Handle {
         unsafe { (self.1)(self.0) }
     }
 }
+/// A finite-range Lambert light. Zero range disables this slot.
+#[derive(Clone, Copy, Default)]
+pub struct LocalLight {
+    /// World-space emitter position.
+    pub position: [f32; 3],
+    /// Radius of influence in world units.
+    pub range: f32,
+    /// RGB multiplied by light intensity.
+    pub radiance: [f32; 3],
+    /// Unit emission axis for a spot light, zero for a point light.
+    pub axis: [f32; 3],
+    /// Cosine of the outer spot half-angle (1 to 89 degrees).
+    pub cutoff_cos: f32,
+}
+/// Linear channel multipliers. Direction comes from the final camera row.
+#[derive(Clone, Copy)]
+pub struct Lighting {
+    /// Constant diffuse fill.
+    pub ambient: [f32; 3],
+    /// Directional RGB intensity before shadowing.
+    pub sunlight: [f32; 3],
+    /// Two unshadowed point or spot emitters.
+    pub local: [LocalLight; 2],
+}
+impl Default for Lighting {
+    fn default() -> Self {
+        Self {
+            ambient: [0.55; 3],
+            sunlight: [0.55; 3],
+            local: Default::default(),
+        }
+    }
+}
+const FRAME_BYTES: u64 = 12 * 16;
 /// Static positions (xyz), unit normals and linear numeric RGB values in [0,1].
 #[derive(Clone, Copy)]
 pub struct Vertex3D {
@@ -296,12 +330,13 @@ impl<'a> MeshPass<'a> {
             "mesh shader",
         )?;
         let module = shader.0;
-        let attrs = [0, 1, 2, 3, 4, 5, 6].map(|i| ffi::VertexAttribute {
-            next_in_chain: ptr::null_mut(),
-            format: ffi::WGPU_VERTEX_FORMAT_FLOAT32X4,
-            offset: u64::from(if i < 3 { i } else { i - 3 }) * 16,
-            shader_location: i,
-        });
+        let attrs =
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14].map(|i| ffi::VertexAttribute {
+                next_in_chain: ptr::null_mut(),
+                format: ffi::WGPU_VERTEX_FORMAT_FLOAT32X4,
+                offset: u64::from(if i < 3 { i } else { i - 3 }) * 16,
+                shader_location: if i < 7 { i } else { i + 1 },
+            });
         let layout = |step_mode, attrs: &[ffi::VertexAttribute]| ffi::VertexBufferLayout {
             next_in_chain: ptr::null_mut(),
             step_mode,
@@ -421,7 +456,7 @@ impl<'a> MeshPass<'a> {
         data.resize(36, 0f32);
         Self::pack(&mut data, vertices);
         let vertices = buffer(data.len() as u64 * 4)?;
-        let frame = buffer(64)?;
+        let frame = buffer(FRAME_BYTES)?;
         let uv = buffer(uvs.len() as u64 * 16)?;
         // SAFETY: one vec4 per vertex, including the three sky vertices.
         unsafe {
@@ -503,6 +538,24 @@ impl<'a> MeshPass<'a> {
     /// Draw using horizontal and vertical projection rows, forward distance row,
     /// then normalized light direction (xyz) and positive near distance (w).
     pub fn draw(&mut self, rows: [[f32; 4]; 4]) -> Result<FrameImage, BackendError> {
+        self.draw_lit(rows, &Lighting::default())
+    }
+    /// Upload lighting once per frame, not per mesh.
+    pub fn draw_lit(
+        &mut self,
+        rows: [[f32; 4]; 4],
+        lights: &Lighting,
+    ) -> Result<FrameImage, BackendError> {
+        let row = |[x, y, z]: [f32; 3], w| [x, y, z, w];
+        let mut frame = [[0.; 4]; 12];
+        frame[..4].copy_from_slice(&rows);
+        frame[4] = row(lights.ambient, 0.);
+        frame[5] = row(lights.sunlight, 0.);
+        for (slot, l) in frame[6..].chunks_exact_mut(3).zip(lights.local) {
+            slot[0] = row(l.position, l.range);
+            slot[1] = row(l.radiance, l.cutoff_cos);
+            slot[2] = row(l.axis, 0.);
+        }
         let ctx = self.ctx;
         let api = ctx.api();
         let target_view = self.target.view;
@@ -551,7 +604,13 @@ impl<'a> MeshPass<'a> {
         )?;
         // Both passes use the same frame data and updated world-space vertices.
         unsafe {
-            (api.queue_write_buffer)(ctx.queue(), self.frame.0, 0, rows.as_ptr().cast(), 64);
+            (api.queue_write_buffer)(
+                ctx.queue(),
+                self.frame.0,
+                0,
+                frame.as_ptr().cast(),
+                std::mem::size_of_val(&frame),
+            );
         }
         if let Some((map, caster)) = &self.shadow {
             depth.view = map.view.0;
@@ -573,7 +632,7 @@ impl<'a> MeshPass<'a> {
                     0,
                     u64::from(self.count) * 48,
                 );
-                (api.render_pass_encoder_set_vertex_buffer)(p, 1, self.frame.0, 0, 64);
+                (api.render_pass_encoder_set_vertex_buffer)(p, 1, self.frame.0, 0, FRAME_BYTES);
                 (api.render_pass_encoder_draw)(p, self.count - 3, 1, 3, 0);
                 (api.render_pass_encoder_end)(p);
             }
@@ -600,7 +659,7 @@ impl<'a> MeshPass<'a> {
                 0,
                 u64::from(self.count) * 48,
             );
-            (api.render_pass_encoder_set_vertex_buffer)(pass.0, 1, self.frame.0, 0, 64);
+            (api.render_pass_encoder_set_vertex_buffer)(pass.0, 1, self.frame.0, 0, FRAME_BYTES);
             (api.render_pass_encoder_set_bind_group)(
                 pass.0,
                 0,

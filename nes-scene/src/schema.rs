@@ -263,6 +263,31 @@ fn own_props(tag: NodeKindTag) -> Vec<PropDesc> {
                 "每帧倒计时。引擎每 tick -1 到 0 停住。脚本读写（S10-1/F-2）。",
             ),
         ],
+        NodeKindTag::Node3D => crate::transform3d::KEYS.into_iter().enumerate()
+            .map(|(i, key)| PropDesc::new(
+                key, ValueType::F32, Value::F32(if i >= 6 { 1.0 } else { 0.0 }), H::None,
+                ["局部位置", "局部旋转（度，XYZ 顺序）", "局部缩放"][i / 3],
+            )).collect(),
+        NodeKindTag::Light3D => vec![
+            PropDesc::new("light_rgb", ValueType::I64, Value::I64(0xffffff),
+                H::Number { min: 0.0, max: 16777215.0, step: 1.0 }, "光色 0xRRGGBB"),
+            PropDesc::new("energy", ValueType::F32, Value::F32(1.0),
+                H::Number { min: 0.0, max: 100.0, step: 0.1 }, "光照强度"),
+        ],
+        NodeKindTag::DirectionalLight3D => vec![],
+        NodeKindTag::PointLight3D => vec![PropDesc::new("range", ValueType::F32, Value::F32(5.0),
+            H::Number { min: 0.01, max: 100000.0, step: 0.1 }, "照明半径")],
+        NodeKindTag::SpotLight3D => vec![PropDesc::new("cone_deg", ValueType::F32, Value::F32(30.0),
+            H::Number { min: 1.0, max: 89.0, step: 1.0 }, "光锥半角（度）")],
+        NodeKindTag::Camera3D => vec![
+            PropDesc::new("active", ValueType::Bool, Value::Bool(true), H::None, "启用透视相机"),
+            PropDesc::new("fov_y", ValueType::F32, Value::F32(60.0),
+                H::Number { min: 1.0, max: 175.0, step: 1.0 }, "垂直视场角（度）"),
+        ],
+        NodeKindTag::MeshInstance3D => vec![
+            PropDesc::new("mesh_key", ValueType::Str, Value::Str(String::new()), H::None,
+                "由宿主解析的网格资源键，空字符串表示未绑定"),
+        ],
         NodeKindTag::Node2D => vec![PropDesc::new(
             "z_index",
             ValueType::I64,

@@ -37,6 +37,42 @@ impl V {
 }
 use nes_render_wgpu::mesh3d::{SurfaceMap, Texture3DInput};
 pub struct Face(pub [V; 3], pub [u8; 3], pub Option<SurfaceMap>);
+use nes_render_wgpu::mesh3d::Lighting;
+#[derive(Clone, Copy)]
+pub struct Lights(pub V, pub Lighting);
+impl From<V> for Lights {
+    fn from(v: V) -> Self {
+        Self(v, Lighting::default())
+    }
+}
+impl Lights {
+    fn diffuse(self, world: V, n: V, mut rgb: [f32; 3]) -> [f32; 3] {
+        for l in self.1.local {
+            if l.range <= 0. {
+                continue;
+            }
+            let [x, y, z] = l.position;
+            let delta = V(x, y, z) - world;
+            let d2 = delta.dot(delta);
+            if d2 >= l.range * l.range || d2 < 1e-10 {
+                continue;
+            }
+            let dir = delta.unit();
+            let mut power = dir.dot(n).max(0.) * (1. - d2 / (l.range * l.range)).powi(2);
+            let [x, y, z] = l.axis;
+            let axis = V(x, y, z);
+            if axis.dot(axis) > 0.5 {
+                let t =
+                    ((-axis.dot(dir) - l.cutoff_cos) / ((1. - l.cutoff_cos) * 0.4)).clamp(0., 1.);
+                power *= t * t * (3. - 2. * t);
+            }
+            for (v, c) in rgb.iter_mut().zip(l.radiance) {
+                *v += c * power;
+            }
+        }
+        rgb
+    }
+}
 pub struct Camera {
     pub eye: V,
     pub target: V,
@@ -89,7 +125,8 @@ impl Image {
             depth: vec![0.; w * h],
         }
     }
-    pub fn render(&mut self, faces: &[Face], camera: Camera, light: V) {
+    pub fn render(&mut self, faces: &[Face], camera: Camera, light: impl Into<Lights>) {
+        let lights = light.into();
         self.depth.fill(0.);
         for (y, row) in self.rgba.chunks_exact_mut(self.w * 4).enumerate() {
             let t = y as f32 / self.h as f32;
@@ -104,13 +141,26 @@ impl Image {
         }
         let [r, u, f] = camera.basis();
         let scale = self.h as f32 * 0.5 / (camera.fov_y * 0.5).tan();
-        let sun = light.unit();
+        let sun = lights.0.unit();
+        let cx = self.w as f32 * 0.5;
+        let cy = self.h as f32 * 0.5;
+        let local = lights.1.local.iter().any(|l| l.range > 0.);
         for Face(points, color, map) in faces {
             let points = *points;
             let [a, b, c] = points;
             let n = (b - a).cross(c - a).unit();
-            let brightness = 0.55 + 0.55 * n.dot(sun).max(0.);
-            let rgb = color.map(|k| k as f32 * brightness);
+            let direct = n.dot(sun).max(0.);
+            let base = std::array::from_fn(|k| lights.1.ambient[k] + lights.1.sunlight[k] * direct);
+            let rgb = |p: V, z: f32| {
+                let illumination = if local {
+                    let world = camera.eye
+                        + (f + r * ((p.0 - cx) / scale) + u * ((cy - p.1) / scale)) * (1. / z);
+                    lights.diffuse(world, n, base)
+                } else {
+                    base
+                };
+                std::array::from_fn(|k| color[k] as f32 * illumination[k])
+            };
             let view = points.map(|p| {
                 let d = p - camera.eye;
                 V(d.dot(r), d.dot(u), d.dot(f))
@@ -162,7 +212,7 @@ impl Image {
     fn triangle(
         &mut self,
         [a, b, c]: [V; 3],
-        rgb: [f32; 3],
+        shade: impl Fn(V, f32) -> [f32; 3],
         uv: [V; 3],
         texture: Option<&Texture3DInput>,
     ) {
@@ -191,6 +241,7 @@ impl Image {
                 let i = y * self.w + x;
                 if z > self.depth[i] {
                     self.depth[i] = z;
+                    let rgb = shade(p, z);
                     let color = if let Some(tex) = texture {
                         let st = (uv[0] * (wa * a.2) + uv[1] * (wb * b.2) + uv[2] * (wc * c.2))
                             * (1. / z);

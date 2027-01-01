@@ -130,10 +130,12 @@ pub type Animate<'a> =
     dyn FnMut(f32, &mut Mesh) -> Result<Vec<std::ops::Range<usize>>, String> + 'a;
 pub fn run(
     mut mesh: Mesh,
-    sun: V,
+    lights: impl Into<Lights>,
     scene: Option<&str>,
+    scene_camera: Option<Camera>,
     mut animate: Option<&mut Animate<'_>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let lights = lights.into();
     let mut args = std::env::args().skip(1);
     if scene.is_some() {
         args.next();
@@ -223,9 +225,11 @@ pub fn run(
                 previous = Some(seconds);
             }
             if let Some(pass) = &mut gpu {
-                img.rgba = pass.draw(cam.rows(W as f32 / H as f32, sun))?.rgba;
+                img.rgba = pass
+                    .draw_lit(cam.rows(W as f32 / H as f32, lights.0), &lights.1)?
+                    .rgba;
             } else {
-                img.render(&mesh.0, cam, sun);
+                img.render(&mesh.0, cam, lights);
             }
             Ok(())
         };
@@ -258,7 +262,8 @@ pub fn run(
         }
         Some("--png") | None => {
             let path = args.next().unwrap_or_else(|| "island.png".into());
-            draw(&mut img, camera(0.57, 0.49, 13.4), time)?;
+            let cam = scene_camera.unwrap_or_else(|| camera(0.57, 0.49, 13.4));
+            draw(&mut img, cam, time)?;
             std::fs::write(
                 &path,
                 nes_render_wgpu::encode_rgba8(W as u32, H as u32, &img.rgba)?,

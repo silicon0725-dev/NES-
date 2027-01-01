@@ -2449,7 +2449,7 @@ impl SceneTree {
     }
 
     /// 写属性。schema 认识的按 schema 校验（类型不符会按 hint 夹取或拒绝），
-    /// schema 不认识的**拒绝**。
+    /// 除已安装的三维变换字段外，schema 不认识的**拒绝**。
     ///
     /// 拒绝是有意的：编辑器面板上拼错属性名，必须当场报错，
     /// 而不是静默写进表里变成永远读不到的垃圾。加载器要保留未知属性时走
@@ -2458,7 +2458,10 @@ impl SceneTree {
         let schema = self.schema_of(id).ok_or(PropError::NoSuchNode)?;
         // 先校验再落盘：`validate` 可能把值夹取到 hint 范围内，
         // 所以写进去的是**校验后的值**，不是原始输入。
-        let checked = schema.validate(name, &value)?;
+        let checked = match self.checked_3d_field(id, name, &value) {
+            Some(result) => result?,
+            None => schema.validate(name, &value)?,
+        };
         let nd = self.nodes.get_mut(id).ok_or(PropError::NoSuchNode)?;
         nd.props.set(name, checked);
         Ok(())

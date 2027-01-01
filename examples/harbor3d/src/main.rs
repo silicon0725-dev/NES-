@@ -1,11 +1,12 @@
 //! Application composition root. The renderer never imports nes-scene.
 #[path = "../../../nes-render-wgpu/examples/island/demo.rs"]
 mod demo;
+mod lighting;
 mod obj;
 #[path = "../../../nes-render-wgpu/examples/island/raster.rs"]
 mod raster;
 use demo::Mesh;
-use nes_scene::{NodeId, NodeKind, SceneTree};
+use nes_scene::{NodeId, NodeKind, SceneTree, Transform3D, Value};
 use raster::{Face, V};
 use std::{
     collections::HashMap,
@@ -14,44 +15,6 @@ use std::{
     rc::Rc,
 };
 
-// Basis columns preserve shear from non-uniformly scaled and rotated descendants.
-#[derive(Clone, Copy)]
-struct Transform3D {
-    axes: [V; 3],
-    origin: V,
-}
-impl Transform3D {
-    const ID: Self = Self {
-        axes: [V(1., 0., 0.), V(0., 1., 0.), V(0., 0., 1.)],
-        origin: V(0., 0., 0.),
-    };
-    fn trs([x, y, z, rx, ry, rz, sx, sy, sz]: [f32; 9]) -> Self {
-        let (a, b) = rx.to_radians().sin_cos();
-        let (c, d) = ry.to_radians().sin_cos();
-        let (e, f) = rz.to_radians().sin_cos();
-        let rotate = |V(x, y, z): V| {
-            let (y, z) = (b * y - a * z, a * y + b * z);
-            let (x, z) = (d * x + c * z, -c * x + d * z);
-            V(f * x - e * y, e * x + f * y, z)
-        };
-        Self {
-            origin: V(x, y, z),
-            axes: [V(sx, 0., 0.), V(0., sy, 0.), V(0., 0., sz)].map(rotate),
-        }
-    }
-    fn vector(self, v: V) -> V {
-        self.axes[0] * v.0 + self.axes[1] * v.1 + self.axes[2] * v.2
-    }
-    fn point(self, v: V) -> V {
-        self.origin + self.vector(v)
-    }
-    fn compose(self, local: Self) -> Self {
-        Self {
-            origin: self.point(local.origin),
-            axes: local.axes.map(|v| self.vector(v)),
-        }
-    }
-}
 #[derive(Clone, Copy)]
 struct Motion {
     yaw_rate: f32,
@@ -79,16 +42,19 @@ impl Motion {
         ])
     }
 }
-struct Node3D {
+struct InstanceData {
     motion: Option<Motion>,
-    local: Transform3D,
-    mesh: Option<Rc<Mesh>>,
+    initial_version: u64,
+
     tint: [u8; 3],
 }
 struct Scene3D {
+    meshes: HashMap<String, Rc<Mesh>>,
+    camera_id: Option<NodeId>,
+    root_version: u64,
     tree: SceneTree,
-    nodes: HashMap<NodeId, Node3D>,
-    sun: V,
+    nodes: HashMap<NodeId, InstanceData>,
+    rig: lighting::Rig,
 }
 fn read(path: &Path, limit: u64) -> Result<String, String> {
     let mut text = String::new();
@@ -113,12 +79,13 @@ impl Scene3D {
     fn parse(text: &str, base: &Path) -> Result<Self, String> {
         let mut tree = SceneTree::new("root");
         let mut names = HashMap::from([("root", tree.root())]);
-        let mut nodes = HashMap::<NodeId, Node3D>::new();
+        let mut nodes = HashMap::<NodeId, InstanceData>::new();
         let mut meshes = HashMap::<String, Rc<Mesh>>::new();
-        let mut sun = V(-0.5, 1., 0.65);
+        let mut rig = lighting::Rig::default();
         let mut materials = obj::Materials::new();
         let mut textures = HashMap::new();
         let mut triangles = 0;
+        let mut camera_id = None;
         for (i, line) in text.lines().enumerate() {
             let fields: Vec<_> = line.split('#').next().unwrap().split_whitespace().collect();
             if fields.is_empty() {
@@ -131,6 +98,34 @@ impl Scene3D {
                     .filter(|n| n.is_finite() && n.abs() <= 1e5)
                     .ok_or_else(|| err("invalid number"))
             };
+            if let ["camera", name, x, y, z, pitch, yaw, fov] = fields.as_slice() {
+                if name.starts_with("__light_") || camera_id.is_some() || names.contains_key(name) {
+                    return Err(err("expected one camera with a unique name"));
+                }
+                let (pitch, fov) = (number(pitch)?, number(fov)?);
+                if pitch.abs() >= 90. || !(1.0..=175.0).contains(&fov) {
+                    return Err(err("invalid camera pitch or vertical FOV"));
+                }
+                let id = tree.add_node(tree.root(), name, NodeKind::Camera3D);
+                tree.set_local3d(
+                    id,
+                    [
+                        number(x)?,
+                        number(y)?,
+                        number(z)?,
+                        pitch,
+                        number(yaw)?,
+                        0.,
+                        1.,
+                        1.,
+                        1.,
+                    ],
+                )?;
+                tree.set_prop(id, "fov_y", Value::F32(fov))
+                    .map_err(|e| e.to_string())?;
+                camera_id = Some(id);
+                continue;
+            }
             if let ["texture", material, file] = fields.as_slice() {
                 if !meshes.is_empty() || materials.contains_key(*material) {
                     return Err(err("declare unique textures before meshes"));
@@ -174,11 +169,8 @@ impl Scene3D {
                 materials.insert(material.to_string(), textures[&p].clone());
                 continue;
             }
-            if let ["sun", x, y, z] = fields.as_slice() {
-                sun = V(number(x)?, number(y)?, number(z)?);
-                if sun.0.abs() + sun.1.abs() + sun.2.abs() < 1e-6 {
-                    return Err(err("zero light direction"));
-                }
+            if matches!(fields[0], "sun" | "ambient" | "point" | "spot") {
+                rig.parse(&mut tree, &fields).map_err(|e| err(&e))?;
                 continue;
             }
             if let ["motion", name, yaw, lift, roll, period, phase] = fields.as_slice() {
@@ -205,7 +197,10 @@ impl Scene3D {
                 ));
             }
             let (name, parent, key) = (fields[0], fields[1], fields[2]);
-            if names.contains_key(name) {
+            if name.starts_with("__light_")
+                || names.contains_key(name)
+                || camera_id.is_some_and(|id| tree.name(id) == Some(name))
+            {
                 return Err(err("duplicate node name"));
             }
             let parent = *names
@@ -223,8 +218,8 @@ impl Scene3D {
                 return Err(err("expected RRGGBB"));
             }
             let [_, r, g, b] = u32::from_str_radix(rgb, 16).unwrap().to_be_bytes();
-            let mesh = if key == "-" {
-                None
+            let kind = if key == "-" {
+                NodeKind::Node3D
             } else {
                 if !meshes.contains_key(key) {
                     let resource = if key == "@island" {
@@ -242,30 +237,74 @@ impl Scene3D {
                     };
                     meshes.insert(key.into(), Rc::new(resource));
                 }
-                let asset = meshes[key].clone();
-                triangles += asset.0.len();
+                triangles += meshes[key].0.len();
                 if triangles > 1_000_000 {
                     return Err(err("too many triangles"));
                 }
-                Some(asset)
+                NodeKind::MeshInstance3D
             };
-            let id = tree.add_node(parent, name, NodeKind::Node);
+            let id = tree.add_node(parent, name, kind);
+            if key != "-" {
+                tree.set_prop(id, "mesh_key", Value::Str(key.to_owned()))
+                    .map_err(|e| e.to_string())?;
+            }
+            tree.set_local3d(id, trs)?;
             names.insert(name, id);
             nodes.insert(
                 id,
-                Node3D {
+                InstanceData {
                     motion: None,
-                    local: Transform3D::trs(trs),
-                    mesh,
+                    initial_version: tree.props(id).unwrap().version(),
                     tint: [r, g, b],
                 },
             );
         }
+        rig.finish(&mut tree)?;
         tree.apply_pending();
-        if tree.preorder().len() != nodes.len() + 1 {
+        if tree.preorder().len() != nodes.len() + 1 + rig.count() + usize::from(camera_id.is_some())
+        {
             return Err("node attachment failed".into());
         }
-        Ok(Self { tree, nodes, sun })
+        Ok(Self {
+            meshes,
+            camera_id,
+            root_version: tree.props(tree.root()).unwrap().version(),
+            tree,
+            nodes,
+            rig,
+        })
+    }
+    fn camera(&self) -> Result<Option<raster::Camera>, String> {
+        let Some(id) = self.camera_id else {
+            return Ok(None);
+        };
+        if self.tree.prop(id, "active") != Some(&Value::Bool(true)) {
+            return Ok(None);
+        }
+        let Some(Value::F32(fov)) = self.tree.prop(id, "fov_y") else {
+            return Err("missing FOV".into());
+        };
+        let pose = self.tree.world3d(id)?;
+        let [x, y, z] = pose.point([0.; 3]);
+        let [tx, ty, tz] = pose.point([0., 0., -1.]);
+        if !(1.0..=175.0).contains(fov) || (tx - x).hypot(tz - z) < 1e-6 {
+            return Err("invalid camera projection".into());
+        }
+        Ok(Some(raster::Camera {
+            eye: V(x, y, z),
+            target: V(tx, ty, tz),
+            fov_y: fov.to_radians(),
+        }))
+    }
+    fn mesh(&self, id: NodeId) -> Result<Option<&Rc<Mesh>>, String> {
+        match self.tree.prop(id, "mesh_key") {
+            Some(Value::Str(key)) if !key.is_empty() => self
+                .meshes
+                .get(key)
+                .map(Some)
+                .ok_or_else(|| format!("unresolved mesh: {key}")),
+            _ => Ok(None),
+        }
     }
     // Build a stable draw list once. Later frames overwrite only moving subtrees.
     fn evaluate(
@@ -274,22 +313,39 @@ impl Scene3D {
         out: &mut Mesh,
         initial: bool,
     ) -> Result<Vec<std::ops::Range<usize>>, String> {
-        let mut world = HashMap::from([(self.tree.root(), (Transform3D::ID, false))]);
+        let mut world = HashMap::from([(
+            self.tree.root(),
+            (
+                self.tree.local3d(self.tree.root())?,
+                self.tree.props(self.tree.root()).unwrap().version() != self.root_version,
+            ),
+        )]);
         let mut cursor = 0;
         let mut dirty: Vec<std::ops::Range<usize>> = Vec::new();
         for id in self.tree.preorder().into_iter().skip(1) {
+            if Some(id) == self.camera_id || self.rig.contains(id) {
+                continue;
+            }
             let node = &self.nodes[&id];
             let (parent, inherited) = world[&self.tree.parent(id).unwrap()];
-            let moving = inherited || node.motion.is_some();
+            let moving = inherited
+                || node.motion.is_some()
+                || self.tree.props(id).unwrap().version() != node.initial_version;
+            let base = self.tree.local3d(id)?;
             let local = match node.motion {
-                Some(m) => node.local.compose(m.sample(t)),
-                None => node.local,
+                Some(m) => base.compose(m.sample(t)),
+                None => base,
             };
             let transform = parent.compose(local);
             world.insert(id, (transform, moving));
-            let Some(asset) = &node.mesh else { continue };
+            let Some(asset) = self.mesh(id)? else {
+                continue;
+            };
             let start = cursor;
             cursor += asset.0.len();
+            if cursor > 1_000_000 {
+                return Err("too many triangles".into());
+            }
             if !initial && !moving {
                 continue;
             }
@@ -300,7 +356,10 @@ impl Scene3D {
                 }
             }
             for (index, Face(points, color, map)) in asset.0.iter().enumerate() {
-                let xyz = points.map(|p| transform.point(p));
+                let xyz = points.map(|V(x, y, z)| {
+                    let [x, y, z] = transform.point([x, y, z]);
+                    V(x, y, z)
+                });
                 if xyz.iter().any(|v| {
                     ![v.0, v.1, v.2]
                         .iter()
@@ -354,8 +413,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let motion = world.nodes.values().any(|node| node.motion.is_some());
     demo::run(
         world.extract()?,
-        world.sun,
+        world.rig.extract(&world.tree)?,
         scene.as_deref(),
+        world.camera()?,
         if motion { Some(&mut update) } else { None },
     )
 }
