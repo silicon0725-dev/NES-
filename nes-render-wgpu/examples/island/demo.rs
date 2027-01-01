@@ -1,0 +1,271 @@
+use crate::raster::*;
+use std::{
+    f32::consts::TAU,
+    io::{self, BufRead, Write},
+};
+const W: usize = 800;
+const H: usize = 600;
+#[derive(Default)]
+pub struct Mesh(pub Vec<Face>);
+impl Mesh {
+    // A capped regular frustum; the position is the centre of its base.
+    fn layer(&mut self, base: V, lower: f32, upper: f32, height: f32, sides: usize, hex: u32) {
+        let color = [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8];
+        let top = base + V(0., height, 0.);
+        let dir = |i: usize| {
+            let a = TAU * (i % sides) as f32 / sides as f32;
+            V(a.cos(), 0., a.sin())
+        };
+        for i in 0..sides {
+            let a = dir(i);
+            let b = dir(i + 1);
+            let l = base + a * lower;
+            let r = base + b * lower;
+            let u = top + a * upper;
+            let v = top + b * upper;
+            self.0.push(Face([l, u, r], color, None));
+            self.0.push(Face([base, l, r], color, None));
+            if upper > 0. {
+                self.0.push(Face([r, u, v], color, None));
+                self.0.push(Face([top, v, u], color, None));
+            }
+        }
+    }
+    pub fn island() -> Self {
+        let mut m = Self::default();
+        m.layer(V(0., -1., 0.), 4.7, 4.9, 0.32, 32, 0x164469);
+        m.layer(V(0., -0.68, 0.), 4.9, 4.9, 0.18, 32, 0x32bcd0);
+        m.layer(V(0., -0.5, 0.), 3.45, 3.2, 0.22, 13, 0xffd18e);
+        m.layer(V(0., -0.28, 0.), 3.18, 3., 0.28, 13, 0x86cb75);
+        for (x, z, s) in [
+            (-2., 0.4, 1.),
+            (-1.6, 1.4, 0.7),
+            (-1.8, -1., 0.8),
+            (-0.9, -1.8, 1.2),
+            (1.8, -1.3, 0.95),
+            (2.3, -0.5, 0.6),
+            (1.9, 0.55, 0.7),
+        ] {
+            m.layer(V(x, 0., z), 0.12 * s, 0.1 * s, 0.5 * s, 6, 0x784238);
+            for (i, c) in [0x126353, 0x178667, 0x3ead76].into_iter().enumerate() {
+                m.layer(
+                    V(x, (0.32 + i as f32 * 0.4) * s, z),
+                    (0.53 - i as f32 * 0.085) * s,
+                    0.,
+                    0.96 * s,
+                    7,
+                    c,
+                );
+            }
+        }
+        for i in 0..5 {
+            m.layer(
+                V(0., 0., 1. + i as f32 * 0.43),
+                0.25,
+                0.23,
+                0.035,
+                6,
+                0xffdfad,
+            );
+        }
+        for i in 0..5 {
+            m.layer(
+                V(0., i as f32 * 0.64, 0.),
+                0.82 - i as f32 * 0.06,
+                0.76 - i as f32 * 0.06,
+                0.64,
+                12,
+                if i % 2 == 0 { 0xfff1ce } else { 0xf34f39 },
+            );
+        }
+        let dark = 0x26304c;
+        for (y, r, end, h, c) in [
+            (3.2, 0.76, 0.76, 0.15, dark),
+            (3.35, 0.5, 0.5, 0.63, 0xffbc39),
+            (3.98, 0.75, 0.08, 0.53, 0xd73034),
+            (4.51, 0.065, 0.04, 0.28, dark),
+        ] {
+            m.layer(V(0., y, 0.), r, end, h, 12, c);
+        }
+        for i in 0..8 {
+            let a = TAU * i as f32 / 8.;
+            m.layer(
+                V(0.5 * a.cos(), 3.35, 0.5 * a.sin()),
+                0.042,
+                0.042,
+                0.63,
+                6,
+                dark,
+            );
+        }
+        m.layer(V(0., 0., 0.74), 0.23, 0.2, 0.62, 8, dark);
+        for i in 0..30 {
+            let a = i as f32 * 2.4;
+            let r = 3.62 + (i % 5) as f32 * 0.23;
+            let p = V(a.cos() * r, -0.5, a.sin() * r);
+            if i % 5 == 0 {
+                m.layer(p, 0.29, 0.13, 0.31, 5, 0x576785);
+            } else {
+                m.layer(p, 0.09, 0.085, 0.015, 5, 0x9debe7);
+            }
+        }
+        m
+    }
+}
+pub fn camera(yaw: f32, pitch: f32, distance: f32) -> Camera {
+    let target = V(0., 1., 0.);
+    let eye = target
+        + V(
+            yaw.sin() * pitch.cos(),
+            pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ) * distance;
+    Camera {
+        eye,
+        target,
+        fov_y: 0.78,
+    }
+}
+pub type Animate<'a> =
+    dyn FnMut(f32, &mut Mesh) -> Result<Vec<std::ops::Range<usize>>, String> + 'a;
+pub fn run(
+    mut mesh: Mesh,
+    sun: V,
+    scene: Option<&str>,
+    mut animate: Option<&mut Animate<'_>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    if scene.is_some() {
+        args.next();
+        args.next();
+    }
+    let mut mode = args.next();
+    let native = mode.as_deref() == Some("--wgpu");
+    if native {
+        mode = args.next();
+    }
+    let shadows = mode.as_deref() == Some("--shadows");
+    if shadows {
+        if !native {
+            return Err("--shadows requires --wgpu".into());
+        }
+        mode = args.next();
+    }
+    let mut time = 0f32;
+    if mode.as_deref() == Some("--time") {
+        time = args.next().ok_or("missing seconds")?.parse()?;
+        mode = args.next();
+        if !time.is_finite() || time < 0. || mode.as_deref() != Some("--png") {
+            return Err("expected --time <nonnegative seconds> --png PATH".into());
+        }
+    }
+    if mode.as_deref() == Some("--view") {
+        let status = std::process::Command::new("python3")
+            .args(["-c", include_str!("view.py")])
+            .arg(std::env::current_exe()?)
+            .args([W.to_string(), H.to_string()])
+            .arg(if shadows {
+                "wgpu+shadows"
+            } else if native {
+                "wgpu"
+            } else {
+                "cpu"
+            })
+            .arg(if animate.is_some() {
+                "animated"
+            } else {
+                "static"
+            })
+            .args(scene.into_iter().flat_map(|path| ["--scene", path]))
+            .status()?;
+        if !status.success() {
+            return Err("viewer failed".into());
+        }
+        return Ok(());
+    }
+
+    let mut img = Image::new(W, H);
+    let ctx = if native {
+        let ctx = nes_render_wgpu::GpuContext::open()?;
+        eprintln!(
+            "{} / {}",
+            ctx.info().backend_type_name(),
+            ctx.info().adapter_type_name()
+        );
+        Some(ctx)
+    } else {
+        None
+    };
+    let mut gpu = if let Some(ctx) = &ctx {
+        let vertices: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+        let maps: Vec<_> = mesh.0.iter().map(|face| face.2.clone()).collect();
+        Some(nes_render_wgpu::mesh3d::MeshPass::configured(
+            ctx, W as u32, H as u32, &vertices, &maps, shadows,
+        )?)
+    } else {
+        None
+    };
+    let mut previous = None;
+    let mut draw =
+        |img: &mut Image, cam: Camera, seconds: f32| -> Result<(), Box<dyn std::error::Error>> {
+            if previous != Some(seconds) {
+                if let Some(update) = &mut animate {
+                    let ranges = update(seconds, &mut mesh)?;
+                    if let Some(pass) = &mut gpu {
+                        for range in ranges {
+                            let start = range.start;
+                            let vertices: Vec<_> =
+                                mesh.0[range].iter().flat_map(Face::vertices).collect();
+                            pass.update_triangles(start, &vertices)?;
+                        }
+                    }
+                }
+                previous = Some(seconds);
+            }
+            if let Some(pass) = &mut gpu {
+                img.rgba = pass.draw(cam.rows(W as f32 / H as f32, sun))?.rgba;
+            } else {
+                img.render(&mesh.0, cam, sun);
+            }
+            Ok(())
+        };
+    match mode.as_deref() {
+        Some("--stream") => {
+            let mut out = io::stdout().lock();
+            let mut rgb = Vec::with_capacity(W * H * 3);
+            for line in io::stdin().lock().lines() {
+                let params = line?
+                    .split_whitespace()
+                    .map(str::parse::<f32>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (yaw, pitch, d, seconds) = match params[..] {
+                    [y, p, d] => (y, p, d, 0.),
+                    [y, p, d, t] if t.is_finite() && t >= 0. => (y, p, d, t),
+                    _ => return Err("expected yaw pitch distance [seconds]".into()),
+                };
+                if !yaw.is_finite() || !(-1.5..=1.5).contains(&pitch) || !(1.0..=100.).contains(&d)
+                {
+                    return Err("invalid camera".into());
+                }
+                draw(&mut img, camera(yaw, pitch, d), seconds)?;
+                rgb.clear();
+                for p in img.rgba.chunks(4) {
+                    rgb.extend_from_slice(&p[..3]);
+                }
+                out.write_all(&rgb)?;
+                out.flush()?;
+            }
+        }
+        Some("--png") | None => {
+            let path = args.next().unwrap_or_else(|| "island.png".into());
+            draw(&mut img, camera(0.57, 0.49, 13.4), time)?;
+            std::fs::write(
+                &path,
+                nes_render_wgpu::encode_rgba8(W as u32, H as u32, &img.rgba)?,
+            )?;
+            println!("{} triangles -> {path}", mesh.0.len());
+        }
+        _ => return Err("use --view or --png PATH".into()),
+    }
+    Ok(())
+}

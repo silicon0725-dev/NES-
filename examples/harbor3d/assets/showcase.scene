@@ -1,0 +1,5 @@
+# Close view of the textured sailboat
+texture canvas canvas.png
+texture hull hull.jpg
+sun -0.2 0.6 1
+cutter root sailboat.obj 0 -2.3 0  0 18 0  4.5 4.5 4.5 ffffff

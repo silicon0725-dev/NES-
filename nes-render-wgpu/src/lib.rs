@@ -80,6 +80,7 @@ pub mod error;
 pub mod ffi;
 mod glyph;
 pub mod gpu;
+pub mod mesh3d;
 pub mod png;
 pub mod renderer;
 pub mod ttf;

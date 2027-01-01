@@ -1,0 +1,634 @@
+//! Experimental offscreen opaque triangle pipeline. No scene or asset dependencies.
+use crate::{ffi, BackendError, FrameImage, GpuContext, RenderTarget};
+use std::{ffi::c_void, ptr};
+type Raw = *mut c_void;
+// webgpu.h from wgpu-native v29.0.1.1. Each stencil face contains four C enums.
+const DEPTH32_FLOAT: i32 = 0x30;
+#[repr(C)]
+struct DepthState {
+    chain: Raw,
+    format: i32,
+    write: i32,
+    compare: i32,
+    front: [i32; 4],
+    back: [i32; 4],
+    read_mask: u32,
+    write_mask: u32,
+    bias: i32,
+    slope: f32,
+    clamp: f32,
+}
+#[repr(C)]
+struct DepthAttachment {
+    chain: Raw,
+    view: Raw,
+    load: i32,
+    store: i32,
+    clear: f32,
+    read_only: u32,
+    stencil_load: i32,
+    stencil_store: i32,
+    stencil_clear: u32,
+    stencil_read_only: u32,
+}
+struct Handle(Raw, unsafe extern "system" fn(Raw));
+impl Handle {
+    fn new(
+        raw: Raw,
+        release: unsafe extern "system" fn(Raw),
+        name: &'static str,
+    ) -> Result<Self, BackendError> {
+        if raw.is_null() {
+            Err(BackendError::NullHandle(name))
+        } else {
+            Ok(Self(raw, release))
+        }
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { (self.1)(self.0) }
+    }
+}
+/// Static positions (xyz), unit normals and linear numeric RGB values in [0,1].
+#[derive(Clone, Copy)]
+pub struct Vertex3D {
+    /// World-space position.
+    pub position: [f32; 3],
+    /// World-space normal.
+    pub normal: [f32; 3],
+    /// Base color before lighting.
+    pub color: [f32; 3],
+}
+/// Opaque RGB surface stored as tightly packed RGBA8; alpha is ignored.
+pub struct Texture3DInput {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Top row first.
+    pub rgba: Vec<u8>,
+}
+/// Three normalized top-left UVs and their shared texture, fixed across pose updates.
+#[derive(Clone)]
+pub struct SurfaceMap {
+    /// Immutable texels shared by all instances.
+    pub texture: std::rc::Rc<Texture3DInput>,
+    /// Coordinates in triangle vertex order.
+    pub uv: [[f32; 2]; 3],
+}
+struct ShadowMap {
+    view: Handle,
+    group: Handle,
+    layout: Handle,
+}
+impl ShadowMap {
+    fn new(ctx: &GpuContext) -> Result<Self, BackendError> {
+        let api = ctx.api();
+        let device = ctx.device();
+        let desc = ffi::TextureDescriptor {
+            usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
+                | ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING,
+            dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
+            size: ffi::Extent3D::rect(1024, 1024),
+            format: DEPTH32_FLOAT,
+            mip_level_count: 1,
+            sample_count: 1,
+            ..Default::default()
+        };
+        // SAFETY: all descriptors and their entries remain live during each synchronous call.
+        unsafe {
+            let tex = Handle::new(
+                (api.device_create_texture)(device, &desc),
+                api.texture_release,
+                "shadow texture",
+            )?;
+            let view = Handle::new(
+                (api.texture_create_view)(tex.0, ptr::null()),
+                api.texture_view_release,
+                "shadow view",
+            )?;
+            let entry = ffi::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ffi::WGPU_SHADER_STAGE_FRAGMENT,
+                texture: ffi::TextureBindingLayout {
+                    sample_type: 4, // WGPUTextureSampleType_Depth (v29)
+                    view_dimension: ffi::WGPU_TEXTURE_VIEW_DIMENSION_2D,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let desc = ffi::BindGroupLayoutDescriptor {
+                entry_count: 1,
+                entries: &entry,
+                ..Default::default()
+            };
+            let layout = Handle::new(
+                (api.device_create_bind_group_layout)(device, &desc),
+                api.bind_group_layout_release,
+                "shadow layout",
+            )?;
+            let entry = ffi::BindGroupEntry {
+                binding: 0,
+                texture_view: view.0,
+                ..Default::default()
+            };
+            let desc = ffi::BindGroupDescriptor {
+                layout: layout.0,
+                entry_count: 1,
+                entries: &entry,
+                ..Default::default()
+            };
+            let group = Handle::new(
+                (api.device_create_bind_group)(device, &desc),
+                api.bind_group_release,
+                "shadow binding",
+            )?;
+            Ok(Self {
+                view,
+                layout,
+                group,
+            })
+        }
+    }
+}
+/// Offscreen renderer for one fixed-size triangle list, reused across camera updates.
+pub struct MeshPass<'a> {
+    ctx: &'a GpuContext,
+    target: RenderTarget,
+    pipeline: Handle,
+    view: Handle,
+    vertices: Handle,
+    frame: Handle,
+    count: u32,
+    atlas: crate::TextureRegistry,
+    uv: Handle,
+    shadow: Option<(ShadowMap, Handle)>,
+}
+impl<'a> MeshPass<'a> {
+    /// Upload a whole triangle list once and allocate matching color and depth targets.
+    pub fn new(
+        ctx: &'a GpuContext,
+        width: u32,
+        height: u32,
+        vertices: &[Vertex3D],
+    ) -> Result<Self, BackendError> {
+        Self::with_maps(ctx, width, height, vertices, &[])
+    }
+    /// Supply one optional mapping per triangle, or an empty slice for flat shading.
+    pub fn with_maps(
+        ctx: &'a GpuContext,
+        width: u32,
+        height: u32,
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+    ) -> Result<Self, BackendError> {
+        Self::configured(ctx, width, height, vertices, maps, false)
+    }
+    /// Opt into a 1024² directional shadow map for scenes within six units of the origin.
+    pub fn configured(
+        ctx: &'a GpuContext,
+        width: u32,
+        height: u32,
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+        shadows: bool,
+    ) -> Result<Self, BackendError> {
+        if (!maps.is_empty() && maps.len() != vertices.len() / 3)
+            || vertices.is_empty()
+            || vertices.len() % 3 != 0
+            || vertices.len() > (u32::MAX as usize - 3) / 48
+        {
+            return Err(BackendError::ConfigMismatch("invalid triangle list".into()));
+        }
+        let target = RenderTarget::with_padded_size(ctx, width, height)?;
+        let api = ctx.api();
+        let device = ctx.device();
+        use nes_render_api::RenderAssetKey;
+        let mut keys = std::collections::HashMap::new();
+        let mut atlas = crate::TextureRegistry::new(ctx)?;
+        for map in maps.iter().flatten() {
+            let texture = &map.texture;
+            let id = std::rc::Rc::as_ptr(texture);
+            if !keys.contains_key(&id) {
+                let key = RenderAssetKey::from_parts(keys.len() as u32 + 1, 1);
+                atlas.register(ctx, key, texture.width, texture.height, &texture.rgba)?;
+                keys.insert(id, key);
+            }
+        }
+        // Resolve atlas coordinates only after the last potential registry growth.
+        let mut uvs = vec![[0f32; 4]; vertices.len() + 3];
+        for (i, map) in maps.iter().enumerate() {
+            if let Some(map) = map {
+                let key = keys[&std::rc::Rc::as_ptr(&map.texture)];
+                let (_, [x, y, w, h]) = atlas
+                    .sample_info(key)
+                    .ok_or_else(|| BackendError::ConfigMismatch("missing surface map".into()))?;
+                let dx = w / map.texture.width as f32;
+                let dy = h / map.texture.height as f32;
+                for (k, [u, v]) in map.uv.iter().copied().enumerate() {
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        return Err(BackendError::ConfigMismatch(
+                            "UV outside unit square".into(),
+                        ));
+                    }
+                    uvs[3 + i * 3 + k] = [
+                        x + dx * 0.5 + u * (w - dx),
+                        y + dy * 0.5 + v * (h - dy),
+                        1.,
+                        0.,
+                    ];
+                }
+            }
+        }
+        let shadow = shadows.then(|| ShadowMap::new(ctx)).transpose()?;
+        let mut layouts = vec![atlas.bind_group_layout()];
+        if let Some(map) = &shadow {
+            layouts.push(map.layout.0);
+        }
+        let pl_desc = ffi::PipelineLayoutDescriptor {
+            bind_group_layout_count: layouts.len(),
+            bind_group_layouts: layouts.as_ptr(),
+            ..Default::default()
+        };
+        let pl = Handle::new(
+            unsafe { (api.device_create_pipeline_layout)(device, &pl_desc) },
+            api.pipeline_layout_release,
+            "mesh layout",
+        )?;
+        let format = ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM;
+        let tex = ffi::TextureDescriptor {
+            usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+            dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
+            size: ffi::Extent3D::rect(width, height),
+            format: DEPTH32_FLOAT,
+            mip_level_count: 1,
+            sample_count: 1,
+            ..Default::default()
+        };
+        // All descriptors borrow local storage only for their synchronous creation calls.
+        let texture = Handle::new(
+            unsafe { (api.device_create_texture)(device, &tex) },
+            api.texture_release,
+            "depth texture",
+        )?;
+        let view = Handle::new(
+            unsafe { (api.texture_create_view)(texture.0, ptr::null()) },
+            api.texture_view_release,
+            "depth view",
+        )?;
+        let source = ffi::ShaderSourceWgsl {
+            chain: ffi::ChainedStruct {
+                next: ptr::null_mut(),
+                s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
+            },
+            code: ffi::StringView::from_static(include_str!("mesh3d.wgsl")),
+        };
+        let module_desc = ffi::ShaderModuleDescriptor {
+            next_in_chain: &source as *const ffi::ShaderSourceWgsl as *mut c_void,
+            label: ffi::StringView::from_static("nes-mesh3d-shader"),
+        };
+        // SAFETY: `source` 在本次调用期间存活；wgpu 在创建时同步消费 WGSL 视图。
+
+        let shader = Handle::new(
+            unsafe { (api.device_create_shader_module)(device, &module_desc) },
+            api.shader_module_release,
+            "mesh shader",
+        )?;
+        let module = shader.0;
+        let attrs = [0, 1, 2, 3, 4, 5, 6].map(|i| ffi::VertexAttribute {
+            next_in_chain: ptr::null_mut(),
+            format: ffi::WGPU_VERTEX_FORMAT_FLOAT32X4,
+            offset: u64::from(if i < 3 { i } else { i - 3 }) * 16,
+            shader_location: i,
+        });
+        let layout = |step_mode, attrs: &[ffi::VertexAttribute]| ffi::VertexBufferLayout {
+            next_in_chain: ptr::null_mut(),
+            step_mode,
+            array_stride: attrs.len() as u64 * 16,
+            attribute_count: attrs.len(),
+            attributes: attrs.as_ptr(),
+        };
+        let tex_attr = [ffi::VertexAttribute {
+            next_in_chain: ptr::null_mut(),
+            format: ffi::WGPU_VERTEX_FORMAT_FLOAT32X4,
+            offset: 0,
+            shader_location: 7,
+        }];
+        let buffers = [
+            layout(ffi::WGPU_VERTEX_STEP_MODE_VERTEX, &attrs[..3]),
+            layout(ffi::WGPU_VERTEX_STEP_MODE_INSTANCE, &attrs[3..]),
+            layout(ffi::WGPU_VERTEX_STEP_MODE_VERTEX, &tex_attr),
+        ];
+        // OptionalBool_True, CompareFunction_Less; stencil Always / Keep.
+        let depth = DepthState {
+            chain: ptr::null_mut(),
+            format: DEPTH32_FLOAT,
+            write: 1,
+            compare: 2,
+            front: [8, 1, 1, 1],
+            back: [8, 1, 1, 1],
+            read_mask: u32::MAX,
+            write_mask: u32::MAX,
+            bias: 0,
+            slope: 0.,
+            clamp: 0.,
+        };
+        let vertex = ffi::VertexState {
+            next_in_chain: ptr::null_mut(),
+            module,
+            entry_point: ffi::StringView::from_static("vs_main"),
+            constant_count: 0,
+            constants: ptr::null(),
+            buffer_count: buffers.len(),
+            buffers: buffers.as_ptr(),
+        };
+        let targets = [ffi::ColorTargetState {
+            next_in_chain: ptr::null_mut(),
+            // Must match the render attachment format.
+            format,
+            blend: ptr::null(),
+            write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
+        }];
+        let fragment_state = ffi::FragmentState {
+            next_in_chain: ptr::null_mut(),
+            module,
+            entry_point: ffi::StringView::from_static(if shadows {
+                "fs_shadow"
+            } else {
+                "fs_main"
+            }),
+            constant_count: 0,
+            constants: ptr::null(),
+            target_count: targets.len(),
+            targets: targets.as_ptr(),
+        };
+        let mut desc = ffi::RenderPipelineDescriptor {
+            next_in_chain: ptr::null_mut(),
+            label: ffi::StringView::from_static("nes-mesh3d"),
+            layout: pl.0,
+            vertex,
+            primitive: ffi::PrimitiveState {
+                next_in_chain: ptr::null_mut(),
+                topology: ffi::WGPU_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                strip_index_format: ffi::WGPU_INDEX_FORMAT_UNDEFINED,
+                front_face: ffi::WGPU_FRONT_FACE_CCW,
+                cull_mode: ffi::WGPU_CULL_MODE_NONE,
+                unclipped_depth: 0,
+            },
+            depth_stencil: (&depth as *const DepthState).cast(),
+            multisample: ffi::MultisampleState {
+                next_in_chain: ptr::null_mut(),
+                count: 1,
+                mask: u32::MAX,
+                alpha_to_coverage_enabled: 0,
+            },
+            fragment: &fragment_state,
+        };
+        // SAFETY: 各描述符与数组在本次调用期间存活。
+        let pipeline = unsafe { (api.device_create_render_pipeline)(device, &desc) };
+
+        let pipeline = Handle::new(pipeline, api.render_pipeline_release, "mesh pipeline")?;
+        let shadow = if let Some(map) = shadow {
+            desc.label = ffi::StringView::from_static("nes-sun-depth");
+            desc.layout = ptr::null_mut();
+            desc.vertex.entry_point = ffi::StringView::from_static("vs_shadow");
+            desc.vertex.buffer_count = 2;
+            desc.fragment = ptr::null();
+            let caster = Handle::new(
+                unsafe { (api.device_create_render_pipeline)(device, &desc) },
+                api.render_pipeline_release,
+                "shadow pipeline",
+            )?;
+            Some((map, caster))
+        } else {
+            None
+        };
+        let buffer = |size| {
+            let desc = ffi::BufferDescriptor {
+                usage: ffi::WGPU_BUFFER_USAGE_VERTEX | ffi::WGPU_BUFFER_USAGE_COPY_DST,
+                size,
+                ..Default::default()
+            };
+            Handle::new(
+                unsafe { (api.device_create_buffer)(device, &desc) },
+                api.buffer_release,
+                "mesh buffer",
+            )
+        };
+        let count = vertices.len() as u32 + 3;
+        let mut data = Vec::with_capacity(count as usize * 12);
+        data.resize(36, 0f32);
+        Self::pack(&mut data, vertices);
+        let vertices = buffer(data.len() as u64 * 4)?;
+        let frame = buffer(64)?;
+        let uv = buffer(uvs.len() as u64 * 16)?;
+        // SAFETY: one vec4 per vertex, including the three sky vertices.
+        unsafe {
+            (api.queue_write_buffer)(ctx.queue(), uv.0, 0, uvs.as_ptr().cast(), uvs.len() * 16);
+        }
+        unsafe {
+            (api.queue_write_buffer)(
+                ctx.queue(),
+                vertices.0,
+                0,
+                data.as_ptr().cast(),
+                data.len() * 4,
+            );
+        }
+        ctx.flush_events();
+        Self::check(ctx)?;
+        Ok(Self {
+            ctx,
+            target,
+            pipeline,
+            view,
+            vertices,
+            frame,
+            count,
+            atlas,
+            uv,
+            shadow,
+        })
+    }
+    fn pack(data: &mut Vec<f32>, vertices: &[Vertex3D]) {
+        for v in vertices {
+            data.extend(v.position);
+            data.push(1.);
+            data.extend(v.normal);
+            data.push(0.);
+            data.extend(v.color);
+            data.push(1.);
+        }
+    }
+    /// Replace whole triangles in the existing buffer. The first scene triangle
+    /// is index zero; callers cannot address the internal sky triangle.
+    pub fn update_triangles(
+        &mut self,
+        first: usize,
+        vertices: &[Vertex3D],
+    ) -> Result<(), BackendError> {
+        let capacity = (self.count as usize - 3) / 3;
+        if first > capacity || vertices.len() % 3 != 0 || vertices.len() / 3 > capacity - first {
+            return Err(BackendError::ConfigMismatch(
+                "mesh update outside triangle list".into(),
+            ));
+        }
+        if vertices.is_empty() {
+            return Ok(());
+        }
+        let mut data = Vec::with_capacity(vertices.len() * 12);
+        Self::pack(&mut data, vertices);
+        // SAFETY: the checked range fits the buffer including the sky prefix;
+        // queue_write_buffer copies the packed floats before returning.
+        unsafe {
+            (self.ctx.api().queue_write_buffer)(
+                self.ctx.queue(),
+                self.vertices.0,
+                ((first + 1) * 3 * 48) as u64,
+                data.as_ptr().cast(),
+                data.len() * 4,
+            );
+        }
+        Ok(())
+    }
+    fn check(ctx: &GpuContext) -> Result<(), BackendError> {
+        if ctx.errors_len() > 0 {
+            return Err(BackendError::ConfigMismatch(
+                ctx.errors_snapshot().join("; "),
+            ));
+        }
+        Ok(())
+    }
+    /// Draw using horizontal and vertical projection rows, forward distance row,
+    /// then normalized light direction (xyz) and positive near distance (w).
+    pub fn draw(&mut self, rows: [[f32; 4]; 4]) -> Result<FrameImage, BackendError> {
+        let ctx = self.ctx;
+        let api = ctx.api();
+        let target_view = self.target.view;
+        let mut depth = DepthAttachment {
+            chain: ptr::null_mut(),
+            view: self.view.0,
+            load: ffi::WGPU_LOAD_OP_CLEAR,
+            store: ffi::WGPU_STORE_OP_STORE,
+            clear: 1.,
+            read_only: 0,
+            stencil_load: 0,
+            stencil_store: 0,
+            stencil_clear: 0,
+            stencil_read_only: 1,
+        };
+        let attachment = ffi::ColorAttachment {
+            next_in_chain: ptr::null_mut(),
+            view: target_view,
+            depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
+            resolve_target: ptr::null_mut(),
+            load_op: ffi::WGPU_LOAD_OP_CLEAR,
+            store_op: ffi::WGPU_STORE_OP_STORE,
+            clear_value: ffi::ClearColor {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: 1.,
+            },
+        };
+        let attachments = [attachment];
+        let mut pass_desc = ffi::RenderPassDescriptor {
+            next_in_chain: ptr::null_mut(),
+            label: ffi::StringView::from_static("nes-mesh3d-pass"),
+            color_attachment_count: attachments.len(),
+            color_attachments: attachments.as_ptr(),
+            depth_stencil_attachment: (&depth as *const DepthAttachment).cast(),
+            occlusion_query_set: ptr::null_mut(),
+            timestamp_writes: ptr::null(),
+        };
+        // SAFETY: 描述符在本次调用期间存活；encoder 归本函数独有。
+
+        let enc = Handle::new(
+            unsafe { (api.device_create_command_encoder)(ctx.device(), ptr::null()) },
+            api.command_encoder_release,
+            "mesh encoder",
+        )?;
+        // Both passes use the same frame data and updated world-space vertices.
+        unsafe {
+            (api.queue_write_buffer)(ctx.queue(), self.frame.0, 0, rows.as_ptr().cast(), 64);
+        }
+        if let Some((map, caster)) = &self.shadow {
+            depth.view = map.view.0;
+            pass_desc.depth_stencil_attachment = (&depth as *const DepthAttachment).cast();
+            pass_desc.color_attachment_count = 0;
+            pass_desc.color_attachments = ptr::null();
+            let shadow_pass = Handle::new(
+                unsafe { (api.command_encoder_begin_render_pass)(enc.0, &pass_desc) },
+                api.render_pass_encoder_release,
+                "shadow pass",
+            )?;
+            unsafe {
+                let p = shadow_pass.0;
+                (api.render_pass_encoder_set_pipeline)(p, caster.0);
+                (api.render_pass_encoder_set_vertex_buffer)(
+                    p,
+                    0,
+                    self.vertices.0,
+                    0,
+                    u64::from(self.count) * 48,
+                );
+                (api.render_pass_encoder_set_vertex_buffer)(p, 1, self.frame.0, 0, 64);
+                (api.render_pass_encoder_draw)(p, self.count - 3, 1, 3, 0);
+                (api.render_pass_encoder_end)(p);
+            }
+            depth.view = self.view.0;
+            pass_desc.depth_stencil_attachment = (&depth as *const DepthAttachment).cast();
+            pass_desc.color_attachment_count = 1;
+            pass_desc.color_attachments = attachments.as_ptr();
+        }
+        let pass = Handle::new(
+            unsafe { (api.command_encoder_begin_render_pass)(enc.0, &pass_desc) },
+            api.render_pass_encoder_release,
+            "mesh pass",
+        )?;
+        // Both buffers are allocated at the exact sizes bound below. queue_write_buffer copies the data.
+        unsafe {
+            if let Some((map, _)) = &self.shadow {
+                (api.render_pass_encoder_set_bind_group)(pass.0, 1, map.group.0, 0, ptr::null());
+            }
+            (api.render_pass_encoder_set_pipeline)(pass.0, self.pipeline.0);
+            (api.render_pass_encoder_set_vertex_buffer)(
+                pass.0,
+                0,
+                self.vertices.0,
+                0,
+                u64::from(self.count) * 48,
+            );
+            (api.render_pass_encoder_set_vertex_buffer)(pass.0, 1, self.frame.0, 0, 64);
+            (api.render_pass_encoder_set_bind_group)(
+                pass.0,
+                0,
+                self.atlas.bind_group(),
+                0,
+                ptr::null(),
+            );
+            (api.render_pass_encoder_set_vertex_buffer)(
+                pass.0,
+                2,
+                self.uv.0,
+                0,
+                u64::from(self.count) * 16,
+            );
+            (api.render_pass_encoder_draw)(pass.0, self.count, 1, 0, 0);
+            (api.render_pass_encoder_end)(pass.0);
+        }
+        drop(pass);
+        let cmd = Handle::new(
+            unsafe { (api.command_encoder_finish)(enc.0, ptr::null()) },
+            api.command_buffer_release,
+            "mesh commands",
+        )?;
+        unsafe {
+            (api.queue_submit)(ctx.queue(), 1, &cmd.0);
+        }
+        let image = self.target.read_back(ctx)?;
+        Self::check(ctx)?;
+        Ok(image)
+    }
+}
