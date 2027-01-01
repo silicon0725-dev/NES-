@@ -1,0 +1,114 @@
+# A sunlit processional walk, with a fixed camera looking down -Z.
+camera promenade 0 3.1 6 -12 0 46
+ambient bddcff 0.44
+sun -0.85 1 -0.50 fff1d8 3.25
+sand root @plinth 0 -0.09 -10 0 0 0 34 1 34 d8b789 stone.mat3d
+path root @plinth 0 0 -11 0 0 0 3.6 1 19 f0dfbe stone.mat3d
+footL0 root @plinth -2.6 0.25 1.8 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR0 root @plinth 2.6 0.25 1.8 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL1 root @plinth -2.6 0.25 -1.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR1 root @plinth 2.6 0.25 -1.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL2 root @plinth -2.6 0.25 -4.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR2 root @plinth 2.6 0.25 -4.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL3 root @plinth -2.6 0.25 -7.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR3 root @plinth 2.6 0.25 -7.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL4 root @plinth -2.6 0.25 -10.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR4 root @plinth 2.6 0.25 -10.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL5 root @plinth -2.6 0.25 -13.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR5 root @plinth 2.6 0.25 -13.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL6 root @plinth -2.6 0.25 -16.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR6 root @plinth 2.6 0.25 -16.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL7 root @plinth -2.6 0.25 -19.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR7 root @plinth 2.6 0.25 -19.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL8 root @plinth -2.6 0.25 -22.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR8 root @plinth 2.6 0.25 -22.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footL9 root @plinth -2.6 0.25 -25.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+footR9 root @plinth 2.6 0.25 -25.2 0 0 0 0.58 1 0.58 9c5739 stone.mat3d
+baseL0 root @plinth -2.6 0.42 1.8 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR0 root @plinth 2.6 0.42 1.8 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL1 root @plinth -2.6 0.42 -1.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR1 root @plinth 2.6 0.42 -1.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL2 root @plinth -2.6 0.42 -4.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR2 root @plinth 2.6 0.42 -4.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL3 root @plinth -2.6 0.42 -7.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR3 root @plinth 2.6 0.42 -7.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL4 root @plinth -2.6 0.42 -10.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR4 root @plinth 2.6 0.42 -10.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL5 root @plinth -2.6 0.42 -13.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR5 root @plinth 2.6 0.42 -13.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL6 root @plinth -2.6 0.42 -16.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR6 root @plinth 2.6 0.42 -16.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL7 root @plinth -2.6 0.42 -19.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR7 root @plinth 2.6 0.42 -19.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL8 root @plinth -2.6 0.42 -22.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR8 root @plinth 2.6 0.42 -22.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseL9 root @plinth -2.6 0.42 -25.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+baseR9 root @plinth 2.6 0.42 -25.2 0 0 0 0.48 0.68 0.48 ecc389 stone.mat3d
+shaftL0 root @plinth -2.6 2.72 1.8 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR0 root @plinth 2.6 2.72 1.8 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL1 root @plinth -2.6 2.72 -1.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR1 root @plinth 2.6 2.72 -1.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL2 root @plinth -2.6 2.72 -4.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR2 root @plinth 2.6 2.72 -4.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL3 root @plinth -2.6 2.72 -7.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR3 root @plinth 2.6 2.72 -7.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL4 root @plinth -2.6 2.72 -10.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR4 root @plinth 2.6 2.72 -10.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL5 root @plinth -2.6 2.72 -13.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR5 root @plinth 2.6 2.72 -13.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL6 root @plinth -2.6 2.72 -16.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR6 root @plinth 2.6 2.72 -16.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL7 root @plinth -2.6 2.72 -19.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR7 root @plinth 2.6 2.72 -19.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL8 root @plinth -2.6 2.72 -22.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR8 root @plinth 2.6 2.72 -22.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftL9 root @plinth -2.6 2.72 -25.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+shaftR9 root @plinth 2.6 2.72 -25.2 0 0 0 0.32 9.2 0.32 ffedca stone.mat3d
+rimL0 root @plinth -2.6 2.9 1.8 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR0 root @plinth 2.6 2.9 1.8 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL1 root @plinth -2.6 2.9 -1.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR1 root @plinth 2.6 2.9 -1.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL2 root @plinth -2.6 2.9 -4.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR2 root @plinth 2.6 2.9 -4.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL3 root @plinth -2.6 2.9 -7.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR3 root @plinth 2.6 2.9 -7.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL4 root @plinth -2.6 2.9 -10.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR4 root @plinth 2.6 2.9 -10.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL5 root @plinth -2.6 2.9 -13.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR5 root @plinth 2.6 2.9 -13.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL6 root @plinth -2.6 2.9 -16.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR6 root @plinth 2.6 2.9 -16.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL7 root @plinth -2.6 2.9 -19.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR7 root @plinth 2.6 2.9 -19.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL8 root @plinth -2.6 2.9 -22.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR8 root @plinth 2.6 2.9 -22.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimL9 root @plinth -2.6 2.9 -25.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+rimR9 root @plinth 2.6 2.9 -25.2 0 0 0 0.47 0.72 0.47 c46340 stone.mat3d
+crownL0 root @plinth -2.6 3.06 1.8 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR0 root @plinth 2.6 3.06 1.8 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL1 root @plinth -2.6 3.06 -1.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR1 root @plinth 2.6 3.06 -1.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL2 root @plinth -2.6 3.06 -4.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR2 root @plinth 2.6 3.06 -4.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL3 root @plinth -2.6 3.06 -7.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR3 root @plinth 2.6 3.06 -7.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL4 root @plinth -2.6 3.06 -10.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR4 root @plinth 2.6 3.06 -10.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL5 root @plinth -2.6 3.06 -13.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR5 root @plinth 2.6 3.06 -13.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL6 root @plinth -2.6 3.06 -16.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR6 root @plinth 2.6 3.06 -16.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL7 root @plinth -2.6 3.06 -19.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR7 root @plinth 2.6 3.06 -19.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL8 root @plinth -2.6 3.06 -22.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR8 root @plinth 2.6 3.06 -22.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownL9 root @plinth -2.6 3.06 -25.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+crownR9 root @plinth 2.6 3.06 -25.2 0 0 0 0.56 0.64 0.56 f0cf96 stone.mat3d
+pot0 root vase16.glb -1.05 0.01 0 0 0 0 0.79 0.79 0.79 ffffff
+pot1 root vase16.glb 1.05 0.01 -3 0 0 0 0.79 0.79 0.79 ffffff
+pot2 root vase16.glb -1.05 0.01 -6 0 0 0 0.79 0.79 0.79 ffffff
+pot3 root vase16.glb 1.05 0.01 -9 0 0 0 0.79 0.79 0.79 ffffff
+pot4 root vase16.glb -1.05 0.01 -12 0 0 0 0.79 0.79 0.79 ffffff
+pot5 root vase16.glb 1.05 0.01 -15 0 0 0 0.79 0.79 0.79 ffffff
+pot6 root vase16.glb -1.05 0.01 -18 0 0 0 0.79 0.79 0.79 ffffff
+pot7 root vase16.glb 1.05 0.01 -21 0 0 0 0.79 0.79 0.79 ffffff

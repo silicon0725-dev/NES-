@@ -1,5 +1,110 @@
 # NES 3D · 港湾场景示例
 
+## v0.32 · 动态湖面
+
+在本目录运行。静态对照仍是 `alpine.scene`，动态版为 `water.scene`。两者由同一脚本生成，不需要额外的水面纹理。
+
+~~~sh
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 --post --fxaa --png lake-view.png
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --sky 16.8 --post --fxaa --view
+~~~
+
+在 terrain 参数后附加 water 和局部空间水位；不要再手工添加同高的平面。示例：
+
+~~~text
+terrain root alpine.png 32 11 200 126 water 1.95
+~~~
+
+- 水位取值 (0, 最大高度]，必须覆盖至少一个高度样本。自动创建与地形同父节点的 lake 网格。建议用水平、单位缩放的地形；波幅、波长与水深按局部单位设计。水深是静水位与原始高度图之差，不是屏幕空间深度；粗 LOD 的岸线可能略有偏差。
+- 按最粗的 4×4 格范围剔除完全干燥区域，保留共享边界。三组 Gerstner 波在顶点阶段计算，近岸减弱；片元阶段叠加细波、菲涅耳反射、太阳高光和浅水颜色。水面接收阴影但不写入阴影深度；提交统计仍包含被裁掉的投影三角形。
+- 依赖 wgpu；软件光栅路径仅显示静态基色。复用 --time、--stream、--view 的秒数，不需要重传几何。固定天空和镜头时每 12 秒重复。可将第一条命令中的 --png 替换成 --time 0.25 --png 比较波形。使用 Rust API 时，普通 Vertex3D 的 water_depth 设为 None，水面三顶点均填 Some(有符号深度)，绘制前调用 MeshPass::set_water_time。
+- 当前是写深度的不透明近似，只反射天空或 HDR 环境，不含场景物体倒影、折射、浮力或水下视角。
+
+## v0.31 · 高度图地形与雪山湖谷
+
+在本目录运行。示例资源已生成，无需安装 Python；如需重建原始高度图、松树、湖面与场景，运行 `python3 make_alpine.py`（需要 Pillow）。
+
+~~~sh
+cargo run --locked -- --scene assets/alpine.scene --wgpu --instances --gpu-cull --csm --sky 14 --post --fxaa --png alpine-view.png
+# 关闭 LOD，保持同一相机和光照
+cargo run --locked -- --scene assets/alpine.scene --wgpu --instances --full-detail --csm --sky 14 --post --fxaa --png alpine-full.png
+~~~
+
+场景指令示例：
+
+~~~text
+terrain root alpine.png 32 11 200 126
+~~~
+
+依次为已声明的父节点、场景目录内的高度图、局部空间边长、最大高度、两档投影尺寸阈值（像素，严格递减）。一个场景可声明一张地形，图片必须为 8 位灰度 PNG，最多 1 MiB，正方形边长 16n+1，范围 17–257。中心在 XZ 原点，图片向右为 +X、向下为 +Z；灰度 0–255 线性映射到 0–最大高度。可通过父节点平移整块地形。保留生成节点名 `tile_X_Z`。
+
+- 每块 16×16 格，三档分别为 512、216、104 个三角形。所有层级都保留完整的外边顶点，过渡单元从中心连接到外边，避免不同 LOD 交界处裂缝。全图差分计算法线，按海拔、坡度烘焙草地、岩石与雪的基色，所有块共用一张带 mip 的纹理。
+- 启用 --instances 才按投影跨度选 LOD 并逐块剔除；--gpu-cull 将选择移到计算着色器。未启用实例时按全精度烘焙。全部层级预加载，节省的是可见三角形，不是常驻几何内存。
+- 这是 Harbor3D 示例层的静态地形，不提供地形碰撞、编辑、流式加载或动态水体。松树位置由生成脚本按全精度高度采样，湖面为独立的静态 PBR 网格。
+
+## v0.30 · 程序化天空与昼夜循环
+
+在本目录运行。固定相机朝向日落，比较同一组灯塔与船只在不同太阳高度下的表现：
+
+~~~sh
+cargo run --locked -- --scene assets/sunset.scene --wgpu --shadows --sky 17.6 --post --bloom 0.15 --fxaa --png sunset.png
+cargo run --locked -- --scene assets/sunset.scene --wgpu --csm --sky 12 --day-seconds 60 --post --fxaa --view
+~~~
+
+- --sky HOUR 放在光照选项之后、抗锯齿和后处理之前，取值 [0,24)，17.6 即 17:36。与 --environment、--hdr 互斥。不指定则沿用原场景。仅限 wgpu。
+- 可选 --day-seconds N 用 N 秒走完一天，N 必须有限且大于零。复用预览、--stream 或 --time 的场景秒数；第二条命令改用 --time 15 --png dusk.png 即可重放 18:00。未指定周期则太阳位置固定。
+- MeshPass::draw_sky 仅在当帧替换太阳方向、直射和环境光，保留点光与聚光。朝 +Z 日出、−Z 日落；太阳轨迹同步驱动阴影，日落后直射归零。星点和月盘仅为背景。天空复用不透明阶段的全屏三角形，不需要每帧烘焙贴图。
+- 使用风格化散射近似，不模拟地理纬度、天气或体积云。PBR 使用去掉日月盘的天空近似反射，随粗糙度混入环境色，不等价于 HDR 贴图的 GGX 预过滤。
+
+## v0.29 · 4× MSAA 几何抗锯齿
+
+在本目录运行。将 `--msaa4` 放在阴影、光照和环境选项之后，`--post` 或输出选项之前。它默认关闭，只要求 `--wgpu`，不要求开启后处理。
+
+~~~sh
+# 观察瓶肩、瓶口与柱子轮廓；去掉 --msaa4 即为单采样
+cargo run --locked -- --scene assets/arcade.scene --wgpu --instances --gpu-cull --csm --msaa4 --post --graph --png arcade-msaa.png
+# 透明场景：保留多采样至透明混合结束，再做 Bloom、色调映射和 FXAA
+cargo run --locked -- --scene assets/glass.scene --wgpu --shadows --hdr assets/twilight.hdr --ev -1 --msaa4 --post --bloom 0.45 --ssao 1.5 --fxaa --graph --png glass-msaa.png
+~~~
+
+- Rust 调用 `MeshPass::with_effects` 时设 `MeshEffects3D { msaa4: true, ..Default::default() }`。旧的完整结构体字面量需补 `msaa4: false`。
+- 主场景颜色和深度各用四个样本，不是四倍分辨率。图中标记 `MSAA×4 resolve` 的最后一个场景颜色写入阶段（Opaque、ApplyAo 或 Transparent）负责将样本合并到单采样目标。阴影、Bloom、ToneMap、FXAA 和读回保持单采样。未启用时不分配多采样附件。
+- SSAO 用四个深度中的最近值重建表面；间接光附件在 Opaque 后单独解析。遮蔽按像素估计，细轮廓处只是近似，不是逐样本遮蔽。
+- 相比单采样，额外附件约为每像素 28 字节（RGBA8）或 44 字节（HDR）；启用 SSAO 再加 32 字节。按未压缩格式计算，实际分配取决于驱动。MSAA 平滑几何边界，不处理材质内部的高频图案，也未开启 alpha-to-coverage；需要时可以叠加 FXAA。
+
+## v0.28 · FXAA 空间抗锯齿
+
+在本目录运行以下命令，去掉 `--fxaa` 即可对照。观察近处瓶口的弧线、瓶肩轮廓与柱顶斜边。
+
+~~~sh
+cargo run --locked -- --scene assets/arcade.scene --wgpu --instances --gpu-cull --csm --post --fxaa --graph --png arcade-fxaa.png
+~~~
+
+- `--fxaa` 默认关闭，放在 `--post` 后、`--graph` 或输出参数前，可同 Bloom、SSAO 一起使用。Rust 端设 `PostProcess3D { fxaa: true, ..Default::default() }`；原先列全字段的调用方需补 `fxaa: false`。
+- 开启时图尾为 `ToneMap → Fxaa → Readback`。先完成透明混合、可选泛光、曝光与 sRGB 编码，再按亮度对比筛选边缘，沿切线双向各搜索最多 8 像素，沿法向混合邻接颜色。不会重复进行 gamma 转换。
+- 新增一次全屏绘制和一张复用的全分辨率 RGBA8 中间纹理（800×600 约 1.83 MiB，不含驱动开销），不增加队列提交。关闭时不分配该纹理，ToneMap 直接写输出。
+- 单帧滤镜也会柔化纹理中的高反差细线。它不能恢复未被采样的几何细节，也不解决运动中的时域闪烁。
+
+## v0.27 · 方向光级联阴影（CSM）
+
+[日照长廊](assets/arcade.scene)沿相机视线排列十对石柱和八只花瓶。用同一机位对照远处路面：单图只覆盖原点附近，三级阴影跟随相机。以下命令都在 examples/harbor3d 下运行。
+
+~~~sh
+# 固定单图基线
+cargo run --locked -- --scene assets/arcade.scene --wgpu --instances --gpu-cull --shadows --post --png arcade-fixed.png
+# 三级 CSM；省略 --shadow-distance 36 也是 36 个场景单位
+cargo run --locked -- --scene assets/arcade.scene --wgpu --instances --gpu-cull --csm --shadow-distance 36 --post --graph --png arcade-csm.png
+# 同样使用 wgpu 绘制，改用 CPU 剔除；可把 --png PATH 换成 --view 交互检查
+cargo run --locked -- --scene assets/arcade.scene --wgpu --instances --csm --post --png arcade-cpu.png
+# 原生回归：遮挡物跨两处分界、末端淡出、相机离开及返回、CPU/GPU 剔除对比
+cargo test --locked cascades_ -- --ignored --test-threads=1
+~~~
+
+- **开关**：选用 `--csm [--shadow-distance D]` 代替 `--shadows`，放在实例选项之后、光照模式与环境之前。要求 wgpu，不要求开启后处理、实例化或 GPU 剔除。D 是沿相机前方的深度，不是离世界原点的半径。API 用 `MeshPass::with_effects` 配合 `MeshEffects3D { cascade_distance: Some(D), ..Default::default() }`；D 必须有限、大于 1.01 倍近裁面且不超过 10⁶。旧构造器和固定阴影路径保留。
+- **分段与过滤**：按线性 38% 和对数 62% 混合划分，近裁面 0.1、D=36 时，三级止于约 5.03、12.27、36。每段末 12% 平滑混合至下一级，最后一级淡出。按重叠后的视锥段拟合包围球，光空间 XY 对齐整纹素，沿向阳方向额外覆盖 D；每级独立的斜率偏移和 3×3 加权 PCF 只影响方向光直射。MASK 参与投影，BLEND 只接收阴影。
+- **开销**：渲染图的 Shadow 节点编码三次深度绘制，复用三张 1024² Depth32Float（共 12 MiB，单图 4 MiB）。刚性实例逐级剔除，按最高细节投影；非实例几何会向每级提交全部不透明与遮罩三角形。GPU 剔除共用三次计算派发，按 Y 维度区分级联，只有第一行更新相机 LOD 历史。仍受 128 MiB 压紧缓冲限制。
+- **诊断**：`cascade_splits` 是各级结束深度，`casters_per_map` 是每张深度图的投影实例数；重叠实例会重复计入 `shadow_instances`。GPU 计数需开启回读（示例 PNG 自动开启），非实例请看 `shadow_triangles`。在长廊默认机位，110 个实例分别提交 18、62、110 次，共 141,888 个阴影三角形，较三级全量绘制的 246,528 个少约 42%。这不是与固定单图相比的加速比。扩大 D 会降低远处细节；不包含点光源、聚光灯阴影或超大世界浮点精度补偿。
+
 ## v0.26 · Forward+ 分簇光照
 
 [棱镜展台](assets/prism.scene)使用 60 盏点光和 4 盏聚光，另有一盏方向光。可用 [make_prism.py](make_prism.py) 重建。在 examples/harbor3d 下运行：
@@ -87,7 +192,7 @@ cargo run --locked -- --scene assets/wave.scene --wgpu --instances --gpu-cull --
 ~~~
 
 - 参数顺序为 `--wgpu --instances [--full-detail] [--gpu-cull] [--hysteresis] [--shadows]`，之后接环境和输出。默认仍由 CPU 剔除；两种路径都用 wgpu 绘制。需要支持计算和间接绘制的设备，不支持时请去掉 --gpu-cull。仅覆盖刚性实例，不做遮挡剔除。
-- 两条路径都独立测试相机视锥和定向光正交体（世界原点，横纵 ±6，沿光轴 ±10）。画外投影仍参与阴影，阴影固定用最精细一级。--hysteresis 按原始实例槽记忆上一次可见的等级，首次按原阈值选择；112 px 的边界在退远时低于 100.8 才降级，靠近时达到 123.2 才升级。离开视锥不清空历史；确定性跳帧对照请关闭滞回。
+- 两条路径都独立测试相机视锥和定向光正交体（`--shadows` 固定在世界原点，横纵 ±6，沿光轴 ±10；`--csm` 逐级跟随相机）。画外投影仍参与阴影，阴影固定用最精细一级。--hysteresis 按原始实例槽记忆上一次可见的等级，首次按原阈值选择；112 px 的边界在退远时低于 100.8 才降级，靠近时达到 123.2 才升级。离开视锥不清空历史；确定性跳帧对照请关闭滞回。
 - 计算模式按 64 个实例分块，三次 dispatch 依次完成分类与块内扫描、批次前缀和与间接命令计数、按源槽顺序写出矩阵。每个有效等级和阴影各预留独立输出段，firstInstance 固定为 0。最多 65,535 块，压紧输出缓冲上限 128 MiB。首次上传所有模型矩阵，随后合并连续变动槽，单纯转动相机不重传矩阵。宿主仍然提取场景和动画，未把整个帧循环迁移至 GPU。
 - 宿主可在第一次绘制前调用 MeshPass::set_lod_hysteresis(0.1)，然后 enable_gpu_culling(measure)。PNG 模式开启 measure，在绘制后读取间接参数；--view / --stream 不读回计数（counts_available=false），但离屏预览仍需读回图像。indirect_commands 包含零实例命令；draws / shadow_draws 只统计非空绘制。instance_bytes 不含静态计算元数据及内部缓冲写入。
 - Vulkan 软件适配器，800×600、第 1 秒：两条路径与 v0.21 的 PNG 逐字节相同。主视图保留 459/1025 个实例，LOD 为 19/62/378；阴影保留 699 个，提交 628968 个三角形（原 922368）。这些是提交量，不是物理显卡的帧率测量。
@@ -331,7 +436,7 @@ cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --wgpu --shad
 cargo run --locked --manifest-path examples/harbor3d/Cargo.toml -- --wgpu --shadows --time 1 --png harbor-shadow.png
 ~~~
 
-去掉 --shadows 可对照同一时刻的无阴影版本。仅支持 wgpu 路径，软件光栅器收到该标志会报错。当前每帧先从 sun 方向绘制不含天空的 1024×1024 Depth32Float 深度图，再对主视角做 3×3 深度比较过滤，遮蔽直射分量，保留环境光。光源正交范围固定在世界原点附近（光空间 XY 各 ±6，深度 ±10），超出范围不接收阴影。面向此小场景调节了偏移，不是级联阴影或大世界方案。
+去掉 --shadows 可对照同一时刻的无阴影版本。仅支持 wgpu 路径，软件光栅器收到该标志会报错。固定单图模式下，每帧先从 sun 方向绘制不含天空的 1024×1024 Depth32Float 深度图，再对主视角做 3×3 深度比较过滤，遮蔽直射分量，保留环境光。光源正交范围固定在世界原点附近（光空间 XY 各 ±6，深度 ±10），超出范围不接收阴影。面向此小场景调节了偏移，不是级联阴影或大世界方案。
 
 ## 动态节点与回放
 

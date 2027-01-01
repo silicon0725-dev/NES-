@@ -1,4 +1,4 @@
-// Input and scratch buffers store scene-linear radiance. Only tone_map writes sRGB.
+// Scene and bloom are linear. FXAA reads the encoded SDR result of tone_map.
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var glow: texture_2d<f32>;
 struct Settings { x:f32, y:f32, z:f32, strength:f32, radius:f32, pad0:f32, pad1:f32, pad2:f32 }
@@ -60,4 +60,59 @@ fn upsample(xy:vec2f) -> vec3f {
     let m = saturate((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14));
     let srgb = select(1.055*pow(m,vec3f(1./2.4))-0.055,12.92*m,m<=vec3f(0.0031308));
     return vec4f(srgb,1.);
+}
+
+// FXAA-style directional edge search. Coordinates are integer pixel centers;
+// clamp both sides at the image border, including on 1-pixel targets.
+fn aa_rgb(p:vec2i) -> vec3f {
+    return textureLoad(source,clamp(p,vec2i(0),vec2i(textureDimensions(source))-1),0).rgb;
+}
+fn aa_luma(c:vec3f) -> f32 { return dot(c,vec3f(0.299,0.587,0.114)); }
+
+// Follow the midpoint between two rows/columns until their average luma
+// changes. Signed distance encodes whether the endpoint crosses our edge.
+fn aa_span(p:vec2i, along:vec2i, across:vec2i, center:f32, delta:f32) -> f32 {
+    for (var i=1; i<=8; i++) {
+        let q = p + i*along;
+        let deviation = aa_luma(aa_rgb(q)+aa_rgb(q+across)) - 2.*center - delta;
+        if abs(deviation) >= 0.5*abs(delta) {
+            return select(-f32(i),f32(i),deviation*delta>0.);
+        }
+    }
+    return -9.;
+}
+@fragment fn fxaa(@builtin(position) pos:vec4f) -> @location(0) vec4f {
+    let p = vec2i(pos.xy);
+    let x = vec2i(1,0);
+    let y = vec2i(0,1);
+    let rgb = aa_rgb(p);
+    let c = aa_luma(rgb);
+    let n = aa_luma(aa_rgb(p-y)); let s = aa_luma(aa_rgb(p+y));
+    let w = aa_luma(aa_rgb(p-x)); let e = aa_luma(aa_rgb(p+x));
+    let hi = max(c,max(max(n,s),max(w,e)));
+    let lo = min(c,min(min(n,s),min(w,e)));
+    let contrast = hi-lo;
+    if contrast < max(0.03125,hi*0.125) { return vec4f(rgb,1.); }
+    let nw = aa_luma(aa_rgb(p-x-y)); let ne = aa_luma(aa_rgb(p+x-y));
+    let sw = aa_luma(aa_rgb(p-x+y)); let se = aa_luma(aa_rgb(p+x+y));
+    let h = abs(nw+sw-2.*w)+2.*abs(n+s-2.*c)+abs(ne+se-2.*e);
+    let v = abs(nw+ne-2.*n)+2.*abs(w+e-2.*c)+abs(sw+se-2.*s);
+    let horizontal = h>=v;
+    let tangent = select(y,x,horizontal);
+    let normal = select(x,y,horizontal);
+    let minus = select(w,n,horizontal)-c;
+    let plus = select(e,s,horizontal)-c;
+    let positive = abs(plus)>=abs(minus);
+    let across = select(-normal,normal,positive);
+    let delta = select(minus,plus,positive);
+    if abs(delta)<0.0001 { return vec4f(rgb,1.); }
+    let a = aa_span(p,tangent,across,c,delta);
+    let b = aa_span(p,-tangent,across,c,delta);
+    let near = select(b,a,abs(a)<abs(b));
+    let edge = max(0.,near/(abs(a)+abs(b)));
+    let offset = select(0.,0.5-edge,near>0.);
+    let avg = (2.*(n+s+w+e)+nw+ne+sw+se)/12.;
+    let subpixel = smoothstep(0.,1.,abs(avg-c)/contrast);
+    let weight = max(offset,0.5*subpixel*subpixel);
+    return vec4f(mix(rgb,aa_rgb(p+across),weight),1.);
 }

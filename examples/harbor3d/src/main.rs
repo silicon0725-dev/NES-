@@ -9,6 +9,7 @@ mod obj;
 #[path = "../../../nes-render-wgpu/examples/island/raster.rs"]
 mod raster;
 mod studio;
+mod terrain;
 use demo::Mesh;
 use nes_render_extract::{
     frame3d::{CameraData, RenderFrame3D},
@@ -90,7 +91,7 @@ impl Scene3D {
     }
     fn parse(text: &str, base: &Path) -> Result<Self, String> {
         let mut tree = SceneTree::new("root");
-        let mut names = HashMap::from([("root", tree.root())]);
+        let mut names = HashMap::from([("root".to_owned(), tree.root())]);
         let mut nodes = HashMap::<NodeId, InstanceData>::new();
         let mut skins = HashMap::<String, gltf::Skin>::new();
         let mut players = HashMap::new();
@@ -103,7 +104,13 @@ impl Scene3D {
         let mut textures = HashMap::new();
         let mut triangles = 0;
         let mut camera_id = None;
-        for (i, line) in text.lines().enumerate() {
+        let mut input = text.lines().enumerate();
+        let mut generated = Vec::new();
+        let mut terrain_seen = false;
+        while let Some((i, line)) = generated
+            .pop()
+            .or_else(|| input.next().map(|(i, s)| (i, s.to_owned())))
+        {
             let fields: Vec<_> = line.split('#').next().unwrap().split_whitespace().collect();
             if fields.is_empty() {
                 continue;
@@ -115,6 +122,58 @@ impl Scene3D {
                     .filter(|n| n.is_finite() && n.abs() <= 1e5)
                     .ok_or_else(|| err("invalid number"))
             };
+            if let ["terrain", parent, file, span, peak, mid, far, extra @ ..] = fields.as_slice() {
+                let (mid, far) = (number(mid)?, number(far)?);
+                if terrain_seen || !names.contains_key(*parent) || mid <= far || far <= 0. {
+                    return Err(err("expected one terrain with existing parent and descending positive pixel thresholds"));
+                }
+                terrain_seen = true;
+                let field = terrain::Field::load(base, file, number(span)?, number(peak)?)
+                    .map_err(|e| err(&e))?;
+                match extra {
+                    [] => {}
+                    ["water", level] => {
+                        let level = number(level)?;
+                        if level <= 0. || level > number(peak)? {
+                            return Err(err("water level outside terrain"));
+                        }
+                        let water = field.water(level);
+                        if water.0.is_empty() {
+                            return Err(err("water level covers no samples"));
+                        }
+                        meshes.insert("@water".into(), Rc::new(water));
+                        generated
+                            .push((i, format!("lake {parent} @water 0 0 0 0 0 0 1 1 1 ffffff")));
+                    }
+                    _ => return Err(err("expected optional water LEVEL")),
+                }
+                for z in 0..field.tiles() {
+                    for x in 0..field.tiles() {
+                        let key = format!("@terrain_{x}_{z}");
+                        for step in [1, 2, 4] {
+                            let mesh = field.chunk(x, z, step);
+                            let id = if step == 1 {
+                                key.clone()
+                            } else {
+                                triangles += mesh.0.len();
+                                let id = format!("{key}_{step}");
+                                lods.entry(key.clone())
+                                    .or_default()
+                                    .push((if step == 2 { mid } else { far }, id.clone()));
+                                id
+                            };
+                            if meshes.insert(id, Rc::new(mesh)).is_some() {
+                                return Err(err("terrain key collision"));
+                            }
+                        }
+                        generated.push((
+                            i,
+                            format!("tile_{x}_{z} {parent} {key} 0 0 0 0 0 0 1 1 1 ffffff"),
+                        ));
+                    }
+                }
+                continue;
+            }
             if let ["lod", key, px, coarse] = fields.as_slice() {
                 // Alternatives are assets, not scene nodes. Keep a single flat chain per source.
                 meshes
@@ -168,7 +227,8 @@ impl Scene3D {
                 continue;
             }
             if let ["camera", name, x, y, z, pitch, yaw, fov] = fields.as_slice() {
-                if name.starts_with("__light_") || camera_id.is_some() || names.contains_key(name) {
+                if name.starts_with("__light_") || camera_id.is_some() || names.contains_key(*name)
+                {
                     return Err(err("expected one camera with a unique name"));
                 }
                 let (pitch, fov) = (number(pitch)?, number(fov)?);
@@ -244,7 +304,7 @@ impl Scene3D {
             }
             if let ["play", name, clip, rate, offset, mode, tail @ ..] = fields.as_slice() {
                 let id = *names
-                    .get(name)
+                    .get(*name)
                     .ok_or_else(|| err("play requires previous instance"))?;
                 let Some(Value::Str(key)) = tree.prop(id, "mesh_key") else {
                     return Err(err("play requires a mesh"));
@@ -286,7 +346,7 @@ impl Scene3D {
             }
             if let ["bend", name, joint, degrees, period, phase] = fields.as_slice() {
                 let id = *names
-                    .get(name)
+                    .get(*name)
                     .ok_or_else(|| err("bend requires previous instance"))?;
                 let Some(Value::Str(key)) = tree.prop(id, "mesh_key") else {
                     return Err(err("bend requires a mesh"));
@@ -310,7 +370,7 @@ impl Scene3D {
             }
             if let ["motion", name, yaw, lift, roll, period, phase] = fields.as_slice() {
                 let node = names
-                    .get(name)
+                    .get(*name)
                     .and_then(|id| nodes.get_mut(id))
                     .ok_or_else(|| err("motion requires a previously declared node"))?;
                 let motion = Motion {
@@ -416,7 +476,7 @@ impl Scene3D {
                     .map_err(|e| e.to_string())?;
             }
             tree.set_local3d(id, trs)?;
-            names.insert(name, id);
+            names.insert(name.to_owned(), id);
             nodes.insert(
                 id,
                 InstanceData {
@@ -498,7 +558,9 @@ impl Scene3D {
             }
             let material = draw.material;
             let response = material.surface;
-            for (index, Face(points, color, map, source, normals)) in asset.0.iter().enumerate() {
+            for (index, Face(points, color, map, source, normals, depth)) in
+                asset.0.iter().enumerate()
+            {
                 let response = if source.pbr.is_some() {
                     *source
                 } else {
@@ -525,7 +587,7 @@ impl Scene3D {
                         / 65025) as u8
                 });
                 let smooth = normals.map(|ns| studio::transform_normals(draw.world, ns));
-                let face = Face(xyz, tint, map.clone(), response, smooth);
+                let face = Face(xyz, tint, map.clone(), response, smooth, *depth);
                 if initial {
                     out.0.push(face);
                 } else {

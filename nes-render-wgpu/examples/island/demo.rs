@@ -182,6 +182,21 @@ pub fn run(
         }
         mode = args.next();
     }
+    let cascade_distance = if mode.as_deref() == Some("--csm") {
+        if !native {
+            return Err("--csm requires --wgpu".into());
+        }
+        let mut distance = 36f32;
+        mode = args.next();
+        if mode.as_deref() == Some("--shadow-distance") {
+            distance = args.next().ok_or("missing shadow distance")?.parse()?;
+            mode = args.next();
+        }
+        Some(distance)
+    } else {
+        None
+    };
+    let shadows = shadows || cascade_distance.is_some();
     use nes_render_wgpu::mesh3d::LightMode3D;
     let lighting = match mode.as_deref() {
         Some("--forward-plus" | "--all-lights") if !native => {
@@ -227,7 +242,39 @@ pub fn run(
     if mode.as_deref() == Some("--ev") {
         return Err("--ev must follow --hdr FILE".into());
     }
+    let mut cycle = None;
+    let sky = if mode.as_deref() == Some("--sky") {
+        if !native || environment || hdr.is_some() {
+            return Err("--sky requires --wgpu and replaces --hdr or --environment".into());
+        }
+        let hour: f32 = args.next().ok_or("missing start hour")?.parse()?;
+        if !(0.0..24.).contains(&hour) {
+            return Err("--sky expects a start hour in [0,24)".into());
+        }
+        mode = args.next();
+        if mode.as_deref() == Some("--day-seconds") {
+            let period: f32 = args.next().ok_or("missing day duration")?.parse()?;
+            if !period.is_finite() || period <= 0. {
+                return Err("expected a finite positive day duration".into());
+            }
+            cycle = Some(period);
+            mode = args.next();
+        }
+        Some(hour)
+    } else {
+        None
+    };
+    if mode.as_deref() == Some("--day-seconds") {
+        return Err("--day-seconds must follow --sky HOUR".into());
+    }
     let mut ssao = nes_render_wgpu::mesh3d::Ssao3D::default();
+    let msaa4 = mode.as_deref() == Some("--msaa4");
+    if msaa4 {
+        if !native {
+            return Err("--msaa4 requires --wgpu".into());
+        }
+        mode = args.next();
+    }
     let post = if mode.as_deref() == Some("--post") {
         if !native {
             return Err("--post requires --wgpu".into());
@@ -236,6 +283,11 @@ pub fn run(
         mode = args.next();
         loop {
             let slot = match mode.as_deref() {
+                Some("--fxaa") => {
+                    settings.fxaa = true;
+                    mode = args.next();
+                    continue;
+                }
                 Some("--exposure") => &mut settings.exposure,
                 Some("--bloom") => &mut settings.bloom,
                 Some("--threshold") => &mut settings.threshold,
@@ -255,10 +307,11 @@ pub fn run(
     } else {
         if matches!(
             mode.as_deref(),
-            Some("--bloom" | "--exposure" | "--threshold" | "--ssao" | "--ao-radius")
+            Some("--bloom" | "--exposure" | "--threshold" | "--ssao" | "--ao-radius" | "--fxaa")
         ) {
             return Err(
-                "--exposure, --bloom, --threshold, --ssao, --ao-radius require --post".into(),
+                "--exposure, --bloom, --threshold, --ssao, --ao-radius, --fxaa require --post"
+                    .into(),
             );
         }
         None
@@ -286,7 +339,9 @@ pub fn run(
             .args(["-c", include_str!("view.py")])
             .arg(std::env::current_exe()?)
             .args([W.to_string(), H.to_string()])
-            .arg(if hdr.is_some() {
+            .arg(if cascade_distance.is_some() {
+                "wgpu+csm"
+            } else if hdr.is_some() {
                 if shadows {
                     "wgpu+shadows+hdr"
                 } else {
@@ -303,11 +358,13 @@ pub fn run(
             } else {
                 "cpu"
             })
-            .arg(if animate.is_some() {
-                "animated"
-            } else {
-                "static"
-            })
+            .arg(
+                if animate.is_some() || cycle.is_some() || mesh.0.iter().any(|f| f.5.is_some()) {
+                    "animated"
+                } else {
+                    "static"
+                },
+            )
             .args(std::env::args().skip(1).take(std::env::args().len() - 2))
             .status()?;
         if !status.success() {
@@ -336,7 +393,7 @@ pub fn run(
         } else {
             environment.then(nes_render_wgpu::mesh3d::EnvironmentMap::studio)
         };
-        Some(nes_render_wgpu::mesh3d::MeshPass::with_ssao(
+        Some(nes_render_wgpu::mesh3d::MeshPass::with_effects(
             ctx,
             [W as u32, H as u32],
             &vertices,
@@ -353,7 +410,11 @@ pub fn run(
                 environment: environment.as_ref(),
                 post,
             },
-            ssao,
+            nes_render_wgpu::mesh3d::MeshEffects3D {
+                msaa4,
+                ssao,
+                cascade_distance,
+            },
         )?)
     } else {
         None
@@ -390,9 +451,15 @@ pub fn run(
                 previous = Some(seconds);
             }
             if let Some(pass) = &mut gpu {
-                img.rgba = pass
-                    .draw_lit(cam.rows(W as f32 / H as f32, lights.0), &lights.1)?
-                    .rgba;
+                pass.set_water_time(seconds)?;
+                let rows = cam.rows(W as f32 / H as f32, lights.0);
+                img.rgba = if let Some(start) = sky {
+                    let hour = start + cycle.map_or(0., |period| (seconds % period) / period * 24.);
+                    pass.draw_sky(rows, &lights.1, hour)?
+                } else {
+                    pass.draw_lit(rows, &lights.1)?
+                }
+                .rgba;
             } else {
                 img.render(&mesh.0, cam, lights.clone());
             }

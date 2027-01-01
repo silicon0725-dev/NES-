@@ -1,7 +1,7 @@
 @group(0) @binding(0) var albedo: texture_2d<f32>;
 @group(0) @binding(1) var nearest: sampler;
 
-@group(1) @binding(0) var<uniform> frame: array<vec4f,12>;
+@group(1) @binding(0) var<uniform> frame: array<vec4f,24>;
 struct Model { @location(3) x:vec4f, @location(4) y:vec4f, @location(5) z:vec4f }
 fn world(m:Model,p:vec4f)->vec4f {return vec4f(dot(m.x,p),dot(m.y,p),dot(m.z,p),1.);}
 fn world_normal(m:Model,n:vec3f)->vec3f {
@@ -21,7 +21,8 @@ fn light_space(p: vec3f, sun: vec3f) -> vec3f {
 }
 
 struct ShadowOut { @builtin(position) position: vec4f, @location(0) mapping: vec4f }
-@vertex fn vs_shadow(@location(0) pos: vec4f, model:Model, @location(7) mapping: vec4f) -> ShadowOut {
+@vertex fn vs_shadow(@location(0) pos: vec4f, model:Model, @location(7) mapping: vec4f, @location(2) color:vec4f) -> ShadowOut {
+    if color.w < -65536. {return ShadowOut(vec4f(0.,0.,-1.,1.),mapping);}
     return ShadowOut(vec4f(light_space(world(model,pos).xyz,frame[3].xyz),1.),mapping);
 }
 
@@ -51,7 +52,15 @@ struct Out {
     let ambient=frame[4]; let sunlight=frame[5];
     let p0=frame[6]; let c0=frame[7]; let a0=frame[8];
     let p1=frame[9]; let c1=frame[10]; let a1=frame[11];
-    let pos=world(model,local);
+    var pos=world(model,local);
+    var normal_in=normal.xyz;
+    var uv=mapping;
+    if color.w < -65536. {
+        let wave=waves(local.xz,frame[23].w,normal.w);
+        pos=world(model,vec4f(local.xyz+wave.delta,1.));
+        normal_in=normalize(cross(wave.dz,wave.dx));
+        uv=vec4f(frame[23].w,normal.w,0.,0.);
+    }
     let env = vec4f(ambient.w,sunlight.w,a0.w,a1.w);
     // Full-screen triangle at the far end of the depth range.
     if id < 3u {
@@ -64,7 +73,8 @@ struct Out {
         sky_out.direct_rgb.w = env.y;
         sky_out.axis0.w = env.z;
         sky_out.axis1.w = env.w;
-        if env.z > 0. {
+        if env.z != 0. {
+            sky_out.sun_emission = vec4f(light.xyz,0.);
             // Interpolate unnormalized camera rays across the full-screen triangle.
             sky_out.mapping.z = -1.;
             sky_out.world = forward.xyz + xy.x*right.xyz/dot(right.xyz,right.xyz)
@@ -77,7 +87,7 @@ struct Out {
     let clip = vec4f(dot(pos,right), dot(pos,up), distance - light.w, distance);
     // Pack response in the spare normal/color lanes; position.w stays homogeneous.
     let unlit = color.w > 0.5;
-    let n = select(world_normal(model,normal.xyz), vec3f(0.), unlit);
+    let n = select(world_normal(model,normal_in), vec3f(0.), unlit);
     let fill = select(ambient.rgb, vec3f(1.), unlit) + vec3f(normal.w);
     let direct = max(0.,dot(n,light.xyz));
     // Orthogonal view rows include projection scale. Undo it to recover the eye.
@@ -87,7 +97,7 @@ struct Out {
             - up.xyz * (up.w / dot(up.xyz,up.xyz))
             - forward.xyz * (forward.w / dot(forward.xyz,forward.xyz));
     }
-    return Out(clip, color.rgb, mapping,vec4f(light_space(pos.xyz,light.xyz),direct),
+    return Out(clip, color.rgb, uv,vec4f(light_space(pos.xyz,light.xyz),direct),
         pos.xyz, n, vec4f(select(sunlight.rgb * direct,sunlight.rgb,color.w<0.),env.y),
         vec4f(select(fill,ambient.rgb,color.w<0.),env.x), p0,c0,a0,p1,c1,a1,
         vec4f(eye,color.w),vec4f(light.xyz,normal.w));
@@ -281,7 +291,9 @@ fn coverage(p:vec2i, flags:u32, alpha:f32, front:bool) -> f32 {
 struct Shading { @location(0) color:vec4f, @location(1) indirect:vec4f }
 fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
     let env=vec4f(in.ambient.w,in.direct_rgb.w,in.axis0.w,in.axis1.w);
+    if in.mapping.z < 0. && env.z < 0. { return Shading(display_color(day_sky(normalize(in.world),in.sun_emission.xyz,true)),vec4f(0.)); }
     if in.mapping.z < 0. { return Shading(display_color(environment(env,normalize(in.world),0)),vec4f(0.)); }
+    if in.eye_mode.w < -65536. {return lake_surface(in,env,visibility);}
     var b: Brdf;
     var opacity=1.;
     if in.eye_mode.w < 0. {
@@ -313,6 +325,13 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
         b = Brdf(base, n, normalize(in.eye_mode.xyz-in.world),metal,rough*rough*rough*rough);
         let direct = reflectance(b,in.sun_emission.xyz)*in.direct_rgb.rgb*visibility;
         let local = accumulate(in,b,vec3f(0.));
+        if env.z < 0. {
+            let spec = day_sky(reflect(-b.v,n),in.sun_emission.xyz,false);
+            let fill = in.ambient.rgb;
+            let fresnel = mix(vec3f(0.04),base,metal);
+            let ibl = (base*(1.-metal)*fill + fresnel*mix(spec,fill,rough*rough))*ao;
+            return Shading(vec4f(display_color(direct+local+ibl+emissive+base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
+        }
         if env.z > 0. {
             let ibl = image_light(env,b,rough)*ao;
             return Shading(vec4f(display_color(direct + local + ibl + emissive + base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));

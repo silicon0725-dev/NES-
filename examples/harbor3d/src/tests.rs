@@ -348,6 +348,7 @@ fn alpha_layers_follow_depth_and_partial_updates() {
         }
         for [x, y] in xy {
             vertices.push(Vertex3D {
+                water_depth: None,
                 position: [x * z, y * z, z],
                 normal: [0., 0., 1.],
                 color,
@@ -483,6 +484,7 @@ fn ssao_preserves_direct_emission_and_clears_disocclusion() {
             [-1., 1.],
         ]
         .map(|[x, y]| Vertex3D {
+            water_depth: None,
             position: [x * half, y * half, z],
             normal: [0., 0., -1.],
             color: [0.8; 3],
@@ -561,6 +563,7 @@ fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
     ];
     let triangle = |emission| {
         [[-0.22, -0.25, 1.], [0.22, -0.25, 1.], [0., 0.25, 1.]].map(|position| Vertex3D {
+            water_depth: None,
             position,
             normal: [0., 0., 1.],
             color: [1., 0., 0.],
@@ -571,7 +574,7 @@ fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
             },
         })
     };
-    let make = |bloom, threshold| {
+    let make = |bloom, threshold, fxaa| {
         MeshPass::with_options(
             &ctx,
             [97, 65],
@@ -583,14 +586,15 @@ fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
                     exposure: -3.,
                     bloom,
                     threshold,
+                    fxaa,
                 }),
                 ..Default::default()
             },
         )
         .unwrap()
     };
-    let mut plain = make(0., 1.);
-    let mut with = make(1., 1.);
+    let mut plain = make(0., 1., false);
+    let mut with = make(1., 1., false);
     let baseline = plain.draw(rows).unwrap().rgba;
     let bright = with.draw(rows).unwrap().rgba;
     let center = (32 * 97 + 48) * 4;
@@ -602,7 +606,30 @@ fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
         bright[nearby + 1..nearby + 4],
         baseline[nearby + 1..nearby + 4]
     );
-    assert_eq!(make(1., 9.).draw(rows).unwrap().rgba, baseline);
+    assert_eq!(make(1., 9., false).draw(rows).unwrap().rgba, baseline);
+    // On an odd-sized target the AA pass must only change pixels on edges.
+    let mut aa = make(0., 1., true);
+    let filtered = aa.draw(rows).unwrap().rgba;
+    let mut changed = 0;
+    assert_eq!(filtered.len(), 97 * 65 * 4);
+    for i in 0..97 * 65 {
+        let pixel = i * 4..i * 4 + 4;
+        let src = &baseline[pixel.clone()];
+        let dst = &filtered[pixel];
+        if src == dst {
+            continue;
+        }
+        changed += 1;
+        let x = i % 97;
+        let y = i / 97;
+        assert!(x > 0 && x < 96 && y > 0 && y < 64);
+        let samples = [i, i - 1, i + 1, i - 97, i + 97].map(|j| baseline[j * 4]);
+        assert!(dst[0] > *samples.iter().min().unwrap() && dst[0] < *samples.iter().max().unwrap());
+        assert_eq!(dst[3], 255);
+    }
+    assert!(changed > 10);
+    assert_eq!(aa.draw(rows).unwrap().rgba, filtered);
+    assert_eq!(ctx.errors_len(), 0);
     for pass in [&mut plain, &mut with] {
         pass.update_triangles(0, &triangle(0.)).unwrap();
     }
@@ -632,6 +659,7 @@ fn negative_uv_address_modes_and_bilinear_weights() {
         let x = i as f32 * 0.5 - 0.75;
         for position in [[x - 0.24, -0.8, 1.], [x + 0.24, -0.8, 1.], [x, 0.8, 1.]] {
             vertices.push(Vertex3D {
+                water_depth: None,
                 position,
                 normal: [0., 0., 1.],
                 color: [1.; 3],
@@ -813,6 +841,16 @@ fn environment_lights_a_metal_without_direct_lights_and_tracks_view() {
     let center = 4 * (48 * 96 + 48);
     assert_eq!(&baseline[center..center + 3], &[0, 0, 0]);
     assert!(smooth[center] > 50);
+    // A procedural draw overrides the atlas only for that frame, including metal reflections.
+    let noon = env.draw_sky(rows, &frame.lighting, 12.).unwrap().rgba;
+    let night = env.draw_sky(rows, &frame.lighting, 0.).unwrap().rgba;
+    assert!(noon[2] > night[2]);
+    assert!(noon[center] > night[center]);
+    assert_eq!(
+        night,
+        env.draw_sky(rows, &frame.lighting, 24.).unwrap().rgba
+    );
+    assert_eq!(smooth, env.draw_lit(rows, &frame.lighting).unwrap().rgba);
     for v in &mut verts {
         v.surface.pbr = Some([1., 0.95]);
     }
@@ -832,6 +870,65 @@ fn environment_lights_a_metal_without_direct_lights_and_tracks_view() {
         .unwrap()
         .rgba;
     assert_ne!(&rough[..4], &rotated[..4]);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+fn terrain_registers_rigid_lods_and_rejects_invalid_inputs() {
+    let scene = Scene3D::parse(
+        "land root - 0 1 0 0 0 0 1 1 1 ffffff\nterrain land alpine.png 32 11 200 126",
+        &assets(),
+    )
+    .unwrap();
+    let frame = scene.frame(0.).unwrap();
+    assert_eq!(frame.draws.len(), 64);
+    assert!(frame.draws.iter().all(|d| d.world[3][1] == 1.));
+    let (_, batches) = scene.rigid_batches(&frame, true).unwrap();
+    assert!(batches.iter().all(|b| b.triangles == 512
+        && b.lods.len() == 2
+        && b.lods[0].triangles == 216
+        && b.lods[1].triangles == 104));
+    for desc in [
+        "root alpine.png 32 11 100 126",
+        "root alpine.png 0 11 200 126",
+        "bad alpine.png 32 11 200 126",
+        "root hull.jpg 32 11 200 126",
+        "root canvas.png 32 11 200 126",
+        "root alpine.png 32 11 200 126 water 12",
+        "root alpine.png 32 11 200 126 water 0",
+        "root alpine.png 32 11 200 126 water NaN",
+    ] {
+        assert!(Scene3D::parse(&format!("terrain {desc}"), &assets()).is_err());
+    }
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn water_replays_with_fixed_sky_and_no_mesh_uploads() {
+    use nes_render_wgpu::mesh3d::MeshPass;
+    let scene = Scene3D::parse(
+        "terrain root alpine.png 32 11 200 126 water 1.95",
+        &assets(),
+    )
+    .unwrap();
+    let frame = scene.frame(0.).unwrap();
+    let mesh = scene.build(&frame).unwrap();
+    let vertices: Vec<_> = mesh
+        .0
+        .iter()
+        .filter(|f| f.5.is_some())
+        .flat_map(Face::vertices)
+        .collect();
+    assert!(!vertices.is_empty() && vertices.len() < 128 * 128 * 6);
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let mut pass = MeshPass::configured(&ctx, 96, 96, &vertices, &[], true).unwrap();
+    let rows = demo::camera(0.08, 0.33, 6.6).rows(1., lights(&frame).0);
+    assert!(pass.set_water_time(f32::NAN).is_err());
+    let mut draw = |t| {
+        pass.set_water_time(t).unwrap();
+        pass.draw_sky(rows, &frame.lighting, 16.8).unwrap().rgba
+    };
+    let start = draw(0.);
+    assert_ne!(start, draw(0.25));
+    assert_eq!(start, draw(12.));
     assert_eq!(ctx.errors_len(), 0);
 }
 fn assets() -> PathBuf {
@@ -1020,6 +1117,200 @@ fn textured_faces_require_valid_coordinates() {
 
 #[test]
 #[ignore = "requires wgpu-native and an adapter"]
+fn msaa4_resolves_coverage_without_post() {
+    use nes_render_wgpu::mesh3d::{MeshEffects3D, MeshPass, SurfaceResponse, Vertex3D};
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., 1., 0.1],
+    ];
+    let triangle = [[-0.7, -0.6, 1.], [0.7, -0.6, 1.], [0., 0.6, 1.]].map(|position| Vertex3D {
+        water_depth: None,
+        position,
+        normal: [0., 0., 1.],
+        color: [1., 0., 0.],
+        surface: SurfaceResponse {
+            unlit: true,
+            ..Default::default()
+        },
+    });
+    let make = |msaa4| {
+        MeshPass::with_effects(
+            &ctx,
+            [97, 65],
+            &triangle,
+            &[],
+            &[],
+            Default::default(),
+            MeshEffects3D {
+                msaa4,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let plain = make(false).draw(rows).unwrap().rgba;
+    let mut pass = make(true);
+    let image = pass.draw(rows).unwrap().rgba;
+    let mut levels = [0; 5];
+    for i in 0..97 * 65 {
+        let r = image[i * 4];
+        // The default sky is a vertical gradient, not a black clear color.
+        let sky = plain[(i / 97) * 97 * 4];
+        assert!(sky < 100 && (plain[i * 4] == sky || plain[i * 4] == 255));
+        let k = (0..=4usize)
+            .find(|&k| {
+                let value = (usize::from(sky) * (4 - k) + k * 255 + 2) / 4;
+                r.abs_diff(value as u8) <= 1
+            })
+            .unwrap_or_else(|| panic!("unexpected red {r} over sky {sky} at {i}"));
+        levels[k] += 1;
+        assert_eq!(image[i * 4 + 3], 255);
+    }
+    assert!(levels.iter().all(|&n| n > 0), "coverage levels {levels:?}");
+    assert_eq!(pass.draw(rows).unwrap().rgba, image);
+    assert_eq!(ctx.errors_len(), 0);
+}
+
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn cascades_follow_camera_and_match_indirect_draws() {
+    use nes_render_wgpu::mesh3d::{LightMode3D, MeshEffects3D, MeshOptions3D, MeshPass, Ssao3D};
+    let scene = Scene3D::load(&assets().join("arcade.scene")).unwrap();
+    let f = scene.frame(0.).unwrap();
+    let (mesh, batches) = scene.rigid_batches(&f, true).unwrap();
+    let v: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+    let maps: Vec<_> = mesh.0.iter().map(|f| f.2.clone()).collect();
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let make = || {
+        MeshPass::with_effects(
+            &ctx,
+            [160, 120],
+            &v,
+            &maps,
+            &batches,
+            MeshOptions3D {
+                lighting: LightMode3D::Clustered { measure: false },
+                post: Some(Default::default()),
+                ..Default::default()
+            },
+            MeshEffects3D {
+                cascade_distance: Some(36.),
+                msaa4: true,
+                ssao: Ssao3D {
+                    strength: 1.,
+                    radius: 0.8,
+                },
+            },
+        )
+        .unwrap()
+    };
+    let (mut cpu, mut gpu) = (make(), make());
+    gpu.enable_gpu_culling(true).unwrap();
+    assert!(gpu.render_graph().to_string().contains("CSM×3"));
+    assert!(gpu
+        .render_graph()
+        .to_string()
+        .lines()
+        .any(|s| s.contains("ApplyAo:") && s.contains("MSAA×4 resolve")));
+    let raster::Lights(sun, light) = lights(&f);
+    let rows = camera(f.camera.unwrap()).rows(4. / 3., sun);
+    let mut original = None;
+    for shift in [0., -9., -150., 0.] {
+        let mut view = rows;
+        view[2][3] += shift;
+        let a = cpu.draw_lit(view, &light).unwrap();
+        let b = gpu.draw_lit(view, &light).unwrap();
+        let (c, g) = (cpu.draw_stats(), gpu.draw_stats());
+        assert_eq!(c.casters_per_map, g.casters_per_map);
+        assert_eq!(c.shadow_triangles, g.shadow_triangles);
+        assert_eq!(g.shadow_instances, g.casters_per_map.iter().sum::<usize>());
+        assert!(a.rgba == b.rgba, "camera offset {shift}");
+        if shift == 0. {
+            let [n, m, f] = g.casters_per_map;
+            assert!(n > 0 && n < m && m < f && f <= g.instances);
+            if let Some(prev) = original {
+                assert!(prev == a.rgba);
+            }
+            original = Some(a.rgba);
+        } else if shift == -150. {
+            assert_eq!(g.casters_per_map, [0; 3]);
+        }
+    }
+    assert_eq!(ctx.errors_len(), 0);
+}
+
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
+fn cascades_keep_contact_across_splits_and_fade_out() {
+    use nes_render_wgpu::mesh3d::{Lighting, MeshEffects3D, MeshPass, Vertex3D};
+    // A blocker one unit nearer the eye casts a shadow at x=-0.75 on a
+    // white receiver. Both are outside the legacy box. Move only the camera.
+    let plane = |size: f32, z: f32| {
+        [
+            [-1., -1.],
+            [1., -1.],
+            [1., 1.],
+            [-1., -1.],
+            [1., 1.],
+            [-1., 1.],
+        ]
+        .map(|[x, y]| Vertex3D {
+            water_depth: None,
+            position: [x * size, y * size, z],
+            normal: [0., 0., 1.],
+            color: [1.; 3],
+            surface: Default::default(),
+        })
+    };
+    let vertices = [plane(3., -15.), plane(0.31, -14.)].concat();
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let mut pass = MeshPass::with_effects(
+        &ctx,
+        [256, 128],
+        &vertices,
+        &[],
+        &[],
+        Default::default(),
+        MeshEffects3D {
+            cascade_distance: Some(24.),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lighting = Lighting {
+        sunlight: [1.; 3],
+        ambient: [0.1; 3],
+        ..Default::default()
+    };
+    let mut sample = |d: f32| {
+        let view = [
+            [1., 0., 0., 0.],
+            [0., 2., 0., 0.],
+            [0., 0., -1., d - 15.],
+            [0.6, 0., 0.8, 0.1],
+        ];
+        let image = pass.draw_lit(view, &lighting).unwrap();
+        let pixel = |x: f32| image.rgba[4 * (64 * 256 + (128. * (1. + x / d)) as usize)];
+        assert!(pixel(0.75) > 215);
+        (pixel(-0.75), pass.draw_stats().cascade_splits)
+    };
+    let (first, [a, b, end]) = sample(3.);
+    assert!(first < 35);
+    for d in [a - 0.1, a, a + 0.1, b - 0.1, b, b + 0.1, 21.] {
+        assert!(sample(d).0 < 35, "missing shadow at {d}");
+    }
+    let half = sample(end - (end - b) * 0.06).0;
+    assert!((115..140).contains(&half), "half fade {half}");
+    assert!(sample(end + 1.).0 > 215);
+    assert_eq!(sample(3.).0, first);
+    assert_eq!(ctx.errors_len(), 0);
+}
+
+#[test]
+#[ignore = "requires wgpu-native and an adapter"]
 fn shadow_pass_darkens_receivers_and_tracks_motion() {
     let scene = Scene3D::load(&assets().join("harbor.scene")).unwrap();
     let mut mesh = scene.extract().unwrap();
@@ -1116,6 +1407,7 @@ fn clustered_lights_match_exhaustive_across_words_depth_and_frames() {
     for z in [8., 2.] {
         for [x, y] in [[-1., -1.], [3., -1.], [-1., 3.]] {
             vertices.push(Vertex3D {
+                water_depth: None,
                 position: [x * z, y * z, z],
                 normal: [0., 0., -1.],
                 color: [1.; 3],

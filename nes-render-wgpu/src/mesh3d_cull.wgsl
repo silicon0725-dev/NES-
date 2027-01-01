@@ -6,12 +6,12 @@ struct Chunk {
     span: vec4u,
     // First output for each camera LOD and for the shadow pass.
     bases: vec4u,
-    // Viewport dimensions, relative hysteresis, shadow enabled.
+    // Viewport dimensions, relative hysteresis, shadow map count.
     params: vec4f,
-    // Coarse thresholds, batch index, unused.
+    // Coarse thresholds, batch index, instance count.
     lod: vec4f,
 }
-@group(0) @binding(0) var<uniform> frame: array<vec4f,12>;
+@group(0) @binding(0) var<uniform> frame: array<vec4f,24>;
 @group(0) @binding(1) var<storage,read> source: array<Model>;
 @group(0) @binding(2) var<storage,read> jobs: array<Chunk>;
 // x: one-based rank in selected LOD, y: one-based caster rank; zero means culled.
@@ -33,7 +33,16 @@ fn visible(c:vec3f,e:vec3f)->bool {
         inside(z+frame[0],c,e) && inside(z-frame[0],c,e) &&
         inside(z+frame[1],c,e) && inside(z-frame[1],c,e);
 }
-fn casts(c:vec3f,e:vec3f)->bool {
+fn casts(c:vec3f,e:vec3f,layer:u32)->bool {
+    if frame[12].z>0. {
+        for(var j=0u;j<3u;j++) {
+            let p=frame[14u+layer*3u+j];
+            let r=1.+dot(abs(p.xyz),e);
+            let scale=abs(p.w)+dot(abs(p.xyz*c),vec3f(1.));
+            if abs(dot(p.xyz,c)+p.w)>r+1e-5*(1.+scale+r) {return false;}
+        }
+        return true;
+    }
     let sun=frame[3].xyz;
     let axis=select(vec3f(0,1,0),vec3f(0,0,1),abs(sun.y)>0.98);
     let right=normalize(cross(axis,sun));
@@ -62,16 +71,17 @@ var<workgroup> scan: array<vec4u,64>;
 @compute @workgroup_size(64)
 fn classify(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
     let job=jobs[group.x]; let i=job.span.x+lane;
+    let row=i+group.y*arrayLength(&source);
     var flags=vec4u(0); var level=0u; var history=0u;
     if i<job.span.y {
         let m=source[i]; let p=job.center;
         let c=vec3f(dot(m.x,p),dot(m.y,p),dot(m.z,p));
         let e=vec3f(dot(abs(m.x),job.extent),dot(abs(m.y),job.extent),dot(abs(m.z),job.extent));
-        history=ranks[i].w;
-        if visible(c,e) {
+        history=ranks[row].w;
+        if group.y==0u && visible(c,e) {
             level=detail(c,e,job,history); history=level+1u; flags[level]=1u;
         }
-        if job.params.w>0. && casts(c,e) { flags.w=1u; }
+        if job.params.w>0. && casts(c,e,group.y) { flags.w=1u; }
     }
     scan[lane]=flags;
     workgroupBarrier();
@@ -83,9 +93,9 @@ fn classify(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) 
         workgroupBarrier();
     }
     if i<job.span.y {
-        ranks[i]=vec4u(flags[level]*scan[lane][level],flags.w*scan[lane].w,level,history);
+        ranks[row]=vec4u(flags[level]*scan[lane][level],flags.w*scan[lane].w,level,history);
     }
-    if lane==63u {offsets[group.x]=scan[lane];}
+    if lane==63u {offsets[group.x+group.y*arrayLength(&jobs)]=scan[lane];}
 }
 // One lane per batch scans only its chunk totals, resetting empty draws as well.
 @compute @workgroup_size(64)
@@ -93,18 +103,23 @@ fn prefix(@builtin(global_invocation_id) id:vec3u) {
     if id.x>=arrayLength(&jobs) {return;}
     let job=jobs[id.x];
     if id.x!=job.span.z {return;}
+    let start=id.y*arrayLength(&jobs);
     var counts=vec4u(0);
     for(var i=job.span.z;i<job.span.w;i++) {
-        let n=offsets[i]; offsets[i]=counts; counts+=n;
+        let n=offsets[start+i]; offsets[start+i]=counts; counts+=n;
     }
-    let first=u32(job.lod.z)*4u;
-    for(var j=0u;j<4u;j++) {commands[first+j].y=counts[j];}
+    let first=u32(job.lod.z)*(3u+max(1u,u32(job.params.w)));
+    if id.y==0u {
+        for(var j=0u;j<3u;j++) {commands[first+j].y=counts[j];}
+    }
+    commands[first+3u+id.y].y=counts.w;
 }
 @compute @workgroup_size(64)
 fn scatter(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
     let job=jobs[group.x]; let i=job.span.x+lane;
     if i>=job.span.y {return;}
-    let base=job.bases+offsets[group.x]; let rank=ranks[i];
+    let base=job.bases+offsets[group.x+group.y*arrayLength(&jobs)];
+    let rank=ranks[i+group.y*arrayLength(&source)];
     if rank.x>0u {compact[base[rank.z]+rank.x-1u]=source[i];}
-    if rank.y>0u {compact[base.w+rank.y-1u]=source[i];}
+    if rank.y>0u {compact[base.w+group.y*u32(job.lod.w)+rank.y-1u]=source[i];}
 }

@@ -41,7 +41,11 @@ pub struct DrawStats3D {
     pub draws: usize,
     /// Camera triangles submitted before rasterization.
     pub triangles: usize,
-    /// Instances intersecting the directional light volume, including off-screen casters.
+    /// Far ends of the three CSM slices, zero for fixed/off.
+    pub cascade_splits: [f32; 3],
+    /// Caster counts per shadow map. Fixed mode uses slot zero.
+    pub casters_per_map: [usize; 3],
+    /// Total caster submissions, counting overlapping instances once per map.
     pub shadow_instances: usize,
     /// Submitted shadow triangles (full detail).
     pub shadow_triangles: usize,
@@ -49,21 +53,6 @@ pub struct DrawStats3D {
     pub shadow_draws: usize,
 }
 const ID: JointMatrix = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.; 3]];
-// Match light_space in mesh3d.wgsl: ±6 laterally and ±10 along the sun.
-fn light_box([x, y, z, _]: [f32; 4]) -> [[f32; 4]; 3] {
-    let [a, b, c] = if y.abs() > 0.98 {
-        [-y, x, 0.]
-    } else {
-        [z, 0., -x]
-    };
-    let length = (a * a + b * b + c * c).sqrt();
-    let (a, b, c) = (a / length, b / length, c / length);
-    [
-        [a, b, c, 6.],
-        [y * c - z * b, z * a - x * c, x * b - y * a, 6.],
-        [x, y, z, 10.],
-    ]
-}
 fn choose_lod(px: f32, levels: &[Level], previous: u8, band: f32) -> usize {
     levels
         .iter()
@@ -95,6 +84,11 @@ impl Bounds {
                 hi[j] = hi[j].max(p.position[j]);
             }
         }
+        // Local Gerstner displacement is bounded by the sum of amplitudes (0.055).
+        if v.iter().any(|p| p.water_depth.is_some()) {
+            lo = lo.map(|x| x - 0.06);
+            hi = hi.map(|x| x + 0.06);
+        }
         Self {
             center: std::array::from_fn(|j| (hi[j] + lo[j]) * 0.5),
             extent: std::array::from_fn(|j| (hi[j] - lo[j]) * 0.5),
@@ -118,9 +112,9 @@ impl Bounds {
     }
     fn casts(&self, axes: [[f32; 4]; 3]) -> bool {
         axes.iter().all(|p| {
-            let mut d = 0.;
-            let mut radius = p[3];
-            let mut scale = 0.;
+            let mut d = p[3];
+            let mut radius = 1.;
+            let mut scale = p[3].abs();
             for (i, k) in p[..3].iter().enumerate() {
                 let a = k * self.center[i];
                 d += a;
@@ -196,8 +190,8 @@ struct Batch {
     base: u32,
     items: Vec<(MatrixRows, Bounds)>,
     history: Vec<u8>,
-    shadow_base: u32,
-    casters: Vec<MatrixRows>,
+    shadow_base: [u32; 3],
+    casters: [Vec<MatrixRows>; 3],
 }
 enum Visibility {
     Cpu(Handle),
@@ -206,6 +200,7 @@ enum Visibility {
 pub(super) struct Instances {
     size: [u32; 2],
     band: f32,
+    layers: usize,
     visibility: Visibility,
     batches: Vec<Batch>,
     scratch: Vec<[[f32; 4]; 3]>,
@@ -218,6 +213,7 @@ impl Instances {
         v: &[Vertex3D],
         input: &[InstanceBatch3D],
         size: [u32; 2],
+        layers: usize,
     ) -> Result<Self, BackendError> {
         let mut cursor = 0;
         let mut count = 0;
@@ -278,8 +274,8 @@ impl Instances {
                 base: count as u32 + 1,
                 items,
                 history: vec![0; b.worlds.len()],
-                shadow_base: 0,
-                casters: Vec::new(),
+                shadow_base: [0; 3],
+                casters: Default::default(),
             });
             count += b.worlds.len();
         }
@@ -290,7 +286,7 @@ impl Instances {
         }
         let desc = ffi::BufferDescriptor {
             usage: ffi::WGPU_BUFFER_USAGE_VERTEX | ffi::WGPU_BUFFER_USAGE_COPY_DST,
-            size: (1 + 2 * count) as u64 * 48,
+            size: (1 + (1 + layers) * count) as u64 * 48,
             ..Default::default()
         };
         let buffer = Handle::new(
@@ -301,6 +297,7 @@ impl Instances {
         Ok(Self {
             visibility: Visibility::Cpu(buffer),
             band: 0.,
+            layers,
             size,
             batches,
             scratch: Vec::new(),
@@ -315,11 +312,14 @@ impl Instances {
     pub(super) fn active(&self) -> bool {
         !self.batches.is_empty()
     }
+    pub(super) fn set_splits(&mut self, splits: [f32; 3]) {
+        self.stats.cascade_splits = splits;
+    }
     pub(super) fn prepare(
         &mut self,
         ctx: &GpuContext,
         rows: [[f32; 4]; 4],
-        shadow: bool,
+        planes: &[csm::Projection],
         q: &DrawQueues,
         encoder: Raw,
     ) -> Result<(), BackendError> {
@@ -329,6 +329,7 @@ impl Instances {
         stats.triangles = 0;
         stats.lod_counts = [0; 3];
         stats.shadow_draws = 0;
+        stats.casters_per_map = [0; 3];
         stats.shadow_instances = 0;
         stats.shadow_triangles = 0;
         let buffer = match &mut self.visibility {
@@ -338,7 +339,7 @@ impl Instances {
         self.scratch.clear();
         self.scratch.push(rows_of(ID));
         stats.counts_available = true;
-        let axes = light_box(rows[3]);
+        debug_assert_eq!(self.layers, planes.len());
         for b in &mut self.batches {
             for l in &mut b.levels {
                 l.visible.clear()
@@ -346,10 +347,14 @@ impl Instances {
             self.scratch
                 .resize(b.base as usize + b.items.len(), rows_of(ID));
             let mut back = self.scratch.len();
-            b.casters.clear();
+            for casters in &mut b.casters {
+                casters.clear();
+            }
             for ((m, bounds), history) in b.items.iter().zip(&mut b.history) {
-                if shadow && bounds.casts(axes) {
-                    b.casters.push(*m);
+                for (list, &axes) in b.casters.iter_mut().zip(planes) {
+                    if bounds.casts(axes) {
+                        list.push(*m);
+                    }
                 }
                 if bounds.visible(rows) {
                     let level = if b.levels.len() == 1 {
@@ -380,17 +385,20 @@ impl Instances {
         for b in &mut self.batches {
             // Reuse the camera permutation (including the hidden suffix) if every
             // instance casts. Otherwise append just the light-visible transforms.
-            let n = b.casters.len();
-            b.shadow_base = if n == b.items.len() {
-                b.base
-            } else {
-                let start = self.scratch.len() as u32;
-                self.scratch.extend_from_slice(&b.casters);
-                start
-            };
-            stats.shadow_instances += n;
-            stats.shadow_triangles += n * (b.levels[0].len / 3) as usize;
-            stats.shadow_draws += usize::from(n > 0);
+            for (i, casters) in b.casters[..self.layers].iter().enumerate() {
+                let n = casters.len();
+                b.shadow_base[i] = if n == b.items.len() {
+                    b.base
+                } else {
+                    let start = self.scratch.len() as u32;
+                    self.scratch.extend_from_slice(casters);
+                    start
+                };
+                stats.shadow_instances += n;
+                stats.shadow_triangles += n * (b.levels[0].len / 3) as usize;
+                stats.shadow_draws += usize::from(n > 0);
+                stats.casters_per_map[i] += n;
+            }
         }
         if self.batches.is_empty() {
             stats.draws = if q.transparent.is_empty() {
@@ -400,9 +408,13 @@ impl Instances {
             };
             stats.triangles = (stats.geometry_bytes / 192) as usize;
         }
-        if shadow && self.batches.is_empty() {
-            stats.shadow_draws = q.solid.len();
-            stats.shadow_triangles = q.solid.iter().map(|r| (r.end - r.start) as usize / 3).sum();
+        if self.layers > 0 && self.batches.is_empty() {
+            stats.shadow_draws = self.layers * q.solid.len();
+            stats.shadow_triangles = self.layers
+                * q.solid
+                    .iter()
+                    .map(|r| (r.end - r.start) as usize / 3)
+                    .sum::<usize>();
         }
         stats.instance_bytes = 0;
         // Coalesce changed rows into one bounded write. Unchanged prefix/suffix
@@ -455,22 +467,22 @@ impl Instances {
             );
         }
     }
-    pub(super) fn draw(&self, ctx: &GpuContext, p: Raw, shadow: bool) {
+    pub(super) fn draw(&self, ctx: &GpuContext, p: Raw, layer: Option<usize>) {
         if let Visibility::Compute(gpu) = &self.visibility {
-            return gpu.draw(ctx, p, shadow);
+            return gpu.draw(ctx, p, layer);
         }
         for b in &self.batches {
-            let mut base = if shadow { b.shadow_base } else { b.base };
+            let mut base = layer.map_or(b.base, |i| b.shadow_base[i]);
             for l in &b.levels {
-                let n = if shadow {
-                    b.casters.len() as u32
+                let n = if let Some(i) = layer {
+                    b.casters[i].len() as u32
                 } else {
                     l.visible.len() as u32
                 };
                 if n > 0 {
                     unsafe { (ctx.api().render_pass_encoder_draw)(p, l.len, n, l.start, base) }
                 }
-                if shadow {
+                if layer.is_some() {
                     break;
                 }
                 base += n;
@@ -480,7 +492,7 @@ impl Instances {
 }
 #[test]
 fn light_volume_and_hysteresis() {
-    let axes = light_box([0., 1., 0., 0.1]);
+    let axes = csm::fixed([0., 1., 0., 0.1]);
     let b = |center| {
         Bounds {
             center,
@@ -550,7 +562,7 @@ impl MeshPass<'_> {
                 "enable compute once before drawing rigid batches".into(),
             ));
         }
-        let graph = graph::Graph::build(
+        let mut graph = graph::Graph::build(
             true,
             self.shadow.is_some(),
             self.blend.is_some(),
@@ -562,9 +574,12 @@ impl MeshPass<'_> {
             self.ctx,
             s,
             &self.frame,
-            self.shadow.is_some(),
             measure,
         )?));
+        graph.shadow_maps = s.layers;
+        if self.msaa.is_some() {
+            graph.enable_msaa();
+        }
         self.graph = graph;
         Ok(())
     }

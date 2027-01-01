@@ -18,6 +18,7 @@ pub(super) enum Pass {
     BlurX,
     BlurY,
     ToneMap,
+    Fxaa,
     Readback,
 }
 
@@ -44,6 +45,7 @@ enum Resource {
     Bright,
     Horizontal,
     Bloom,
+    ToneMapped,
     DisplayColor,
     Staging,
 }
@@ -67,6 +69,7 @@ impl Node {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Step {
+    pub resolve_color: bool,
     pub pass: Pass,
     pub load_color: bool,
     pub load_depth: bool,
@@ -76,12 +79,24 @@ pub(super) struct Step {
 #[derive(Debug)]
 pub(super) struct Graph {
     pub steps: Vec<Step>,
+    pub shadow_maps: usize,
     nodes: Vec<Node>,
     // Inclusive first/last encoded use; handles live across frames, contents do not.
     ranges: BTreeMap<Resource, (usize, usize)>,
 }
 
 impl Graph {
+    /// The scene stays multisampled across all in-place edits. Only its final
+    /// writer resolves to the single-sample target consumed by post or readback.
+    pub fn enable_msaa(&mut self) {
+        let last = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| matches!(s.pass, Pass::Opaque | Pass::ApplyAo | Pass::Transparent))
+            .expect("scene color writer");
+        last.resolve_color = true;
+    }
     pub fn build(
         compute: bool,
         shadows: bool,
@@ -105,13 +120,19 @@ impl Graph {
             &[Staging],
         )];
         if let Some(settings) = post {
+            let tone_output = if settings.fxaa {
+                nodes.push(Node::new(Fxaa, &[ToneMapped], &[DisplayColor]));
+                ToneMapped
+            } else {
+                DisplayColor
+            };
             if settings.bloom > 0. {
-                nodes.push(Node::new(ToneMap, &[output, Bloom], &[DisplayColor]));
+                nodes.push(Node::new(ToneMap, &[output, Bloom], &[tone_output]));
                 nodes.push(Node::new(BlurY, &[Horizontal], &[Bloom]));
                 nodes.push(Node::new(BlurX, &[Bright], &[Horizontal]));
                 nodes.push(Node::new(BloomExtract, &[output], &[Bright]));
             } else {
-                nodes.push(Node::new(ToneMap, &[output], &[DisplayColor]));
+                nodes.push(Node::new(ToneMap, &[output], &[tone_output]));
             }
         }
         let mut draw = vec![Frame, Geometry, Atlas, Rows];
@@ -227,6 +248,7 @@ impl Graph {
                 Depth
             };
             steps.push(Step {
+                resolve_color: false,
                 pass: n.pass,
                 load_color: previous.is_some(),
                 load_depth: n.pass == Pass::Transparent,
@@ -234,6 +256,7 @@ impl Graph {
             });
         }
         Ok(Self {
+            shadow_maps: usize::from(ranges.contains_key(&ShadowDepth)),
             steps,
             nodes,
             ranges,
@@ -246,6 +269,12 @@ impl fmt::Display for Graph {
         writeln!(f, "RenderGraph3D ({} nodes, 1 submit)", self.steps.len())?;
         for (i, (n, step)) in self.nodes.iter().zip(&self.steps).enumerate() {
             write!(f, "  {i} {:?}: {:?} -> {:?}", n.pass, n.reads, n.writes)?;
+            if step.resolve_color {
+                write!(f, " MSAA×4 resolve")?;
+            }
+            if n.pass == Pass::Shadow && self.shadow_maps > 1 {
+                write!(f, " CSM×{}", self.shadow_maps)?;
+            }
             if matches!(n.pass, Pass::Shadow | Pass::Opaque | Pass::Transparent) {
                 write!(
                     f,
@@ -329,6 +358,56 @@ mod tests {
                         assert_eq!(g.ranges[&Horizontal], (end - 3, end - 2));
                         assert_eq!(g.ranges[&Bloom], (end - 2, end - 1));
                     }
+                }
+            }
+        }
+    }
+    #[test]
+    fn msaa_resolves_once_after_the_last_scene_edit() {
+        for (ao, alpha, writer) in [
+            (false, false, Opaque),
+            (true, false, ApplyAo),
+            (false, true, Transparent),
+            (true, true, Transparent),
+        ] {
+            let mut g = Graph::build(
+                true,
+                true,
+                alpha,
+                Some(Default::default()),
+                ao,
+                LightMode3D::Forward,
+            )
+            .unwrap();
+            assert!(!g.steps.iter().any(|s| s.resolve_color));
+            g.enable_msaa();
+            let resolves: Vec<_> = g
+                .steps
+                .iter()
+                .filter(|s| s.resolve_color)
+                .map(|s| s.pass)
+                .collect();
+            assert_eq!(resolves, [writer]);
+        }
+    }
+    #[test]
+    fn fxaa_consumes_encoded_color_only_when_enabled() {
+        for bloom in [0., 0.4] {
+            for fxaa in [false, true] {
+                let post = super::super::PostProcess3D {
+                    bloom,
+                    fxaa,
+                    ..Default::default()
+                };
+                let g =
+                    Graph::build(true, true, true, Some(post), true, LightMode3D::Forward).unwrap();
+                let end = g.steps.len() - 1;
+                assert_eq!(g.steps[end].pass, Readback);
+                assert_eq!(g.steps[end - 1 - usize::from(fxaa)].pass, ToneMap);
+                assert_eq!(g.ranges.contains_key(&ToneMapped), fxaa);
+                if fxaa {
+                    assert_eq!(g.steps[end - 1].pass, Fxaa);
+                    assert_eq!(g.ranges[&ToneMapped], (end - 2, end - 1));
                 }
             }
         }

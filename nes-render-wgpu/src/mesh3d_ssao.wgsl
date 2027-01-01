@@ -1,5 +1,5 @@
 // Appended to mesh3d_post.wgsl only for the optional SSAO path.
-@group(0) @binding(3) var depth_map: texture_depth_2d;
+// The depth variant supplies depth_map and scene_depth for 1x or 4x.
 @group(0) @binding(4) var<uniform> camera: array<vec4f,12>;
 
 // View space: +X right, +Y up, +Z forward. Infinite far projection d=1-near/z.
@@ -7,7 +7,7 @@
 fn view_point(p:vec2i) -> vec3f {
     let size = vec2i(textureDimensions(depth_map));
     if any(p<vec2i(0)) || any(p>=size) { return vec3f(0.); }
-    let d = textureLoad(depth_map,p,0);
+    let d = scene_depth(p);
     if d>=0.999999 { return vec3f(0.); }
     let z = camera[3].w/(1.-d);
     let ndc = ((vec2f(p)+0.5)/vec2f(size)-0.5)*vec2f(2.,-2.);

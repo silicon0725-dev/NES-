@@ -97,7 +97,7 @@ pub(super) fn bindings(
         frame,
         FRAME_BYTES,
         ffi::WGPU_BUFFER_BINDING_TYPE_UNIFORM,
-        vertex | if grid.is_some() { stage } else { 0 },
+        vertex | stage, // CSM receivers also read projection rows in Forward.
     );
     if let Some(g) = grid {
         // WGPUBufferBindingType_ReadOnlyStorage=4, Storage=3.

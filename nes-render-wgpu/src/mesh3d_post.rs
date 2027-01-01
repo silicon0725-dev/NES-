@@ -13,6 +13,8 @@ pub struct PostProcess3D {
     pub bloom: f32,
     /// Peak-channel threshold in linear scene units, before camera exposure.
     pub threshold: f32,
+    /// Apply spatial edge smoothing to the tone-mapped SDR image.
+    pub fxaa: bool,
 }
 impl Default for PostProcess3D {
     fn default() -> Self {
@@ -20,6 +22,7 @@ impl Default for PostProcess3D {
             exposure: 0.,
             bloom: 0.,
             threshold: 1.,
+            fxaa: false,
         }
     }
 }
@@ -66,6 +69,7 @@ impl Ssao3D {
 }
 struct Occlusion {
     indirect: Handle,
+    indirect_msaa: Option<Handle>,
     raw: Handle,
     filtered: Handle,
     estimate: Stage,
@@ -90,17 +94,31 @@ pub(super) struct Post {
     ao: Option<Occlusion>,
     bloom: Option<Bloom>,
     tone: Stage,
+    fxaa: Option<(Handle, Stage)>,
 }
 
 fn attachment(ctx: &GpuContext, [w, h]: [u32; 2]) -> Result<Handle, BackendError> {
+    color_target(ctx, [w, h], RGBA16_FLOAT, 1)
+}
+pub(super) fn color_target(
+    ctx: &GpuContext,
+    [w, h]: [u32; 2],
+    format: i32,
+    samples: u32,
+) -> Result<Handle, BackendError> {
     let api = ctx.api();
     let desc = ffi::TextureDescriptor {
-        usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT | ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING,
+        usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
+            | if samples == 1 {
+                ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING
+            } else {
+                0
+            },
         dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
         size: ffi::Extent3D::rect(w, h),
-        format: RGBA16_FLOAT,
+        format,
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: samples,
         ..Default::default()
     };
     // SAFETY: view creation retains the texture; the local descriptor is read synchronously.
@@ -118,6 +136,9 @@ fn attachment(ctx: &GpuContext, [w, h]: [u32; 2]) -> Result<Handle, BackendError
     }
 }
 impl Post {
+    pub fn indirect_msaa(&self) -> Option<Raw> {
+        self.ao.as_ref()?.indirect_msaa.as_ref().map(|v| v.0)
+    }
     pub fn indirect(&self) -> Option<Raw> {
         self.ao.as_ref().map(|ao| ao.indirect.0)
     }
@@ -128,6 +149,7 @@ impl Post {
         ssao: Ssao3D,
         depth: &Handle,
         frame: &Handle,
+        samples: u32,
     ) -> Result<Self, BackendError> {
         let api = ctx.api();
         let device = ctx.device();
@@ -185,6 +207,7 @@ impl Post {
         ];
         if enabled {
             let mut depth_entry = tex(3);
+            depth_entry.texture.multisampled = u32::from(samples > 1);
             depth_entry.texture.sample_type = 4; // WGPUTextureSampleType_Depth, v29
             entries.push(depth_entry);
             entries.push(ffi::BindGroupLayoutEntry {
@@ -208,10 +231,18 @@ impl Post {
                 next: ptr::null_mut(),
                 s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
             },
-            code: ffi::StringView::from_static(if enabled {
+            code: ffi::StringView::from_static(if enabled && samples > 1 {
                 concat!(
                     include_str!("mesh3d_post.wgsl"),
                     "\n",
+                    include_str!("mesh3d_msaa_depth.wgsl"),
+                    "\n",
+                    include_str!("mesh3d_ssao.wgsl")
+                )
+            } else if enabled {
+                concat!(
+                    include_str!("mesh3d_post.wgsl"),
+                    "\n@group(0) @binding(3) var depth_map: texture_depth_2d;\nfn scene_depth(p:vec2i)->f32 {return textureLoad(depth_map,p,0);}\n",
                     include_str!("mesh3d_ssao.wgsl")
                 )
             } else {
@@ -322,7 +353,7 @@ impl Post {
                 depth_stencil: ptr::null(),
                 multisample: ffi::MultisampleState {
                     next_in_chain: ptr::null_mut(),
-                    count: 1,
+                    count: if label == "apply_ao" { samples } else { 1 },
                     mask: u32::MAX,
                     alpha_to_coverage_enabled: 0,
                 },
@@ -375,6 +406,9 @@ impl Post {
                     Some(&subtract),
                 )?,
                 indirect,
+                indirect_msaa: (samples > 1)
+                    .then(|| color_target(ctx, size, RGBA16_FLOAT, samples))
+                    .transpose()?,
                 raw,
                 filtered,
             })
@@ -397,6 +431,14 @@ impl Post {
         } else {
             None
         };
+        let fxaa = if settings.fxaa {
+            let format = ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM;
+            let input = color_target(ctx, size, format, 1)?;
+            let filter = stage("fxaa", format, &input, &input, None)?;
+            Some((input, filter))
+        } else {
+            None
+        };
         let tone = stage(
             "tone_map",
             ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM,
@@ -410,6 +452,7 @@ impl Post {
             ao,
             bloom,
             tone,
+            fxaa,
         })
     }
     pub fn encode(
@@ -418,6 +461,7 @@ impl Post {
         encoder: Raw,
         step: super::graph::Step,
         output: Raw,
+        msaa: Option<&Handle>,
     ) -> Result<(), BackendError> {
         let (stage, view) = match (step.pass, &self.bloom) {
             (Pass::Ssao | Pass::Bilateral | Pass::ApplyAo, _) => {
@@ -425,13 +469,17 @@ impl Post {
                 match step.pass {
                     Pass::Ssao => (&a.estimate, a.raw.0),
                     Pass::Bilateral => (&a.bilateral, a.filtered.0),
-                    _ => (&a.apply, self.scene.0),
+                    _ => (&a.apply, msaa.map_or(self.scene.0, |v| v.0)),
                 }
             }
             (Pass::BloomExtract, Some(b)) => (&b.bright, b.a.0),
             (Pass::BlurX, Some(b)) => (&b.horizontal, b.b.0),
             (Pass::BlurY, Some(b)) => (&b.vertical, b.a.0),
-            (Pass::ToneMap, _) => (&self.tone, output),
+            (Pass::ToneMap, _) => (
+                &self.tone,
+                self.fxaa.as_ref().map_or(output, |(input, _)| input.0),
+            ),
+            (Pass::Fxaa, _) => (&self.fxaa.as_ref().expect("compiled FXAA").1, output),
             _ => unreachable!("post graph and attachments must agree"),
         };
         let api = ctx.api();
@@ -439,13 +487,21 @@ impl Post {
             next_in_chain: ptr::null_mut(),
             view,
             depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
-            resolve_target: ptr::null_mut(),
+            resolve_target: if step.resolve_color {
+                self.scene.0
+            } else {
+                ptr::null_mut()
+            },
             load_op: if step.load_color {
                 ffi::WGPU_LOAD_OP_LOAD
             } else {
                 ffi::WGPU_LOAD_OP_CLEAR
             },
-            store_op: ffi::WGPU_STORE_OP_STORE,
+            store_op: if step.resolve_color {
+                ffi::WGPU_STORE_OP_DISCARD
+            } else {
+                ffi::WGPU_STORE_OP_STORE
+            },
             clear_value: ffi::ClearColor {
                 r: 0.,
                 g: 0.,
@@ -509,7 +565,8 @@ mod tests {
             assert!(PostProcess3D {
                 exposure,
                 bloom,
-                threshold
+                threshold,
+                ..Default::default()
             }
             .validate()
             .is_err());

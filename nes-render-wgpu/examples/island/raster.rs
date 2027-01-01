@@ -43,10 +43,11 @@ pub struct Face(
     pub Option<SurfaceMap>,
     pub SurfaceResponse,
     pub Option<[V; 3]>,
+    pub Option<[f32; 3]>,
 );
 impl Face {
     pub fn new(points: [V; 3], color: [u8; 3], map: Option<SurfaceMap>) -> Self {
-        Self(points, color, map, SurfaceResponse::default(), None)
+        Self(points, color, map, SurfaceResponse::default(), None, None)
     }
 }
 use nes_render_wgpu::mesh3d::Lighting;
@@ -121,6 +122,7 @@ impl Face {
                 position: [i, j, k],
                 normal: [x, y, z],
                 surface: self.3,
+                water_depth: self.5.map(|d| d[idx]),
                 color: self.1.map(|v| v as f32 / 255.),
             }
         })
@@ -162,7 +164,7 @@ impl Image {
         let cx = self.w as f32 * 0.5;
         let cy = self.h as f32 * 0.5;
         let local = lights.1.local.iter().any(|l| l.range > 0.);
-        for Face(points, color, map, response, _) in faces {
+        for Face(points, color, map, response, _, _) in faces {
             let points = *points;
             let [a, b, c] = points;
             let n = (b - a).cross(c - a).unit();

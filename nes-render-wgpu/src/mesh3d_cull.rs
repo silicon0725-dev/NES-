@@ -20,7 +20,7 @@ struct Draw {
     base: u32,
     capacity: u32,
     command: u64,
-    shadow: bool,
+    layer: Option<usize>,
 }
 pub(super) struct Cull {
     pipelines: [Handle; 3],
@@ -31,6 +31,7 @@ pub(super) struct Cull {
     staging: Option<Handle>,
     draws: Vec<Draw>,
     chunks: u32,
+    slices: u32,
     arg_bytes: u64,
     models: Vec<MatrixRows>,
     dirty: Vec<usize>,
@@ -41,7 +42,6 @@ impl Cull {
         ctx: &GpuContext,
         state: &Instances,
         frame: &Handle,
-        shadow: bool,
         measure: bool,
     ) -> Result<Self, BackendError> {
         let api = ctx.api();
@@ -50,27 +50,32 @@ impl Cull {
         let mut commands = Vec::new();
         let mut draws = Vec::new();
         let mut chunks = Vec::new();
+        // Dispatch Y=0 classifies the camera and the first shadow map. Extra
+        // rows scan casters only, each with independent scratch and arguments.
+        let slices = state.layers.max(1);
         let mut next = 1u32; // identity at zero for sky
         for (index, b) in state.batches.iter().enumerate() {
             let start = models.len();
             let n = b.items.len();
             models.extend(b.items.iter().map(|item| item.0));
             let mut bases = [0; 4];
-            for (i, base) in bases.iter_mut().enumerate() {
-                let caster = i == 3;
+            for i in 0..3 + slices {
+                let caster = i >= 3;
                 if let Some(l) = if caster {
-                    shadow.then_some(&b.levels[0])
+                    (state.layers > 0).then_some(&b.levels[0])
                 } else {
                     b.levels.get(i)
                 } {
-                    *base = next;
-                    next += n as u32;
+                    if let Some(base) = bases.get_mut(i) {
+                        *base = next;
+                    }
                     draws.push(Draw {
-                        base: *base,
+                        base: next,
                         capacity: n as u32,
                         command: commands.len() as u64 * 16,
-                        shadow: caster,
+                        layer: i.checked_sub(3),
                     });
+                    next += n as u32;
                     // firstInstance must stay zero on devices without INDIRECT_FIRST_INSTANCE.
                     commands.push([l.len, 0, l.start, 0]);
                 } else {
@@ -88,12 +93,12 @@ impl Cull {
                     extent: [a, b1, c, 0.],
                     span: [slot as u32, (start + n) as u32, first as u32, end as u32],
                     bases,
-                    params: [w as f32, h as f32, state.band, u32::from(shadow) as f32],
+                    params: [w as f32, h as f32, state.band, state.layers as f32],
                     lod: [
                         b.levels.get(1).map_or(0., |l| l.below_px),
                         b.levels.get(2).map_or(0., |l| l.below_px),
                         index as f32,
-                        0.,
+                        n as f32,
                     ],
                 });
             }
@@ -122,10 +127,11 @@ impl Cull {
         let dst = ffi::WGPU_BUFFER_USAGE_COPY_DST;
         let job_bytes = size_of_val(chunks.as_slice()) as u64;
         let arg_bytes = size_of_val(commands.as_slice()) as u64;
-        let chunk_bytes = chunks.len() as u64 * 16;
+        let chunk_bytes = chunks.len() as u64 * 16 * slices as u64;
         let input = buffer(n * STRIDE, STORAGE | dst)?;
         let jobs = buffer(job_bytes, STORAGE | dst)?;
-        let ranks = buffer(n * 16, STORAGE)?; // WebGPU zero initialization supplies empty history.
+        let rank_bytes = n * 16 * slices as u64;
+        let ranks = buffer(rank_bytes, STORAGE)?; // WebGPU zero initialization supplies empty history.
         let offsets = buffer(chunk_bytes, STORAGE)?;
         let args = buffer(arg_bytes, STORAGE | INDIRECT | COPY_SRC | dst)?;
         let output = buffer(output_size, STORAGE | ffi::WGPU_BUFFER_USAGE_VERTEX | dst)?;
@@ -160,7 +166,7 @@ impl Cull {
             (frame.0, FRAME_BYTES),
             (input.0, n * STRIDE),
             (jobs.0, job_bytes),
-            (ranks.0, n * 16),
+            (ranks.0, rank_bytes),
             (offsets.0, chunk_bytes),
             (args.0, arg_bytes),
             (output.0, output_size),
@@ -286,6 +292,7 @@ impl Cull {
                 staging,
                 draws,
                 chunks: chunks.len() as u32,
+                slices: slices as u32,
                 arg_bytes,
                 models,
                 dirty: Vec::new(),
@@ -356,7 +363,7 @@ impl Cull {
                     .zip([self.chunks, self.chunks.div_ceil(64), self.chunks])
             {
                 (api.compute_pass_encoder_set_pipeline)(pass.0, pipeline.0);
-                (api.compute_pass_encoder_dispatch_workgroups)(pass.0, count, 1, 1);
+                (api.compute_pass_encoder_dispatch_workgroups)(pass.0, count, self.slices, 1);
             }
             (api.compute_pass_encoder_end)(pass.0);
             if let Some(staging) = &self.staging {
@@ -375,8 +382,8 @@ impl Cull {
     pub(super) fn bind(&self, ctx: &GpuContext, p: Raw) {
         unsafe { (ctx.api().render_pass_encoder_set_vertex_buffer)(p, 1, self.output.0, 0, STRIDE) }
     }
-    pub(super) fn draw(&self, ctx: &GpuContext, p: Raw, shadow: bool) {
-        for d in self.draws.iter().filter(|d| d.shadow == shadow) {
+    pub(super) fn draw(&self, ctx: &GpuContext, p: Raw, layer: Option<usize>) {
+        for d in self.draws.iter().filter(|d| d.layer == layer) {
             unsafe {
                 (ctx.api().render_pass_encoder_set_vertex_buffer)(
                     p,
@@ -410,13 +417,15 @@ impl Cull {
                         if n == 0 {
                             continue;
                         }
-                        if i % 4 == 3 {
+                        let slot = i % (3 + self.slices as usize);
+                        if slot >= 3 {
+                            stats.casters_per_map[slot - 3] += n;
                             stats.shadow_instances += n;
                             stats.shadow_draws += 1;
                             stats.shadow_triangles += n * (vertices / 3);
                         } else {
                             stats.visible += n;
-                            stats.lod_counts[i % 4] += n;
+                            stats.lod_counts[slot] += n;
                             stats.draws += 1;
                             stats.triangles += n * (vertices / 3);
                         }

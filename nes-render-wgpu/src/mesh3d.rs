@@ -52,6 +52,8 @@ impl Drop for Handle {
 }
 #[path = "mesh3d_environment.rs"]
 mod environment;
+#[path = "mesh3d_sky.rs"]
+mod sky;
 #[path = "mesh3d_texture.rs"]
 mod texture;
 pub use environment::EnvironmentMap;
@@ -81,7 +83,21 @@ pub struct MeshOptions3D<'a> {
 #[path = "mesh3d_instances.rs"]
 mod instances;
 pub use instances::{DrawStats3D, InstanceBatch3D, Lod3D};
-const FRAME_BYTES: u64 = 12 * 16;
+#[path = "mesh3d_csm.rs"]
+mod csm;
+const FRAME_BYTES: u64 = 24 * 16;
+
+/// Additional offscreen effects; defaults keep the original shadow path.
+#[derive(Default)]
+pub struct MeshEffects3D {
+    /// Four coverage samples per main-scene pixel. Shadows stay single-sampled.
+    pub msaa4: bool,
+    /// Optional screen-space ambient occlusion.
+    pub ssao: Ssao3D,
+    /// Enables three directional cascades out to this positive camera distance.
+    /// Overrides MeshOptions3D::shadows, including when it is false.
+    pub cascade_distance: Option<f32>,
+}
 /// Static positions (xyz), unit normals and linear numeric RGB values in [0,1].
 #[derive(Clone, Copy)]
 pub struct Vertex3D {
@@ -93,6 +109,8 @@ pub struct Vertex3D {
     pub color: [f32; 3],
     /// Material response for this vertex.
     pub surface: SurfaceResponse,
+    /// Signed rest depth above a heightfield. Some selects untextured horizontal water.
+    pub water_depth: Option<f32>,
 }
 /// Tightly packed RGBA8; alpha is linear, independent of RGB encoding.
 pub struct Texture3DInput {
@@ -148,19 +166,20 @@ pub struct PbrMaps {
     pub emission: [f32; 3],
 }
 struct ShadowMap {
-    view: Handle,
+    views: Vec<Handle>,
+    distance: Option<f32>,
     group: Handle,
     layout: Handle,
 }
 impl ShadowMap {
-    fn new(ctx: &GpuContext) -> Result<Self, BackendError> {
+    fn new(ctx: &GpuContext, distance: Option<f32>) -> Result<Self, BackendError> {
         let api = ctx.api();
         let device = ctx.device();
         let desc = ffi::TextureDescriptor {
             usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
                 | ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING,
             dimension: ffi::WGPU_TEXTURE_DIMENSION_2D,
-            size: ffi::Extent3D::rect(1024, 1024),
+            size: ffi::Extent3D::rect(csm::SIZE, csm::SIZE),
             format: DEPTH32_FLOAT,
             mip_level_count: 1,
             sample_count: 1,
@@ -168,29 +187,36 @@ impl ShadowMap {
         };
         // SAFETY: all descriptors and their entries remain live during each synchronous call.
         unsafe {
-            let tex = Handle::new(
-                (api.device_create_texture)(device, &desc),
-                api.texture_release,
-                "shadow texture",
-            )?;
-            let view = Handle::new(
-                (api.texture_create_view)(tex.0, ptr::null()),
-                api.texture_view_release,
-                "shadow view",
-            )?;
-            let entry = ffi::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ffi::WGPU_SHADER_STAGE_FRAGMENT,
-                texture: ffi::TextureBindingLayout {
-                    sample_type: 4, // WGPUTextureSampleType_Depth (v29)
-                    view_dimension: ffi::WGPU_TEXTURE_VIEW_DIMENSION_2D,
+            let count = if distance.is_some() { 3 } else { 1 };
+            let mut views = Vec::with_capacity(count);
+            for _ in 0..count {
+                let tex = Handle::new(
+                    (api.device_create_texture)(device, &desc),
+                    api.texture_release,
+                    "shadow texture",
+                )?;
+                let view = Handle::new(
+                    (api.texture_create_view)(tex.0, ptr::null()),
+                    api.texture_view_release,
+                    "shadow view",
+                )?;
+                views.push(view);
+            }
+            let entries: Vec<_> = (0..count)
+                .map(|i| ffi::BindGroupLayoutEntry {
+                    binding: i as u32,
+                    visibility: ffi::WGPU_SHADER_STAGE_FRAGMENT,
+                    texture: ffi::TextureBindingLayout {
+                        sample_type: 4, // WGPUTextureSampleType_Depth (v29)
+                        view_dimension: ffi::WGPU_TEXTURE_VIEW_DIMENSION_2D,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            };
+                })
+                .collect();
             let desc = ffi::BindGroupLayoutDescriptor {
-                entry_count: 1,
-                entries: &entry,
+                entry_count: count,
+                entries: entries.as_ptr(),
                 ..Default::default()
             };
             let layout = Handle::new(
@@ -198,15 +224,19 @@ impl ShadowMap {
                 api.bind_group_layout_release,
                 "shadow layout",
             )?;
-            let entry = ffi::BindGroupEntry {
-                binding: 0,
-                texture_view: view.0,
-                ..Default::default()
-            };
+            let entries: Vec<_> = views
+                .iter()
+                .enumerate()
+                .map(|(i, view)| ffi::BindGroupEntry {
+                    binding: i as u32,
+                    texture_view: view.0,
+                    ..Default::default()
+                })
+                .collect();
             let desc = ffi::BindGroupDescriptor {
                 layout: layout.0,
-                entry_count: 1,
-                entries: &entry,
+                entry_count: count,
+                entries: entries.as_ptr(),
                 ..Default::default()
             };
             let group = Handle::new(
@@ -215,7 +245,8 @@ impl ShadowMap {
                 "shadow binding",
             )?;
             Ok(Self {
-                view,
+                views,
+                distance,
                 layout,
                 group,
             })
@@ -226,6 +257,7 @@ impl ShadowMap {
 pub struct MeshPass<'a> {
     ctx: &'a GpuContext,
     target: RenderTarget,
+    msaa: Option<Handle>,
     graph: graph::Graph,
     grid: Option<cluster::Grid>,
     post: Option<post::Post>,
@@ -241,7 +273,8 @@ pub struct MeshPass<'a> {
     atlas: crate::TextureRegistry,
     texture_stats: TextureStats3D,
     uv: Handle,
-    shadow: Option<(ShadowMap, Handle)>,
+    shadow: Option<(ShadowMap, Vec<Handle>)>,
+    water_phase: f32,
     environment: [f32; 4],
 }
 #[derive(Default)]
@@ -412,6 +445,40 @@ impl<'a> MeshPass<'a> {
         options: MeshOptions3D<'_>,
         ssao: Ssao3D,
     ) -> Result<Self, BackendError> {
+        Self::with_effects(
+            ctx,
+            [width, height],
+            vertices,
+            maps,
+            batches,
+            options,
+            MeshEffects3D {
+                ssao,
+                ..Default::default()
+            },
+        )
+    }
+    /// Build a reusable pass with optional cascaded shadows and screen-space effects.
+    pub fn with_effects(
+        ctx: &'a GpuContext,
+        [width, height]: [u32; 2],
+        vertices: &[Vertex3D],
+        maps: &[Option<SurfaceMap>],
+        batches: &[InstanceBatch3D],
+        options: MeshOptions3D<'_>,
+        effects: MeshEffects3D,
+    ) -> Result<Self, BackendError> {
+        let MeshEffects3D {
+            msaa4,
+            ssao,
+            cascade_distance,
+        } = effects;
+        let cascaded = cascade_distance.is_some();
+        if cascade_distance.is_some_and(|d| !(d > 0. && d <= 1e6)) {
+            return Err(BackendError::ConfigMismatch(
+                "invalid cascade distance".into(),
+            ));
+        }
         ssao.validate()?;
         let ao = ssao.strength > 0.;
         let MeshOptions3D {
@@ -420,6 +487,8 @@ impl<'a> MeshPass<'a> {
             environment,
             post,
         } = options;
+        let shadows = shadows || cascaded;
+        let layers = if cascaded { 3 } else { usize::from(shadows) };
         if let Some(settings) = post {
             settings.validate()?;
         }
@@ -430,13 +499,14 @@ impl<'a> MeshPass<'a> {
         {
             return Err(BackendError::ConfigMismatch("invalid triangle list".into()));
         }
+        Self::check_water(vertices)?;
         let queues = DrawQueues::new(vertices, maps);
         if !batches.is_empty() && !queues.transparent.is_empty() {
             return Err(BackendError::ConfigMismatch(
                 "BLEND requires sorted world geometry".into(),
             ));
         }
-        let graph = graph::Graph::build(
+        let mut graph = graph::Graph::build(
             false,
             shadows,
             !queues.transparent.is_empty(),
@@ -444,7 +514,12 @@ impl<'a> MeshPass<'a> {
             ao,
             lighting,
         )?;
-        let instances = instances::Instances::new(ctx, vertices, batches, [width, height])?;
+        let instances = instances::Instances::new(ctx, vertices, batches, [width, height], layers)?;
+        graph.shadow_maps = layers;
+        if msaa4 {
+            graph.enable_msaa();
+        }
+        let samples = if msaa4 { 4 } else { 1 };
         let target = RenderTarget::with_padded_size(ctx, width, height)?;
         let api = ctx.api();
         let device = ctx.device();
@@ -478,7 +553,9 @@ impl<'a> MeshPass<'a> {
         let atlas = pool.atlas;
         let mut texture_stats = pool.stats;
         texture_stats.atlas_bytes = atlas.capacity() as usize * 256 * 256 * 4;
-        let shadow = shadows.then(|| ShadowMap::new(ctx)).transpose()?;
+        let shadow = shadows
+            .then(|| ShadowMap::new(ctx, cascade_distance))
+            .transpose()?;
         // Frame and lighting data are shared across all instances and both passes.
         let frame = unsafe {
             let desc = ffi::BufferDescriptor {
@@ -513,6 +590,9 @@ impl<'a> MeshPass<'a> {
         } else {
             ffi::WGPU_TEXTURE_FORMAT_RGBA8_UNORM
         };
+        let msaa = msaa4
+            .then(|| post::color_target(ctx, [width, height], format, samples))
+            .transpose()?;
         let tex = ffi::TextureDescriptor {
             usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
                 | if ao {
@@ -524,7 +604,7 @@ impl<'a> MeshPass<'a> {
             size: ffi::Extent3D::rect(width, height),
             format: DEPTH32_FLOAT,
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: samples,
             ..Default::default()
         };
         // All descriptors borrow local storage only for their synchronous creation calls.
@@ -540,9 +620,9 @@ impl<'a> MeshPass<'a> {
         )?;
         // Compile two actual shader variants: Forward retains its original uniform-only layout.
         macro_rules! mesh_shader {
-            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),
+            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),
                 "\nfn accumulate(in:Out,b:Brdf,initial:vec3f)->vec3f {return initial + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);}")};
-            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
+            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
         }
         let source = ffi::ShaderSourceWgsl {
             chain: ffi::ChainedStruct {
@@ -622,12 +702,20 @@ impl<'a> MeshPass<'a> {
             blend: ptr::null(),
             write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
         }; 2];
-        let single = ffi::StringView::from_static(if shadows { "fs_shadow" } else { "fs_main" });
+        let single = ffi::StringView::from_static(if cascaded {
+            "fs_csm"
+        } else if shadows {
+            "fs_shadow"
+        } else {
+            "fs_main"
+        });
         let fragment_state = ffi::FragmentState {
             next_in_chain: ptr::null_mut(),
             module,
             entry_point: if ao {
-                ffi::StringView::from_static(if shadows {
+                ffi::StringView::from_static(if cascaded {
+                    "fs_indirect_csm"
+                } else if shadows {
                     "fs_indirect_shadow"
                 } else {
                     "fs_indirect"
@@ -656,7 +744,7 @@ impl<'a> MeshPass<'a> {
             depth_stencil: (&depth as *const DepthState).cast(),
             multisample: ffi::MultisampleState {
                 next_in_chain: ptr::null_mut(),
-                count: 1,
+                count: samples,
                 mask: u32::MAX,
                 alpha_to_coverage_enabled: 0,
             },
@@ -717,15 +805,24 @@ impl<'a> MeshPass<'a> {
                 targets: ptr::null(),
                 ..fragment_state
             };
+            desc.multisample.count = 1;
             desc.label = ffi::StringView::from_static("nes-sun-depth");
             desc.layout = layout.0;
-            desc.vertex.entry_point = ffi::StringView::from_static("vs_shadow");
             desc.fragment = &fragment;
-            let caster = Handle::new(
-                unsafe { (api.device_create_render_pipeline)(device, &desc) },
-                api.render_pipeline_release,
-                "shadow pipeline",
-            )?;
+            let entries: &[&'static str] = if cascaded {
+                &["vs_near", "vs_middle", "vs_far"]
+            } else {
+                &["vs_shadow"]
+            };
+            let mut caster = Vec::new();
+            for &entry in entries {
+                desc.vertex.entry_point = ffi::StringView::from_static(entry);
+                caster.push(Handle::new(
+                    unsafe { (api.device_create_render_pipeline)(device, &desc) },
+                    api.render_pipeline_release,
+                    "shadow pipeline",
+                )?);
+            }
             Some((map, caster))
         } else {
             None
@@ -763,13 +860,16 @@ impl<'a> MeshPass<'a> {
             );
         }
         let post = post
-            .map(|settings| post::Post::new(ctx, [width, height], settings, ssao, &view, &frame))
+            .map(|settings| {
+                post::Post::new(ctx, [width, height], settings, ssao, &view, &frame, samples)
+            })
             .transpose()?;
         ctx.flush_events();
         Self::check(ctx)?;
         Ok(Self {
             ctx,
             target,
+            msaa,
             grid,
             graph,
             post,
@@ -786,19 +886,35 @@ impl<'a> MeshPass<'a> {
             texture_stats,
             uv,
             shadow,
+            water_phase: 0.,
             environment,
         })
+    }
+    fn check_water(vertices: &[Vertex3D]) -> Result<(), BackendError> {
+        for tri in vertices.chunks_exact(3) {
+            let water = tri[0].water_depth.is_some();
+            if tri.iter().any(|v| {
+                v.water_depth.is_some() != water || v.water_depth.is_some_and(|d| !d.is_finite())
+            }) {
+                return Err(BackendError::ConfigMismatch(
+                    "water needs three finite vertex depths".into(),
+                ));
+            }
+        }
+        Ok(())
     }
     fn pack(data: &mut Vec<f32>, vertices: &[Vertex3D]) {
         for v in vertices {
             data.extend(v.position);
             data.push(1.);
             data.extend(v.normal);
-            data.push(v.surface.emission);
+            data.push(v.water_depth.unwrap_or(v.surface.emission));
             data.extend(v.color);
             // Negative color.w encodes two UNORM8s
             // as exact integers, leaving 0 (Lambert) and 1 (unlit) unchanged.
-            data.push(if v.surface.unlit {
+            data.push(if v.water_depth.is_some() {
+                -65537. // first integer outside the packed GGX range
+            } else if v.surface.unlit {
                 1.
             } else if let Some([metal, rough]) = v.surface.pbr {
                 let quantize = |x: f32| (x.clamp(0., 1.) * 255.).round();
@@ -829,6 +945,7 @@ impl<'a> MeshPass<'a> {
         if vertices.is_empty() {
             return Ok(());
         }
+        Self::check_water(vertices)?;
         self.queues.update(first, vertices);
         let mut data = Vec::with_capacity(vertices.len() * 12);
         Self::pack(&mut data, vertices);
@@ -858,11 +975,39 @@ impl<'a> MeshPass<'a> {
     pub fn draw(&mut self, rows: [[f32; 4]; 4]) -> Result<FrameImage, BackendError> {
         self.draw_lit(rows, &Lighting::default())
     }
+    /// Seek the twelve-second wave loop without integrating a separate clock.
+    pub fn set_water_time(&mut self, seconds: f32) -> Result<(), BackendError> {
+        if !seconds.is_finite() {
+            return Err(BackendError::ConfigMismatch("invalid water time".into()));
+        }
+        self.water_phase = seconds.rem_euclid(12.) * (std::f32::consts::TAU / 12.);
+        Ok(())
+    }
     /// Upload lighting once per frame, not per mesh.
     pub fn draw_lit(
         &mut self,
         rows: [[f32; 4]; 4],
         lights: &Lighting,
+    ) -> Result<FrameImage, BackendError> {
+        self.draw_scene(rows, lights, None)
+    }
+    /// Render a procedural sky at a finite hour (wraps every 24 hours). Overrides
+    /// the environment, sun direction and fill for this draw only; keeps local lights.
+    pub fn draw_sky(
+        &mut self,
+        mut rows: [[f32; 4]; 4],
+        lights: &Lighting,
+        hour: f32,
+    ) -> Result<FrameImage, BackendError> {
+        let sky = sky::Daylight::at(hour)?;
+        rows[3][..3].copy_from_slice(&sky.sun);
+        self.draw_scene(rows, lights, Some(sky))
+    }
+    fn draw_scene(
+        &mut self,
+        rows: [[f32; 4]; 4],
+        lights: &Lighting,
+        sky: Option<sky::Daylight>,
     ) -> Result<FrameImage, BackendError> {
         if let Some(g) = &mut self.grid {
             g.update(self.ctx, &lights.local, rows[3][3])?;
@@ -872,16 +1017,40 @@ impl<'a> MeshPass<'a> {
             ));
         }
         let row = |[x, y, z]: [f32; 3], w| [x, y, z, w];
-        let mut frame = [[0.; 4]; 12];
+        let mut frame = [[0.; 4]; 24];
+        let distance = self.shadow.as_ref().and_then(|(map, _)| map.distance);
+        let mut planes = [[[0.; 4]; 3]; 3];
+        let layers = if let Some(d) = distance {
+            let fit = csm::Fit::new(rows, d)?;
+            fit.pack(&mut frame);
+            planes = fit.planes;
+            self.instances
+                .set_splits([fit.ends[0], fit.ends[1], fit.ends[2]]);
+            3
+        } else if self.shadow.is_some() {
+            planes[0] = csm::fixed(rows[3]);
+            1
+        } else {
+            0
+        };
+        frame[23][3] = self.water_phase; // xyz hold cascade biases
         frame[..4].copy_from_slice(&rows);
         frame[4] = row(lights.ambient, 0.);
         frame[5] = row(lights.sunlight, 0.);
-        for (slot, l) in frame[6..].chunks_exact_mut(3).zip(&lights.local) {
+        for (slot, l) in frame[6..12].chunks_exact_mut(3).zip(&lights.local) {
             slot[0] = row(l.position, l.range);
             slot[1] = row(l.radiance, l.cutoff_cos);
             slot[2] = row(l.axis, 0.);
         }
-        for (row, value) in [4, 5, 8, 11].into_iter().zip(self.environment) {
+        // env.z is a positive atlas extent for HDR, zero for the default gradient.
+        let env = if let Some(day) = sky {
+            frame[4] = row(day.ambient, 0.);
+            frame[5] = row(day.direct, 0.);
+            [0., 0., -1., 0.]
+        } else {
+            self.environment
+        };
+        for (row, value) in [4, 5, 8, 11].into_iter().zip(env) {
             frame[row][3] = value;
         }
         let ctx = self.ctx;
@@ -907,19 +1076,24 @@ impl<'a> MeshPass<'a> {
             match step.pass {
                 Prepare | Cull => {
                     self.instances
-                        .prepare(ctx, rows, self.shadow.is_some(), &self.queues, enc.0)?
+                        .prepare(ctx, rows, &planes[..layers], &self.queues, enc.0)?
                 }
                 ClusterLights => self
                     .grid
                     .as_ref()
                     .expect("compiled light grid")
                     .encode(ctx, enc.0)?,
-                Shadow | Opaque | Transparent => self.encode_render(enc.0, step, rows[2])?,
-                Ssao | Bilateral | ApplyAo | BloomExtract | BlurX | BlurY | ToneMap => self
+                Shadow => {
+                    for i in 0..layers {
+                        self.encode_render(enc.0, step, rows[2], Some(i))?;
+                    }
+                }
+                Opaque | Transparent => self.encode_render(enc.0, step, rows[2], None)?,
+                Ssao | Bilateral | ApplyAo | BloomExtract | BlurX | BlurY | ToneMap | Fxaa => self
                     .post
                     .as_ref()
                     .expect("compiled post")
-                    .encode(ctx, enc.0, step, self.target.view)?,
+                    .encode(ctx, enc.0, step, self.target.view, self.msaa.as_ref())?,
                 // SAFETY: the encoder is open and each previous pass has ended.
                 Readback => unsafe { self.target.encode_readback(ctx, enc.0) },
             }
@@ -956,6 +1130,7 @@ impl<'a> MeshPass<'a> {
         encoder: Raw,
         step: graph::Step,
         forward: [f32; 4],
+        layer: Option<usize>,
     ) -> Result<(), BackendError> {
         use graph::Pass::*;
         let ctx = self.ctx;
@@ -964,7 +1139,8 @@ impl<'a> MeshPass<'a> {
         let (label, view, pipeline) = match step.pass {
             Shadow => {
                 let (map, caster) = self.shadow.as_ref().expect("compiled shadow pipeline");
-                ("nes-sun-depth", map.view.0, caster.0)
+                let i = layer.expect("shadow layer");
+                ("nes-sun-depth", map.views[i].0, caster[i].0)
             }
             Opaque => ("nes-opaque", self.view.0, self.pipeline.0),
             Transparent => {
@@ -1000,13 +1176,22 @@ impl<'a> MeshPass<'a> {
             stencil_clear: 0,
             stencil_read_only: 1,
         };
+        let output = self.post.as_ref().map_or(self.target.view, |p| p.scene.0);
         let color = ffi::ColorAttachment {
             next_in_chain: ptr::null_mut(),
-            view: self.post.as_ref().map_or(self.target.view, |p| p.scene.0),
+            view: self.msaa.as_ref().map_or(output, |v| v.0),
             depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
-            resolve_target: ptr::null_mut(),
+            resolve_target: if step.resolve_color {
+                output
+            } else {
+                ptr::null_mut()
+            },
             load_op: load(step.load_color),
-            store_op: ffi::WGPU_STORE_OP_STORE,
+            store_op: if step.resolve_color {
+                ffi::WGPU_STORE_OP_DISCARD
+            } else {
+                ffi::WGPU_STORE_OP_STORE
+            },
             clear_value: ffi::ClearColor {
                 r: 0.,
                 g: 0.,
@@ -1018,7 +1203,13 @@ impl<'a> MeshPass<'a> {
         let mut count = usize::from(!shadow);
         if step.pass == Opaque {
             if let Some(indirect) = self.post.as_ref().and_then(post::Post::indirect) {
+                // AO samples the indirect term immediately after opaque geometry.
                 colors[1].view = indirect;
+                if let Some(view) = self.post.as_ref().and_then(post::Post::indirect_msaa) {
+                    colors[1].view = view;
+                    colors[1].resolve_target = indirect;
+                    colors[1].store_op = ffi::WGPU_STORE_OP_DISCARD;
+                }
                 count = 2;
             }
         }
@@ -1075,7 +1266,7 @@ impl<'a> MeshPass<'a> {
                     (api.render_pass_encoder_draw)(p, 3, 1, 0, 0);
                 }
                 if self.instances.active() {
-                    self.instances.draw(ctx, p, shadow);
+                    self.instances.draw(ctx, p, layer);
                 } else {
                     for r in &self.queues.solid {
                         (api.render_pass_encoder_draw)(p, r.end - r.start, 1, r.start, 0);
