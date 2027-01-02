@@ -109,7 +109,7 @@ impl Fit {
         }
         Ok(fit)
     }
-    pub fn pack(&self, frame: &mut [Row; 24]) {
+    pub fn pack(&self, frame: &mut [Row; super::FRAME_ROWS]) {
         frame[12] = self.ends;
         frame[13] = self.fade;
         for (dst, src) in frame[14..23].chunks_exact_mut(3).zip(self.planes) {

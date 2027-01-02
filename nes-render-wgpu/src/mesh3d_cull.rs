@@ -27,6 +27,7 @@ pub(super) struct Cull {
     group: Handle,
     input: Handle,
     output: Handle,
+    previous_offset: Option<u64>,
     args: Handle,
     staging: Option<Handle>,
     draws: Vec<Draw>,
@@ -103,7 +104,11 @@ impl Cull {
                 });
             }
         }
-        let output_size = u64::from(next) * STRIDE;
+        // [current compact rows][previous compact rows][history in stable source order]
+        let previous_offset = state.previous.as_ref().map(|_| u64::from(next) * STRIDE);
+        let output_size = previous_offset.map_or(u64::from(next) * STRIDE, |offset| {
+            2 * offset + models.len() as u64 * STRIDE
+        });
         if chunks.is_empty() || chunks.len() > 65535 || output_size > 128 * 1024 * 1024 {
             return Err(BackendError::ConfigMismatch("compute requires rigid batches, <=65535 chunks and <=128 MiB compact storage; use CPU culling".into()));
         }
@@ -288,6 +293,7 @@ impl Cull {
                 group,
                 input,
                 output,
+                previous_offset,
                 args,
                 staging,
                 draws,
@@ -380,7 +386,18 @@ impl Cull {
         Ok(())
     }
     pub(super) fn bind(&self, ctx: &GpuContext, p: Raw) {
-        unsafe { (ctx.api().render_pass_encoder_set_vertex_buffer)(p, 1, self.output.0, 0, STRIDE) }
+        unsafe {
+            if let Some(offset) = self.previous_offset {
+                (ctx.api().render_pass_encoder_set_vertex_buffer)(
+                    p,
+                    4,
+                    self.output.0,
+                    offset,
+                    STRIDE,
+                );
+            }
+            (ctx.api().render_pass_encoder_set_vertex_buffer)(p, 1, self.output.0, 0, STRIDE)
+        }
     }
     pub(super) fn draw(&self, ctx: &GpuContext, p: Raw, layer: Option<usize>) {
         for d in self.draws.iter().filter(|d| d.layer == layer) {
@@ -392,6 +409,15 @@ impl Cull {
                     u64::from(d.base) * STRIDE,
                     u64::from(d.capacity) * STRIDE,
                 );
+                if let Some(offset) = self.previous_offset {
+                    (ctx.api().render_pass_encoder_set_vertex_buffer)(
+                        p,
+                        4,
+                        self.output.0,
+                        offset + u64::from(d.base) * STRIDE,
+                        u64::from(d.capacity) * STRIDE,
+                    );
+                }
                 (ctx.api().render_pass_encoder_draw_indirect)(p, self.args.0, d.command);
             }
         }

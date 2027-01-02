@@ -182,7 +182,7 @@ struct Level {
     start: u32,
     len: u32,
     below_px: f32,
-    visible: Vec<MatrixRows>,
+    visible: Vec<usize>,
 }
 struct Batch {
     levels: Vec<Level>,
@@ -205,6 +205,9 @@ pub(super) struct Instances {
     batches: Vec<Batch>,
     scratch: Vec<[[f32; 4]; 3]>,
     last: Vec<[[f32; 4]; 3]>,
+    // Source order persists even when LOD and camera visibility reorder the draw.
+    previous: Option<Vec<MatrixRows>>,
+    old_rows: Vec<MatrixRows>,
     stats: DrawStats3D,
 }
 impl Instances {
@@ -214,6 +217,7 @@ impl Instances {
         input: &[InstanceBatch3D],
         size: [u32; 2],
         layers: usize,
+        temporal: bool,
     ) -> Result<Self, BackendError> {
         let mut cursor = 0;
         let mut count = 0;
@@ -286,7 +290,7 @@ impl Instances {
         }
         let desc = ffi::BufferDescriptor {
             usage: ffi::WGPU_BUFFER_USAGE_VERTEX | ffi::WGPU_BUFFER_USAGE_COPY_DST,
-            size: (1 + (1 + layers) * count) as u64 * 48,
+            size: (1 + (1 + layers) * count + usize::from(temporal) * (count + 1)) as u64 * 48,
             ..Default::default()
         };
         let buffer = Handle::new(
@@ -302,6 +306,8 @@ impl Instances {
             batches,
             scratch: Vec::new(),
             last: Vec::new(),
+            previous: temporal.then(|| vec![rows_of(ID); count + 1]),
+            old_rows: Vec::new(),
             stats: DrawStats3D {
                 instances: count,
                 geometry_bytes: v.len() as u64 * 64,
@@ -336,6 +342,9 @@ impl Instances {
             Visibility::Compute(gpu) => return gpu.encode(ctx, encoder, stats),
             Visibility::Cpu(buffer) => buffer,
         };
+        if self.previous.is_some() {
+            self.old_rows.resize(stats.instances + 1, rows_of(ID));
+        }
         self.scratch.clear();
         self.scratch.push(rows_of(ID));
         stats.counts_available = true;
@@ -350,7 +359,7 @@ impl Instances {
             for casters in &mut b.casters {
                 casters.clear();
             }
-            for ((m, bounds), history) in b.items.iter().zip(&mut b.history) {
+            for (slot, ((m, bounds), history)) in b.items.iter().zip(&mut b.history).enumerate() {
                 for (list, &axes) in b.casters.iter_mut().zip(planes) {
                     if bounds.casts(axes) {
                         list.push(*m);
@@ -364,7 +373,7 @@ impl Instances {
                         choose_lod(px, &b.levels, *history, self.band)
                     };
                     *history = (level + 1) as u8;
-                    b.levels[level].visible.push(*m);
+                    b.levels[level].visible.push(slot);
                 } else {
                     back -= 1;
                     self.scratch[back] = *m;
@@ -373,7 +382,12 @@ impl Instances {
             let mut front = b.base as usize;
             for (i, l) in b.levels.iter().enumerate() {
                 let n = l.visible.len();
-                self.scratch[front..front + n].copy_from_slice(&l.visible);
+                for (offset, &slot) in l.visible.iter().enumerate() {
+                    self.scratch[front + offset] = b.items[slot].0;
+                    if let Some(prev) = &self.previous {
+                        self.old_rows[front + offset] = prev[b.base as usize + slot];
+                    }
+                }
                 front += n;
                 stats.lod_counts[i] += n;
                 stats.visible += n;
@@ -381,6 +395,24 @@ impl Instances {
                 stats.triangles += n * (l.len / 3) as usize;
             }
             debug_assert_eq!(front, back);
+            if let Some(prev) = &mut self.previous {
+                for (i, item) in b.items.iter().enumerate() {
+                    prev[b.base as usize + i] = item.0;
+                }
+            }
+        }
+        if self.previous.is_some() {
+            let bytes = std::mem::size_of_val(self.old_rows.as_slice());
+            // SAFETY: the previous-camera records follow the maximum caster allocation.
+            unsafe {
+                (ctx.api().queue_write_buffer)(
+                    ctx.queue(),
+                    buffer.0,
+                    (1 + (1 + self.layers) * stats.instances) as u64 * 48,
+                    self.old_rows.as_ptr().cast(),
+                    bytes,
+                );
+            }
         }
         for b in &mut self.batches {
             // Reuse the camera permutation (including the hidden suffix) if every
@@ -442,6 +474,7 @@ impl Instances {
                 )
             };
         }
+        stats.instance_bytes += std::mem::size_of_val(self.old_rows.as_slice());
         std::mem::swap(&mut self.scratch, &mut self.last);
         Ok(())
     }
@@ -458,6 +491,15 @@ impl Instances {
                 Visibility::Compute(gpu) => return gpu.bind(ctx, p),
                 Visibility::Cpu(buffer) => buffer,
             };
+            if self.previous.is_some() {
+                (ctx.api().render_pass_encoder_set_vertex_buffer)(
+                    p,
+                    4,
+                    buffer.0,
+                    (1 + (1 + self.layers) * self.stats.instances) as u64 * 48,
+                    (self.stats.instances + 1) as u64 * 48,
+                );
+            }
             (ctx.api().render_pass_encoder_set_vertex_buffer)(
                 p,
                 1,
@@ -567,7 +609,7 @@ impl MeshPass<'_> {
             self.shadow.is_some(),
             self.blend.is_some(),
             self.post.as_ref().map(|p| p.settings),
-            self.post.as_ref().is_some_and(|p| p.indirect().is_some()),
+            self.post.as_ref().is_some_and(|p| p.has_ao()),
             self.grid.as_ref().map(|g| g.mode()).unwrap_or_default(),
         )?;
         s.visibility = Visibility::Compute(Box::new(cull::Cull::new(
@@ -627,6 +669,9 @@ impl MeshPass<'_> {
                 rows_of(m),
                 batch.local.world(m)?,
             ));
+        }
+        if let Some(h) = &mut self.temporal {
+            h.changed |= !pending.is_empty();
         }
         for (i, slot, m, bounds) in pending {
             if let Visibility::Compute(gpu) = &mut state.visibility {

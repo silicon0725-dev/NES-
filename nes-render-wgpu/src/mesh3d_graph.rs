@@ -9,11 +9,15 @@ pub(super) enum Pass {
     Cull,
     ClusterLights,
     Shadow,
+    WaterBed,
     Opaque,
     Ssao,
     Bilateral,
     ApplyAo,
+    WaterSsr,
     Transparent,
+    TaaResolve,
+    StoreHistory,
     BloomExtract,
     BlurX,
     BlurY,
@@ -34,17 +38,25 @@ enum Resource {
     Atlas,
     Rows,
     Indirect,
+    BedColor,
+    BedDepth,
     ShadowDepth,
     Depth,
     OpaqueColor,
     IndirectLight,
     RawAo,
     FilteredAo,
+    WaterSurface,
     Shaded,
+    Reflected,
     Composited,
     Bright,
     Horizontal,
     Bloom,
+    MotionVectors,
+    PriorHistory,
+    NextHistory,
+    Stabilized,
     ToneMapped,
     DisplayColor,
     Staging,
@@ -70,6 +82,7 @@ impl Node {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Step {
     pub resolve_color: bool,
+    pub keep_samples: bool,
     pub pass: Pass,
     pub load_color: bool,
     pub load_depth: bool,
@@ -86,9 +99,16 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    /// The scene stays multisampled across all in-place edits. Only its final
-    /// writer resolves to the single-sample target consumed by post or readback.
+    /// Only a later transparent draw needs the per-sample color after SSR.
     pub fn enable_msaa(&mut self) {
+        if let Some(i) = self.steps.iter().position(|s| s.pass == Pass::WaterSsr) {
+            self.steps[i - 1].resolve_color = true;
+            if !self.ranges.contains_key(&Resource::Composited) {
+                return;
+            }
+            self.steps[i - 1].keep_samples = true;
+            self.steps[i].load_color = true;
+        }
         let last = self
             .steps
             .iter_mut()
@@ -112,7 +132,9 @@ impl Graph {
                 "SSAO requires linear post".into(),
             ));
         }
-        let solid = if ssao { Shaded } else { OpaqueColor };
+        let lit_color = if ssao { Shaded } else { OpaqueColor };
+        let ssr = post.is_some_and(|p| p.ssr);
+        let solid = if ssr { Reflected } else { lit_color };
         let output = if blend { Composited } else { solid };
         let mut nodes = vec![Node::new(
             Readback,
@@ -120,6 +142,17 @@ impl Graph {
             &[Staging],
         )];
         if let Some(settings) = post {
+            let output = if settings.taa {
+                nodes.push(Node::new(
+                    TaaResolve,
+                    &[Frame, output, Depth, MotionVectors, PriorHistory],
+                    &[Stabilized],
+                ));
+                nodes.push(Node::new(StoreHistory, &[Stabilized], &[NextHistory]));
+                Stabilized
+            } else {
+                output
+            };
             let tone_output = if settings.fxaa {
                 nodes.push(Node::new(Fxaa, &[ToneMapped], &[DisplayColor]));
                 ToneMapped
@@ -157,6 +190,13 @@ impl Graph {
             inputs.extend([solid, Depth]);
             nodes.push(Node::new(Transparent, &inputs, &[Composited]));
         }
+        if ssr {
+            nodes.push(Node::new(
+                WaterSsr,
+                &[Frame, Depth, lit_color, IndirectLight, WaterSurface],
+                &[Reflected],
+            ));
+        }
         if ssao {
             nodes.push(Node::new(
                 ApplyAo,
@@ -165,14 +205,22 @@ impl Graph {
             ));
             nodes.push(Node::new(Bilateral, &[Frame, Depth, RawAo], &[FilteredAo]));
             nodes.push(Node::new(Ssao, &[Frame, Depth], &[RawAo]));
-            nodes.push(Node::new(
-                Opaque,
-                &lit,
-                &[OpaqueColor, Depth, IndirectLight],
-            ));
-        } else {
-            nodes.push(Node::new(Opaque, &lit, &[OpaqueColor, Depth]));
         }
+        if post.is_some_and(|p| p.needs_bed()) {
+            nodes.push(Node::new(WaterBed, &lit, &[BedColor, BedDepth]));
+            lit.extend([BedColor, BedDepth]);
+        }
+        let mut outputs = vec![OpaqueColor, Depth];
+        if ssao || ssr {
+            outputs.push(IndirectLight);
+        }
+        if ssr {
+            outputs.push(WaterSurface);
+        }
+        if post.is_some_and(|s| s.taa) {
+            outputs.push(MotionVectors);
+        }
+        nodes.push(Node::new(Opaque, &lit, &outputs));
         if shadows {
             nodes.push(Node::new(Shadow, &draw, &[ShadowDepth]));
         }
@@ -185,7 +233,7 @@ impl Graph {
     }
 
     fn compile(mut pending: Vec<Node>) -> Result<Self, String> {
-        let mut ready = BTreeSet::from([Frame, Models, Geometry, Atlas, Emitters]);
+        let mut ready = BTreeSet::from([Frame, Models, Geometry, Atlas, Emitters, PriorHistory]);
         let mut known = ready.clone();
         let mut passes = BTreeSet::new();
         for node in &pending {
@@ -233,6 +281,7 @@ impl Graph {
         for (i, n) in nodes.iter().enumerate() {
             let previous = match n.pass {
                 Pass::ApplyAo => Some(OpaqueColor),
+                Pass::Transparent if ranges.contains_key(&Reflected) => Some(Reflected),
                 Pass::Transparent if ranges.contains_key(&Shaded) => Some(Shaded),
                 Pass::Transparent => Some(OpaqueColor),
                 _ => None,
@@ -242,17 +291,21 @@ impl Graph {
                     return Err(format!("in-place composite would overwrite live {r:?}"));
                 }
             }
-            let depth = if n.pass == Pass::Shadow {
+            let depth = if n.pass == Pass::WaterBed {
+                BedDepth
+            } else if n.pass == Pass::Shadow {
                 ShadowDepth
             } else {
                 Depth
             };
             steps.push(Step {
                 resolve_color: false,
+                keep_samples: false,
                 pass: n.pass,
                 load_color: previous.is_some(),
                 load_depth: n.pass == Pass::Transparent,
-                store_depth: n.writes.contains(&depth) && ranges[&depth].1 > i,
+                store_depth: (n.writes.contains(&depth) || n.pass == Pass::Transparent)
+                    && ranges[&depth].1 > i,
             });
         }
         Ok(Self {
@@ -275,7 +328,10 @@ impl fmt::Display for Graph {
             if n.pass == Pass::Shadow && self.shadow_maps > 1 {
                 write!(f, " CSM×{}", self.shadow_maps)?;
             }
-            if matches!(n.pass, Pass::Shadow | Pass::Opaque | Pass::Transparent) {
+            if matches!(
+                n.pass,
+                Pass::Shadow | Pass::WaterBed | Pass::Opaque | Pass::Transparent
+            ) {
                 write!(
                     f,
                     " depth={}/{}",
@@ -388,6 +444,112 @@ mod tests {
                 .map(|s| s.pass)
                 .collect();
             assert_eq!(resolves, [writer]);
+        }
+    }
+    #[test]
+    fn temporal_history_is_separate_and_depth_survives_blending() {
+        for alpha in [true, false] {
+            let post = super::super::PostProcess3D {
+                taa: true,
+                bloom: 0.2,
+                ..Default::default()
+            };
+            let g =
+                Graph::build(false, false, alpha, Some(post), false, LightMode3D::Forward).unwrap();
+            let i = g.steps.iter().position(|s| s.pass == TaaResolve).unwrap();
+            assert_eq!(
+                g.steps[i - 1].pass,
+                if alpha { Transparent } else { Opaque }
+            );
+            assert!(g.steps[i - 1].store_depth);
+            assert_eq!(g.ranges[&Depth].1, i);
+            assert!(g.ranges[&PriorHistory].1 < g.ranges[&NextHistory].0);
+            assert!(g
+                .nodes
+                .iter()
+                .find(|n| n.pass == BloomExtract)
+                .unwrap()
+                .reads
+                .contains(&Stabilized));
+        }
+    }
+    #[test]
+    fn foam_and_refraction_share_one_bed() {
+        for foam in [true, false] {
+            for refraction in [true, false] {
+                let post = super::super::PostProcess3D {
+                    foam,
+                    refraction,
+                    ..Default::default()
+                };
+                let graph =
+                    Graph::build(false, false, false, Some(post), false, LightMode3D::Forward)
+                        .unwrap();
+                assert_eq!(
+                    graph.steps.iter().filter(|s| s.pass == WaterBed).count(),
+                    usize::from(foam || refraction)
+                );
+            }
+        }
+    }
+    #[test]
+    fn bed_is_sampled_only_by_opaque_and_never_resolved() {
+        for ssr in [true, false] {
+            let post = super::super::PostProcess3D {
+                refraction: true,
+                ssr,
+                ..Default::default()
+            };
+            let mut g = Graph::build(
+                true,
+                true,
+                true,
+                Some(post),
+                true,
+                LightMode3D::Clustered { measure: false },
+            )
+            .unwrap();
+            g.enable_msaa();
+            let bed = g.steps.iter().position(|s| s.pass == WaterBed).unwrap();
+            assert_eq!(g.steps[bed + 1].pass, Opaque);
+            assert!(g.steps[bed].store_depth && !g.steps[bed].resolve_color);
+            for r in [BedDepth, BedColor] {
+                assert_eq!(g.ranges[&r], (bed, bed + 1));
+            }
+            for r in [ShadowDepth, LightMasks, Indirect] {
+                assert!(g.nodes[bed].reads.contains(&r));
+            }
+        }
+    }
+    #[test]
+    fn water_reflects_opaque_hdr_before_blending() {
+        for ao in [false, true] {
+            for alpha in [false, true] {
+                let post = super::super::PostProcess3D {
+                    ssr: true,
+                    bloom: 0.2,
+                    ..Default::default()
+                };
+                let mut g =
+                    Graph::build(true, true, alpha, Some(post), ao, LightMode3D::Forward).unwrap();
+                g.enable_msaa();
+                let i = g.steps.iter().position(|s| s.pass == WaterSsr).unwrap();
+                assert_eq!(g.ranges[&WaterSurface], (2, i));
+                assert_eq!(g.ranges[&Depth].1, i + usize::from(alpha));
+                assert_eq!(g.steps[i - 1].pass, if ao { ApplyAo } else { Opaque });
+                assert!(g.steps[i - 1].resolve_color);
+                assert_eq!(g.steps[i - 1].keep_samples, alpha);
+                assert_eq!(g.steps[i].load_color, alpha);
+                assert!(!g.steps[i].resolve_color);
+                assert_eq!(
+                    g.steps.iter().filter(|s| s.resolve_color).count(),
+                    1 + usize::from(alpha)
+                );
+                assert_eq!(
+                    g.steps[i + 1].pass,
+                    if alpha { Transparent } else { BloomExtract }
+                );
+            }
         }
     }
     #[test]

@@ -1,7 +1,7 @@
 @group(0) @binding(0) var albedo: texture_2d<f32>;
 @group(0) @binding(1) var nearest: sampler;
 
-@group(1) @binding(0) var<uniform> frame: array<vec4f,24>;
+@group(1) @binding(0) var<uniform> frame: array<vec4f,30>;
 struct Model { @location(3) x:vec4f, @location(4) y:vec4f, @location(5) z:vec4f }
 fn world(m:Model,p:vec4f)->vec4f {return vec4f(dot(m.x,p),dot(m.y,p),dot(m.z,p),1.);}
 fn world_normal(m:Model,n:vec3f)->vec3f {
@@ -28,14 +28,14 @@ struct ShadowOut { @builtin(position) position: vec4f, @location(0) mapping: vec
 
 struct Out {
     @builtin(position) position: vec4f,
-    @location(0) color: vec3f,
+    @location(0) color: vec4f, // w: apply camera fog only to main geometry
     @location(1) mapping: vec4f,
     @location(2) shadow: vec4f,
     @location(3) world: vec3f,
     @location(4) normal: vec3f,
     @location(5) direct_rgb: vec4f,
     @location(6) ambient: vec4f,
-    @location(7) @interpolate(flat) pos0: vec4f,
+    @location(7) prior_clip: vec4f,
     @location(8) @interpolate(flat) rgb0: vec4f,
     @location(9) @interpolate(flat) axis0: vec4f,
     @location(10) @interpolate(flat) pos1: vec4f,
@@ -48,9 +48,24 @@ struct Out {
 
 @vertex fn vs_main(@builtin(vertex_index) id: u32,model:Model,
     @location(0) local:vec4f,@location(1) normal:vec4f,@location(2) color:vec4f,@location(7) mapping:vec4f)->Out {
+    return project_mesh(id,model,local,normal,color,mapping);
+}
+// Keep the same draw list, clipping all three vertices of each water face.
+@vertex fn vs_bed(@builtin(vertex_index) id: u32,model:Model,
+    @location(0) local:vec4f,@location(1) normal:vec4f,@location(2) color:vec4f,@location(7) mapping:vec4f)->Out {
+    if color.w < -65536. {
+        var clipped:Out;
+        clipped.position=vec4f(0.,0.,-1.,1.);
+        return clipped;
+    }
+    var bed=project_mesh(id,model,local,normal,color,mapping);
+    bed.color.w=0.;
+    return bed;
+}
+fn project_mesh(id:u32,model:Model,local:vec4f,normal:vec4f,color:vec4f,mapping:vec4f)->Out {
     let right=frame[0]; let up=frame[1]; let forward=frame[2]; let light=frame[3];
     let ambient=frame[4]; let sunlight=frame[5];
-    let p0=frame[6]; let c0=frame[7]; let a0=frame[8];
+    let c0=frame[7]; let a0=frame[8];
     let p1=frame[9]; let c1=frame[10]; let a1=frame[11];
     var pos=world(model,local);
     var normal_in=normal.xyz;
@@ -68,7 +83,7 @@ struct Out {
         let sky = (vec3f(18,33,65) + vec3f(29,60,57) * (0.5 - xy.y * 0.5)) / 255.;
         var sky_out: Out;
         sky_out.position = vec4f(xy, 0.999999, 1.);
-        sky_out.color = sky;
+        sky_out.color = vec4f(sky,0.);
         sky_out.ambient = vec4f(vec3f(1.),env.x);
         sky_out.direct_rgb.w = env.y;
         sky_out.axis0.w = env.z;
@@ -84,7 +99,8 @@ struct Out {
     }
     let distance = dot(pos, forward);
     // Infinite far plane, WebGPU depth in [0,1], near distance in light.w.
-    let clip = vec4f(dot(pos,right), dot(pos,up), distance - light.w, distance);
+    let xy=vec2f(dot(pos,right), dot(pos,up))+frame[25].xy*distance;
+    let clip = vec4f(xy, distance - light.w, distance);
     // Pack response in the spare normal/color lanes; position.w stays homogeneous.
     let unlit = color.w > 0.5;
     let n = select(world_normal(model,normal_in), vec3f(0.), unlit);
@@ -92,14 +108,14 @@ struct Out {
     let direct = max(0.,dot(n,light.xyz));
     // Orthogonal view rows include projection scale. Undo it to recover the eye.
     var eye = vec3f(0.);
-    if color.w < 0. {
+    if color.w < 0. || frame[24].x!=0. {
         eye = -right.xyz * (right.w / dot(right.xyz,right.xyz))
             - up.xyz * (up.w / dot(up.xyz,up.xyz))
             - forward.xyz * (forward.w / dot(forward.xyz,forward.xyz));
     }
-    return Out(clip, color.rgb, uv,vec4f(light_space(pos.xyz,light.xyz),direct),
+    return Out(clip, vec4f(color.rgb,1.), uv,vec4f(light_space(pos.xyz,light.xyz),direct),
         pos.xyz, n, vec4f(select(sunlight.rgb * direct,sunlight.rgb,color.w<0.),env.y),
-        vec4f(select(fill,ambient.rgb,color.w<0.),env.x), p0,c0,a0,p1,c1,a1,
+        vec4f(select(fill,ambient.rgb,color.w<0.),env.x), vec4f(0.),c0,a0,p1,c1,a1,
         vec4f(eye,color.w),vec4f(light.xyz,normal.w));
 }
 
@@ -286,13 +302,20 @@ fn coverage(p:vec2i, flags:u32, alpha:f32, front:bool) -> f32 {
         _ = coverage(p,flags,a,front);
     }
 }
-// Only the opaque SSAO pipelines bind both outputs. The second target stores
-// exactly the part of scene radiance that screen-space occlusion may remove.
-struct Shading { @location(0) color:vec4f, @location(1) indirect:vec4f }
+// Keep the single-target and AO-only entry points independent of the water MRT.
+struct IndirectOutput { @location(0) color:vec4f, @location(1) indirect:vec4f }
+struct Shading { @location(0) color:vec4f, @location(1) indirect:vec4f, @location(2) water:vec4f }
+fn shaded(color:vec4f, indirect:vec4f)->Shading { return Shading(color,indirect,vec4f(0.)); }
+fn indirect_only(s:Shading)->IndirectOutput {return IndirectOutput(s.color,s.indirect);}
 fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
+    let s=material_surface(in,visibility,g,front);
+    if frame[24].x==0. || in.color.w<0.5 {return s;}
+    return fog_surface(in,s);
+}
+fn material_surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
     let env=vec4f(in.ambient.w,in.direct_rgb.w,in.axis0.w,in.axis1.w);
-    if in.mapping.z < 0. && env.z < 0. { return Shading(display_color(day_sky(normalize(in.world),in.sun_emission.xyz,true)),vec4f(0.)); }
-    if in.mapping.z < 0. { return Shading(display_color(environment(env,normalize(in.world),0)),vec4f(0.)); }
+    if in.mapping.z < 0. && env.z < 0. { return shaded(display_color(day_sky(normalize(in.world),in.sun_emission.xyz,true)),vec4f(0.)); }
+    if in.mapping.z < 0. { return shaded(display_color(environment(env,normalize(in.world),0)),vec4f(0.)); }
     if in.eye_mode.w < -65536. {return lake_surface(in,env,visibility);}
     var b: Brdf;
     var opacity=1.;
@@ -303,7 +326,7 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
         var n = normalize(in.normal);
         var ao = 1.;
         var emissive = vec3f(0.);
-        var base = linear_rgb(in.color);
+        var base = linear_rgb(in.color.rgb);
         if in.mapping.z > 1.5 {
             let p = material_origin(in.mapping);
             let uv = in.mapping.xy;
@@ -330,17 +353,17 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
             let fill = in.ambient.rgb;
             let fresnel = mix(vec3f(0.04),base,metal);
             let ibl = (base*(1.-metal)*fill + fresnel*mix(spec,fill,rough*rough))*ao;
-            return Shading(vec4f(display_color(direct+local+ibl+emissive+base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
+            return shaded(vec4f(display_color(direct+local+ibl+emissive+base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
         }
         if env.z > 0. {
             let ibl = image_light(env,b,rough)*ao;
-            return Shading(vec4f(display_color(direct + local + ibl + emissive + base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
+            return shaded(vec4f(display_color(direct + local + ibl + emissive + base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
         }
-        return Shading(vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity),
+        return shaded(vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity),
                        vec4f(base*in.ambient.rgb*ao,0.));
     }
     let illumination = accumulate(in,b,in.ambient.rgb + in.direct_rgb.rgb * visibility);
-    var pigment = in.color;
+    var pigment = in.color.rgb;
     if LINEAR_OUTPUT { pigment = linear_rgb(pigment); }
     let lit = pigment * illumination;
     let indirect = select(vec3f(0.),pigment * max(in.ambient.rgb-in.sun_emission.w,vec3f(0.)),
@@ -349,20 +372,26 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
         let p=material_origin(in.mapping);
         let base = rgba(p,in.mapping.xy,vec3f(1.),g,LINEAR_OUTPUT);
         let alpha = coverage(p,record(p).w,base.a,front);
-        if LINEAR_OUTPUT { return Shading(vec4f(display_color(lit * base.rgb).rgb,alpha),vec4f(indirect*base.rgb,0.)); }
-        return Shading(vec4f(lit * base.rgb,alpha),vec4f(0.));
+        if LINEAR_OUTPUT { return shaded(vec4f(display_color(lit * base.rgb).rgb,alpha),vec4f(indirect*base.rgb,0.)); }
+        return shaded(vec4f(lit * base.rgb,alpha),vec4f(0.));
     }
-    if LINEAR_OUTPUT { return Shading(display_color(lit),vec4f(indirect,0.)); }
-    return Shading(vec4f(lit, 1.),vec4f(0.));
+    if LINEAR_OUTPUT { return shaded(display_color(lit),vec4f(indirect,0.)); }
+    return shaded(vec4f(lit, 1.),vec4f(0.));
 }
 
 @fragment fn fs_main(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f {
     return surface(in,1.,gradients(in),front).color;
 }
-@fragment fn fs_indirect(in: Out, @builtin(front_facing) front:bool) -> Shading {
+@fragment fn fs_indirect(in: Out, @builtin(front_facing) front:bool) -> IndirectOutput {
+    return indirect_only(surface(in,1.,gradients(in),front));
+}
+@fragment fn fs_reflect(in: Out, @builtin(front_facing) front:bool) -> Shading {
     return surface(in,1.,gradients(in),front);
 }
-@fragment fn fs_indirect_shadow(in: Out, @builtin(front_facing) front:bool) -> Shading {
+@fragment fn fs_indirect_shadow(in: Out, @builtin(front_facing) front:bool) -> IndirectOutput {
+    return indirect_only(shadowed(in,front));
+}
+@fragment fn fs_reflect_shadow(in: Out, @builtin(front_facing) front:bool) -> Shading {
     return shadowed(in,front);
 }
 @fragment fn fs_shadow(in: Out, @builtin(front_facing) front:bool) -> @location(0) vec4f {

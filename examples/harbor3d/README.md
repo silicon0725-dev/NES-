@@ -1,5 +1,104 @@
 # NES 3D · 港湾场景示例
 
+## v0.38 · 独立物体运动向量
+
+--wgpu --post --taa 自动使用运动向量。--motion-vectors 隐含 --taa，但显示诊断颜色。PNG 比较 max(0, t−1/30) 和 t 两个时刻，需指定正的 --time；--stream 和 --view 比较相邻绘制。首帧、重置帧和静止区域为黑；向右偏红、向左偏蓝、向上偏绿，向下偏蓝紫。颜色经过色调映射，不能从截图反推精确速度。
+
+~~~sh
+cargo run --locked -- --scene assets/clips.scene --wgpu --post --motion-vectors --time 0.42 --png motion-skin.png
+cargo run --locked -- --scene assets/wave.scene --wgpu --instances --gpu-cull --csm --post --motion-vectors --time 1 --png motion-wave.png
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 --msaa4 --post --refraction --ssr --foam --motion-vectors --graph --time 1 --png motion-lake.png
+cargo test --locked motion_vectors_follow -- --ignored --test-threads=1
+~~~
+
+- Opaque 同时写 MotionVectors（RGBA16Float）。xy 是从当前像素回到上一帧的 UV 偏移，去除采样抖动；z 是预计上一帧视深；w 是有效覆盖率。TaaResolve 先处理 MSAA 覆盖率，再按历史深度和邻域颜色拒绝错误样本。单采样速度附件增加 8 字节/像素，MSAA 4× 另需多采样附件。
+- CPU 与 GPU 剔除均以批次和源实例序号保留历史，再按当前可见顺序输出旧矩阵。GPU 在 scatter 时同步更新不可见物体；CPU 路径每帧另上传旧矩阵数组。实例模式复用静态局部顶点，非实例模式保留上一帧的 GPU 顶点（48 字节/顶点），首帧全量复制，后续只复制修改范围的包围区间。骨骼蒙皮复用变形后的顶点，水面按前一帧相位重新求位移。
+- 仅追踪不透明和 MASK 的表面运动，不跟踪反射内容、移动阴影、折射或 BLEND 透明层的独立速度。透明层使用背景的运动。拓扑、顶点顺序或源实例身份改变时必须重建或重置历史。LOD 切换按当前局部形状近似上一帧形状。MSAA 边缘可能混合多个表面的速度。
+
+## v0.37 · 相机重投影 TAA
+
+在本目录运行。去掉 --taa 对比单帧基线。--taa 默认关闭，需要 --wgpu --post。
+
+~~~sh
+cargo run --locked -- --scene assets/arcade.scene --wgpu --instances --gpu-cull --csm --post --taa --graph --png arcade-temporal.png
+cargo run --locked -- --scene assets/glass.scene --wgpu --shadows --environment --msaa4 --post --taa --ssao 1 --bloom 0.15 --view
+cargo test --locked taa_accumulates -- --ignored --test-threads=1
+~~~
+
+- Rust：PostProcess3D { taa: true, ..Default::default() }。每个视图独占一个 MeshPass。连续 draw 每次推进一个子像素偏移；顺序固定，8 次循环。截取 PNG 时在相同的动画时间绘制 8 次（含读回，非单帧成本）。--stream 每行只绘制一次；预览相机和时间停下后补足采样。
+- 透明混合后、Bloom 和色调映射前执行 TaaResolve。用场景深度和相邻两帧相机矩阵计算像素位移，按深度过滤四个历史采样点，在当前 3×3 邻域内裁剪 HDR 颜色，随运动和颜色差降低历史权重。StoreHistory 写回颜色与对数深度。两张额外的 RGBA16Float 附件合计约 16 字节/像素，800×600 约 7.32 MiB，不含驱动开销。
+- 新视图、明显的镜头切换、预览倒放或跳进超过 0.75 秒会从首样本开始。应用切场景、传送、小幅切镜或突然换光时应主动调用 MeshPass::reset_history()。相机使用正交的视图基向量，投影抖动不改变用于剔除和阴影的相机行。
+- v0.37 最初只重建相机运动，v0.38 起由上述运动附件提供位移。动态几何采用深度拒绝与颜色约束，快速运动、同深度变色和无独立深度的透明层仍可能拖影。支持与 MSAA、FXAA 叠加，但应先单独评估 TAA，避免额外开销和模糊。
+
+## v0.36 · 距离雾、高度雾与大气透视
+
+在本目录运行。下例为 17:00 的湖谷，近处 6 个世界单位保留清晰，高于世界 Y=2.6 的空气逐渐变稀。移除所有 --fog 开头的参数即可对照无雾基线。改为 --sky 17 --day-seconds 60 并把 --png valley.png 换为 --view，可观察昼夜变化。
+
+~~~sh
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 17 --post --foam --refraction --ssr --fxaa --fog 0.058 --fog-base 2.6 --fog-falloff 0.6 --fog-start 6 --png valley.png
+cargo run --locked -- --scene assets/glass.scene --wgpu --shadows --environment --msaa4 --post --fog-start 3 --fog-end 14 --ssao 1 --png glass-fog.png
+cargo test --locked fog_distance -- --ignored --test-threads=1
+~~~
+
+| 参数（放在 --post 后） | 说明 |
+|---|---|
+| --fog D | 指数雾消光系数，每世界单位 0–1000。D=0 且无终点时关闭。 |
+| --fog-start S | 从相机沿视线跳过的无雾距离，默认 0。 |
+| --fog-end E | 线性雾的终点；非零时必须比 S 至少大 0.000001，不能同时指定正的 D。 |
+| --fog-base H | 世界 Y 高度，低于此值保持最大密度，默认 0。 |
+| --fog-falloff K | 高度衰减系数 0–1000；0 表示均匀雾，正数表示密度随高度按指数下降。 |
+
+Rust 入口为 PostProcess3D { fog: Fog3D { density: 0.058, start: 6., base: 2.6, falloff: 0.6, ..Default::default() }, ..Default::default() }。旧的完整初始化器需补 fog: Default::default()。
+
+- 对视线上的高度密度做解析积分，线性和指数模式均使用积分后的等效距离。开启高度衰减后，高处的线性雾可能在实际距离超过 E 时仍未达到完全遮蔽。
+- 在线性 HDR 材质阶段合成，不增加全屏附件或额外绘制。程序化天空提供随太阳变化的雾色，环境贴图使用模糊的地平线颜色，其他场景根据环境光和方向光估计。天空本身不再覆盖雾色。
+- 透明物体按各自片元距离加雾后混合。WaterBed 不重复加大气雾，水面透射和反射按水面位置处理。SSR 反射源仍来自当前相机看到的带雾画面，并非沿反射路径重新积分。
+- 这是解析雾，不是体积光追；不包含局部雾团、云层或体积阴影。
+
+## v0.35 · 岸线与物体接触泡沫
+
+在本目录运行。场景中两块礁石固定，橙色浮标按 4 秒周期升降。去掉 --foam 得到同机位基线，或把 --png foam-view.png 换成 --time 1 --png lifted.png 查看浮标离水。使用 --view 时为可旋转的交互相机。
+
+~~~sh
+cargo run --locked -- --scene assets/foam.scene --wgpu --instances --sky 14 --post --refraction --ssr --foam --fxaa --png foam-view.png
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 --post --foam --graph --view
+cargo test --locked water_ -- --ignored --test-threads=1
+~~~
+
+- --foam 默认关闭，需要 --wgpu --post，可独立于 --refraction 和 --ssr 使用。Rust：PostProcess3D { foam: true, ..Default::default() }。旧的完整字面量需补 foam: false。
+- 按水面与无水背景的深度差估计接触带，叠加世界空间噪声和周期波纹。复用 12 秒水面时钟；低角度做了距离限制。泡沫受环境光、日照和阴影影响，并按覆盖率减弱透射和倒影。
+- 与折射共用 WaterBed；两者同时开启只进行一次背景预渲染，不新增纹理。只开启泡沫仍需该阶段的几何和附件成本。细节见下文。
+- 这是当前帧的屏幕空间近似。非常浅的水底也会产生泡沫，遮挡、低视角和细薄模型可能导致局部缺失。它不是流体模拟，没有惯性尾流、粒子飞溅或物理浮力。浮标运动由场景动画驱动。
+
+## v0.34 · 水面折射与水下吸收
+
+在本目录运行。--refraction 与 --ssr 是独立的 --post 开关：前者显示水下物体，后者显示水面倒影。只观察折射时去掉 --ssr；将 --png lake-bed.png 换成 --view 可移动相机。
+
+~~~sh
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 --post --ssr --refraction --fxaa --graph --png lake-bed.png
+cargo test --locked water_ -- --ignored --test-threads=1
+~~~
+
+- 默认关闭。Rust 使用 PostProcess3D { refraction: true, ..Default::default() }。完整手写的初始化器需要补 refraction: false。
+- WaterBed 在主不透明阶段之前，复用同一相机、可见列表、光照和阴影，裁掉水面顶点，记录其余不透明和通过 MASK 测试的片元。主阶段使用单独的纹理绑定读取这张背景，不需要 CPU 回读。BLEND 透明层仍在水面后绘制，不参与折射。
+- 从空气向水面看，折射率取 1.333。依据波纹法线投射透射线，最多 24 次步进和 8 次二分。每世界单位 RGB 消光系数为 (1.65, 0.76, 0.54)，按 Beer–Lambert 计算透射率；水越深，红色衰减越快。吸收只作用于透射光，不会给太阳高光或倒影染色。
+- 这是单层屏幕空间近似。越界和不可靠的交点退回原像素的水底颜色；原像素也看不到水底时保留水体底色。遮挡和视口边缘可能出现断续，不支持水下相机、多层水体或体积散射。
+- 代价为额外一次不透明几何提交，以及可复用的单采样 RGBA16Float 和 Depth32Float 两张纹理（合计 12 字节/像素，800×600 约 5.49 MiB，不计驱动开销）。即使没有水，显式开启仍会执行预渲染。DrawStats3D 的主视图计数不含这次重复提交。
+
+## v0.33 · 水面屏幕空间反射（SSR）
+
+在本目录运行；去掉 `--ssr` 即为同一镜头的天空反射基线。把最后的 `--png lake-ssr.png` 换成 `--view` 可以绕湖观察，或在 --graph 后加 --time 0.25 对比波纹。
+
+~~~sh
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 --post --ssr --fxaa --graph --png lake-ssr.png
+cargo test --locked water_ssr_reflects -- --ignored --test-threads=1
+~~~
+
+- 默认关闭；要求 --wgpu --post。Rust 入口是 PostProcess3D { ssr: true, ..Default::default() }。手工列出全部字段的旧初始化器需补 ssr: false。
+- WaterSsr 在 Opaque 和可选的 ApplyAo 之后、Transparent 和 Bloom 之前运行。沿波纹反射方向在当前帧深度图上追踪，最多 72 次步进和 5 次二分。只替换命中的天空反射项，不覆盖太阳高光、直接光或浅水颜色。
+- 只反射当前镜头可见的不透明物体和通过测试的 MASK 片元。不反射 BLEND 透明层或水面本身。屏幕外、深度不匹配、部分覆盖的多采样岸线和未命中区域保留环境反射。边缘和远距离渐隐。没有历史帧或离屏场景信息，细小物体和遮挡交界处可能断续。
+- 单采样时，在已有 HDR 场景外需要间接光、天空贡献和反射结果三张全分辨率 RGBA16Float 纹理（约 24 字节/像素；SSAO 已开时复用间接光）。4× MSAA 还为前两张分配多采样附件；仅后续有透明物体时保留逐样本颜色并再次解析。用 --graph 查看实际顺序。
+
 ## v0.32 · 动态湖面
 
 在本目录运行。静态对照仍是 `alpine.scene`，动态版为 `water.scene`。两者由同一脚本生成，不需要额外的水面纹理。
@@ -18,7 +117,7 @@ terrain root alpine.png 32 11 200 126 water 1.95
 - 水位取值 (0, 最大高度]，必须覆盖至少一个高度样本。自动创建与地形同父节点的 lake 网格。建议用水平、单位缩放的地形；波幅、波长与水深按局部单位设计。水深是静水位与原始高度图之差，不是屏幕空间深度；粗 LOD 的岸线可能略有偏差。
 - 按最粗的 4×4 格范围剔除完全干燥区域，保留共享边界。三组 Gerstner 波在顶点阶段计算，近岸减弱；片元阶段叠加细波、菲涅耳反射、太阳高光和浅水颜色。水面接收阴影但不写入阴影深度；提交统计仍包含被裁掉的投影三角形。
 - 依赖 wgpu；软件光栅路径仅显示静态基色。复用 --time、--stream、--view 的秒数，不需要重传几何。固定天空和镜头时每 12 秒重复。可将第一条命令中的 --png 替换成 --time 0.25 --png 比较波形。使用 Rust API 时，普通 Vertex3D 的 water_depth 设为 None，水面三顶点均填 Some(有符号深度)，绘制前调用 MeshPass::set_water_time。
-- 当前是写深度的不透明近似，只反射天空或 HDR 环境，不含场景物体倒影、折射、浮力或水下视角。
+- 水面是写深度的不透明近似。默认只反射天空或 HDR 环境；场景物体倒影需开启上面的 SSR。自 v0.34 起可单独启用折射；尚不支持浮力或水下视角。
 
 ## v0.31 · 高度图地形与雪山湖谷
 

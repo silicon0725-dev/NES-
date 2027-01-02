@@ -66,7 +66,7 @@ mod graph;
 pub use cluster::{ClusterStats3D, LightMode3D};
 #[path = "mesh3d_post.rs"]
 mod post;
-pub use post::{PostProcess3D, Ssao3D};
+pub use post::{Fog3D, PostProcess3D, Ssao3D};
 
 /// Optional features for a fixed-size offscreen pass. Defaults preserve RGBA8 output.
 #[derive(Default)]
@@ -85,7 +85,10 @@ mod instances;
 pub use instances::{DrawStats3D, InstanceBatch3D, Lod3D};
 #[path = "mesh3d_csm.rs"]
 mod csm;
-const FRAME_BYTES: u64 = 24 * 16;
+#[path = "mesh3d_temporal.rs"]
+mod temporal;
+const FRAME_ROWS: usize = 30;
+const FRAME_BYTES: u64 = FRAME_ROWS as u64 * 16;
 
 /// Additional offscreen effects; defaults keep the original shadow path.
 #[derive(Default)]
@@ -253,6 +256,13 @@ impl ShadowMap {
         }
     }
 }
+struct WaterBed {
+    color: Handle,
+    depth: Handle,
+    pipeline: Handle,
+    // Bound only while shading the main opaque pass, never while writing the bed.
+    receiver_group: Handle,
+}
 /// Offscreen renderer for one fixed-size triangle list, reused across camera updates.
 pub struct MeshPass<'a> {
     ctx: &'a GpuContext,
@@ -261,11 +271,14 @@ pub struct MeshPass<'a> {
     graph: graph::Graph,
     grid: Option<cluster::Grid>,
     post: Option<post::Post>,
+    bed: Option<WaterBed>,
     pipeline: Handle,
     blend: Option<Handle>,
     queues: DrawQueues,
     view: Handle,
     vertices: Handle,
+    prior_vertices: Option<Handle>,
+    dirty_vertices: Option<std::ops::Range<u64>>,
     frame: Handle,
     frame_group: Handle,
     instances: instances::Instances,
@@ -274,6 +287,7 @@ pub struct MeshPass<'a> {
     texture_stats: TextureStats3D,
     uv: Handle,
     shadow: Option<(ShadowMap, Vec<Handle>)>,
+    temporal: Option<temporal::History>,
     water_phase: f32,
     environment: [f32; 4],
 }
@@ -487,6 +501,8 @@ impl<'a> MeshPass<'a> {
             environment,
             post,
         } = options;
+        let taa = post.is_some_and(|s| s.taa);
+        let ssr = post.is_some_and(|s| s.ssr);
         let shadows = shadows || cascaded;
         let layers = if cascaded { 3 } else { usize::from(shadows) };
         if let Some(settings) = post {
@@ -514,7 +530,8 @@ impl<'a> MeshPass<'a> {
             ao,
             lighting,
         )?;
-        let instances = instances::Instances::new(ctx, vertices, batches, [width, height], layers)?;
+        let instances =
+            instances::Instances::new(ctx, vertices, batches, [width, height], layers, taa)?;
         graph.shadow_maps = layers;
         if msaa4 {
             graph.enable_msaa();
@@ -595,7 +612,7 @@ impl<'a> MeshPass<'a> {
             .transpose()?;
         let tex = ffi::TextureDescriptor {
             usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
-                | if ao {
+                | if ao || ssr || taa {
                     ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING
                 } else {
                     0
@@ -620,33 +637,40 @@ impl<'a> MeshPass<'a> {
         )?;
         // Compile two actual shader variants: Forward retains its original uniform-only layout.
         macro_rules! mesh_shader {
-            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),
-                "\nfn accumulate(in:Out,b:Brdf,initial:vec3f)->vec3f {return initial + local_light(in,in.pos0,in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);}")};
-            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
+            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_fog.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_motion.wgsl"),
+                "\nfn accumulate(in:Out,b:Brdf,initial:vec3f)->vec3f {return initial + local_light(in,frame[6],in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);}")};
+            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_fog.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_motion.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
         }
-        let source = ffi::ShaderSourceWgsl {
-            chain: ffi::ChainedStruct {
-                next: ptr::null_mut(),
-                s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
-            },
-            code: ffi::StringView::from_static(match (post.is_some(), grid.is_some()) {
-                (true, true) => mesh_shader!("true", many),
-                (false, true) => mesh_shader!("false", many),
-                (true, false) => mesh_shader!("true", small),
-                (false, false) => mesh_shader!("false", small),
-            }),
-        };
-        let module_desc = ffi::ShaderModuleDescriptor {
-            next_in_chain: &source as *const ffi::ShaderSourceWgsl as *mut c_void,
-            label: ffi::StringView::from_static("nes-mesh3d-shader"),
-        };
-        // SAFETY: `source` 在本次调用期间存活；wgpu 在创建时同步消费 WGSL 视图。
+        macro_rules! dry {
+            ($linear:literal,$lights:ident) => {concat!(mesh_shader!($linear,$lights),
+                "\nfn foam_mask(i:Out,v:vec3f)->f32{return 0.;} fn transmit(i:Out,n:vec3f,v:vec3f)->Transmission {return Transmission(vec3f(0.),vec3f(0.));}")};
+        }
+        let make_shader = |code: &'static str| -> Result<Handle, BackendError> {
+            let source = ffi::ShaderSourceWgsl {
+                chain: ffi::ChainedStruct {
+                    next: ptr::null_mut(),
+                    s_type: ffi::WGPU_STYPE_SHADER_SOURCE_WGSL,
+                },
+                code: ffi::StringView::from_static(code),
+            };
+            let module_desc = ffi::ShaderModuleDescriptor {
+                next_in_chain: &source as *const ffi::ShaderSourceWgsl as *mut c_void,
+                label: ffi::StringView::from_static("nes-mesh3d-shader"),
+            };
+            // SAFETY: `source` 在本次调用期间存活；wgpu 在创建时同步消费 WGSL 视图。
 
-        let shader = Handle::new(
-            unsafe { (api.device_create_shader_module)(device, &module_desc) },
-            api.shader_module_release,
-            "mesh shader",
-        )?;
+            Handle::new(
+                unsafe { (api.device_create_shader_module)(device, &module_desc) },
+                api.shader_module_release,
+                "mesh shader",
+            )
+        };
+        let shader = make_shader(match (post.is_some(), grid.is_some()) {
+            (true, true) => dry!("true", many),
+            (false, true) => dry!("false", many),
+            (true, false) => dry!("true", small),
+            (false, false) => dry!("false", small),
+        })?;
         let module = shader.0;
         let attrs = [0, 1, 2, 3, 4, 5].map(|i| ffi::VertexAttribute {
             next_in_chain: ptr::null_mut(),
@@ -667,10 +691,20 @@ impl<'a> MeshPass<'a> {
             offset: 0,
             shader_location: 7,
         }];
+        let old_attrs = [8, 9, 10, 11, 12].map(|i| ffi::VertexAttribute {
+            shader_location: i,
+            offset: u64::from(if i < 10 { i - 8 } else { i - 10 }) * 16,
+            ..attrs[0]
+        });
         let buffers = [
             layout(ffi::WGPU_VERTEX_STEP_MODE_VERTEX, &attrs[..3]),
             layout(ffi::WGPU_VERTEX_STEP_MODE_INSTANCE, &attrs[3..]),
             layout(ffi::WGPU_VERTEX_STEP_MODE_VERTEX, &tex_attr),
+            ffi::VertexBufferLayout {
+                array_stride: 48,
+                ..layout(ffi::WGPU_VERTEX_STEP_MODE_VERTEX, &old_attrs[..2])
+            },
+            layout(ffi::WGPU_VERTEX_STEP_MODE_INSTANCE, &old_attrs[2..]),
         ];
         // OptionalBool_True, CompareFunction_Less; stencil Always / Keep.
         let depth = DepthState {
@@ -686,13 +720,14 @@ impl<'a> MeshPass<'a> {
             slope: 0.,
             clamp: 0.,
         };
+        let main_entry = ffi::StringView::from_static(if taa { "vs_motion" } else { "vs_main" });
         let vertex = ffi::VertexState {
             next_in_chain: ptr::null_mut(),
             module,
-            entry_point: ffi::StringView::from_static("vs_main"),
+            entry_point: main_entry,
             constant_count: 0,
             constants: ptr::null(),
-            buffer_count: buffers.len(),
+            buffer_count: if taa { buffers.len() } else { 3 },
             buffers: buffers.as_ptr(),
         };
         let targets = [ffi::ColorTargetState {
@@ -701,7 +736,7 @@ impl<'a> MeshPass<'a> {
             format,
             blend: ptr::null(),
             write_mask: ffi::WGPU_COLOR_WRITE_MASK_ALL,
-        }; 2];
+        }; 4];
         let single = ffi::StringView::from_static(if cascaded {
             "fs_csm"
         } else if shadows {
@@ -712,7 +747,24 @@ impl<'a> MeshPass<'a> {
         let fragment_state = ffi::FragmentState {
             next_in_chain: ptr::null_mut(),
             module,
-            entry_point: if ao {
+            entry_point: if taa {
+                let names = if ssr {
+                    ["motion_water", "motion_water_shadow", "motion_water_csm"]
+                } else if ao {
+                    ["motion_ao", "motion_ao_shadow", "motion_ao_csm"]
+                } else {
+                    ["motion_color", "motion_color_shadow", "motion_color_csm"]
+                };
+                ffi::StringView::from_static(names[if cascaded { 2 } else { usize::from(shadows) }])
+            } else if ssr {
+                ffi::StringView::from_static(if cascaded {
+                    "fs_reflect_csm"
+                } else if shadows {
+                    "fs_reflect_shadow"
+                } else {
+                    "fs_reflect"
+                })
+            } else if ao {
                 ffi::StringView::from_static(if cascaded {
                     "fs_indirect_csm"
                 } else if shadows {
@@ -725,7 +777,14 @@ impl<'a> MeshPass<'a> {
             },
             constant_count: 0,
             constants: ptr::null(),
-            target_count: if ao { 2 } else { 1 },
+            target_count: usize::from(taa)
+                + if ssr {
+                    3
+                } else if ao {
+                    2
+                } else {
+                    1
+                },
             targets: targets.as_ptr(),
         };
         let mut desc = ffi::RenderPipelineDescriptor {
@@ -750,10 +809,84 @@ impl<'a> MeshPass<'a> {
             },
             fragment: &fragment_state,
         };
-        // SAFETY: 各描述符与数组在本次调用期间存活。
-        let pipeline = unsafe { (api.device_create_render_pipeline)(device, &desc) };
-
-        let pipeline = Handle::new(pipeline, api.render_pipeline_release, "mesh pipeline")?;
+        // SAFETY: nested descriptors and shader handles outlive each synchronous call.
+        let create = |d: &ffi::RenderPipelineDescriptor| {
+            Handle::new(
+                unsafe { (api.device_create_render_pipeline)(device, d) },
+                api.render_pipeline_release,
+                "mesh pipeline",
+            )
+        };
+        let (pipeline, bed) = if post.is_some_and(|s| s.needs_bed()) {
+            let color = post::color_target(ctx, [width, height], format, 1)?;
+            let bed_depth = post::color_target(ctx, [width, height], DEPTH32_FLOAT, 1)?;
+            let background = ffi::FragmentState {
+                entry_point: single,
+                target_count: 1,
+                ..fragment_state
+            };
+            desc.fragment = &background;
+            desc.vertex.buffer_count = 3;
+            desc.vertex.entry_point = ffi::StringView::from_static("vs_bed");
+            desc.multisample.count = 1;
+            let bed_pipeline = create(&desc)?;
+            let (receiver_layout, receiver_group) = cluster::frame_bindings(
+                ctx,
+                &frame,
+                grid.as_ref(),
+                false,
+                Some((&color, &bed_depth)),
+            )?;
+            let mut opaque_layouts = layouts.clone();
+            opaque_layouts[1] = receiver_layout.0;
+            let layout_desc = ffi::PipelineLayoutDescriptor {
+                bind_group_layouts: opaque_layouts.as_ptr(),
+                ..pl_desc
+            };
+            let layout = Handle::new(
+                unsafe { (api.device_create_pipeline_layout)(device, &layout_desc) },
+                api.pipeline_layout_release,
+                "refraction layout",
+            )?;
+            let receiver = make_shader(if grid.is_some() {
+                concat!(
+                    mesh_shader!("true", many),
+                    include_str!("mesh3d_refraction.wgsl"),
+                    include_str!("mesh3d_foam.wgsl")
+                )
+            } else {
+                concat!(
+                    mesh_shader!("true", small),
+                    include_str!("mesh3d_refraction.wgsl"),
+                    include_str!("mesh3d_foam.wgsl")
+                )
+            })?;
+            let wet = ffi::FragmentState {
+                module: receiver.0,
+                ..fragment_state
+            };
+            desc.vertex.buffer_count = if taa { buffers.len() } else { 3 };
+            desc.vertex.entry_point = main_entry;
+            desc.multisample.count = samples;
+            desc.fragment = &wet;
+            desc.layout = layout.0;
+            let main = create(&desc)?;
+            desc.layout = pl.0;
+            desc.fragment = &fragment_state;
+            (
+                main,
+                Some(WaterBed {
+                    color,
+                    depth: bed_depth,
+                    pipeline: bed_pipeline,
+                    receiver_group,
+                }),
+            )
+        } else {
+            (create(&desc)?, None)
+        };
+        desc.vertex.buffer_count = 3;
+        desc.vertex.entry_point = ffi::StringView::from_static("vs_main");
         let blend = if queues.transparent.is_empty() {
             None
         } else {
@@ -829,7 +962,13 @@ impl<'a> MeshPass<'a> {
         };
         let buffer = |size| {
             let desc = ffi::BufferDescriptor {
-                usage: ffi::WGPU_BUFFER_USAGE_VERTEX | ffi::WGPU_BUFFER_USAGE_COPY_DST,
+                usage: ffi::WGPU_BUFFER_USAGE_VERTEX
+                    | ffi::WGPU_BUFFER_USAGE_COPY_DST
+                    | if taa {
+                        4 /* CopySrc */
+                    } else {
+                        0
+                    },
                 size,
                 ..Default::default()
             };
@@ -845,6 +984,11 @@ impl<'a> MeshPass<'a> {
         Self::pack(&mut data, vertices);
         let vertices = buffer(data.len() as u64 * 4)?;
 
+        let prior_vertices = if taa && !instances.active() {
+            Some(buffer(data.len() as u64 * 4)?)
+        } else {
+            None
+        };
         let uv = buffer(uvs.len() as u64 * 16)?;
         // SAFETY: one vec4 per vertex, including the three sky vertices.
         unsafe {
@@ -861,7 +1005,7 @@ impl<'a> MeshPass<'a> {
         }
         let post = post
             .map(|settings| {
-                post::Post::new(ctx, [width, height], settings, ssao, &view, &frame, samples)
+                post::Post::new(ctx, [width, height], settings, ssao, &view, &frame, &graph)
             })
             .transpose()?;
         ctx.flush_events();
@@ -873,11 +1017,14 @@ impl<'a> MeshPass<'a> {
             grid,
             graph,
             post,
+            bed,
             pipeline,
             blend,
             queues,
             view,
             vertices,
+            prior_vertices,
+            dirty_vertices: Some(0..u64::from(count) * 48),
             frame,
             frame_group,
             instances,
@@ -886,6 +1033,7 @@ impl<'a> MeshPass<'a> {
             texture_stats,
             uv,
             shadow,
+            temporal: taa.then(|| temporal::History::new([width, height])),
             water_phase: 0.,
             environment,
         })
@@ -946,6 +1094,14 @@ impl<'a> MeshPass<'a> {
             return Ok(());
         }
         Self::check_water(vertices)?;
+        if let Some(h) = &mut self.temporal {
+            h.changed = true;
+            let start = ((first + 1) * 144) as u64;
+            let end = start + vertices.len() as u64 * 48;
+            let span = self.dirty_vertices.get_or_insert(start..end);
+            span.start = span.start.min(start);
+            span.end = span.end.max(end);
+        }
         self.queues.update(first, vertices);
         let mut data = Vec::with_capacity(vertices.len() * 12);
         Self::pack(&mut data, vertices);
@@ -975,12 +1131,22 @@ impl<'a> MeshPass<'a> {
     pub fn draw(&mut self, rows: [[f32; 4]; 4]) -> Result<FrameImage, BackendError> {
         self.draw_lit(rows, &Lighting::default())
     }
+    /// Invalidate temporal samples on a camera cut, seek or scene change.
+    pub fn reset_history(&mut self) {
+        if let Some(h) = &mut self.temporal {
+            h.reset();
+        }
+    }
     /// Seek the twelve-second wave loop without integrating a separate clock.
     pub fn set_water_time(&mut self, seconds: f32) -> Result<(), BackendError> {
         if !seconds.is_finite() {
             return Err(BackendError::ConfigMismatch("invalid water time".into()));
         }
-        self.water_phase = seconds.rem_euclid(12.) * (std::f32::consts::TAU / 12.);
+        let phase = seconds.rem_euclid(12.) * (std::f32::consts::TAU / 12.);
+        if let Some(h) = &mut self.temporal {
+            h.changed |= self.water_phase != phase;
+        }
+        self.water_phase = phase;
         Ok(())
     }
     /// Upload lighting once per frame, not per mesh.
@@ -1017,7 +1183,7 @@ impl<'a> MeshPass<'a> {
             ));
         }
         let row = |[x, y, z]: [f32; 3], w| [x, y, z, w];
-        let mut frame = [[0.; 4]; 24];
+        let mut frame = [[0.; 4]; FRAME_ROWS];
         let distance = self.shadow.as_ref().and_then(|(map, _)| map.distance);
         let mut planes = [[[0.; 4]; 3]; 3];
         let layers = if let Some(d) = distance {
@@ -1033,8 +1199,17 @@ impl<'a> MeshPass<'a> {
         } else {
             0
         };
+        // Cascade fades occupy only xyz. Bit 0: refraction; bit 1: foam.
+        if let Some(post) = &self.post {
+            frame[24] = post.settings.fog.packed();
+            frame[13][3] =
+                (u8::from(post.settings.refraction) + 2 * u8::from(post.settings.foam)) as f32;
+        }
         frame[23][3] = self.water_phase; // xyz hold cascade biases
         frame[..4].copy_from_slice(&rows);
+        if let Some(h) = &mut self.temporal {
+            h.prepare(&mut frame);
+        }
         frame[4] = row(lights.ambient, 0.);
         frame[5] = row(lights.sunlight, 0.);
         for (slot, l) in frame[6..12].chunks_exact_mut(3).zip(&lights.local) {
@@ -1088,14 +1263,30 @@ impl<'a> MeshPass<'a> {
                         self.encode_render(enc.0, step, rows[2], Some(i))?;
                     }
                 }
-                Opaque | Transparent => self.encode_render(enc.0, step, rows[2], None)?,
-                Ssao | Bilateral | ApplyAo | BloomExtract | BlurX | BlurY | ToneMap | Fxaa => self
+                WaterBed | Opaque | Transparent => {
+                    self.encode_render(enc.0, step, rows[2], None)?
+                }
+                Ssao | Bilateral | ApplyAo | WaterSsr | BloomExtract | BlurX | BlurY | ToneMap
+                | TaaResolve | StoreHistory | Fxaa => self
                     .post
                     .as_ref()
                     .expect("compiled post")
                     .encode(ctx, enc.0, step, self.target.view, self.msaa.as_ref())?,
                 // SAFETY: the encoder is open and each previous pass has ended.
                 Readback => unsafe { self.target.encode_readback(ctx, enc.0) },
+            }
+        }
+        // Snapshot the modified span after all draws have read the prior pose.
+        if let (Some(old), Some(r)) = (&self.prior_vertices, &self.dirty_vertices) {
+            unsafe {
+                (api.command_encoder_copy_buffer_to_buffer)(
+                    enc.0,
+                    self.vertices.0,
+                    r.start,
+                    old.0,
+                    r.start,
+                    r.end - r.start,
+                );
             }
         }
         let cmd = Handle::new(
@@ -1112,6 +1303,10 @@ impl<'a> MeshPass<'a> {
             g.measure(ctx)?;
         }
         Self::check(ctx)?;
+        if let Some(h) = &mut self.temporal {
+            self.dirty_vertices = None;
+            h.commit(rows);
+        }
         Ok(image)
     }
 
@@ -1141,6 +1336,10 @@ impl<'a> MeshPass<'a> {
                 let (map, caster) = self.shadow.as_ref().expect("compiled shadow pipeline");
                 let i = layer.expect("shadow layer");
                 ("nes-sun-depth", map.views[i].0, caster[i].0)
+            }
+            WaterBed => {
+                let bed = self.bed.as_ref().expect("compiled bed");
+                ("nes-water-bed", bed.depth.0, bed.pipeline.0)
             }
             Opaque => ("nes-opaque", self.view.0, self.pipeline.0),
             Transparent => {
@@ -1176,10 +1375,20 @@ impl<'a> MeshPass<'a> {
             stencil_clear: 0,
             stencil_read_only: 1,
         };
-        let output = self.post.as_ref().map_or(self.target.view, |p| p.scene.0);
+        let output = self.post.as_ref().map_or(self.target.view, |p| {
+            if step.pass == Transparent {
+                p.final_hdr()
+            } else {
+                p.scene.0
+            }
+        });
         let color = ffi::ColorAttachment {
             next_in_chain: ptr::null_mut(),
-            view: self.msaa.as_ref().map_or(output, |v| v.0),
+            view: if step.pass == WaterBed {
+                self.bed.as_ref().expect("compiled bed").color.0
+            } else {
+                self.msaa.as_ref().map_or(output, |v| v.0)
+            },
             depth_slice: ffi::WGPU_DEPTH_SLICE_UNDEFINED,
             resolve_target: if step.resolve_color {
                 output
@@ -1187,7 +1396,7 @@ impl<'a> MeshPass<'a> {
                 ptr::null_mut()
             },
             load_op: load(step.load_color),
-            store_op: if step.resolve_color {
+            store_op: if step.resolve_color && !step.keep_samples {
                 ffi::WGPU_STORE_OP_DISCARD
             } else {
                 ffi::WGPU_STORE_OP_STORE
@@ -1199,18 +1408,28 @@ impl<'a> MeshPass<'a> {
                 a: 1.,
             },
         };
-        let mut colors = [color; 2];
+        let mut colors = [color; 4];
         let mut count = usize::from(!shadow);
         if step.pass == Opaque {
-            if let Some(indirect) = self.post.as_ref().and_then(post::Post::indirect) {
-                // AO samples the indirect term immediately after opaque geometry.
-                colors[1].view = indirect;
-                if let Some(view) = self.post.as_ref().and_then(post::Post::indirect_msaa) {
-                    colors[1].view = view;
-                    colors[1].resolve_target = indirect;
-                    colors[1].store_op = ffi::WGPU_STORE_OP_DISCARD;
+            if let Some(post) = &self.post {
+                for aux in post
+                    .indirect
+                    .iter()
+                    .chain(post.water.iter())
+                    .chain(post.motion.iter())
+                {
+                    let dst = &mut colors[count];
+                    dst.clear_value.a = 0.;
+                    dst.view = aux.view.0;
+                    dst.resolve_target = ptr::null_mut();
+                    dst.store_op = ffi::WGPU_STORE_OP_STORE;
+                    if let Some(view) = &aux.msaa {
+                        dst.view = view.0;
+                        dst.resolve_target = aux.view.0;
+                        dst.store_op = ffi::WGPU_STORE_OP_DISCARD;
+                    }
+                    count += 1;
                 }
-                count = 2;
             }
         }
         let desc = ffi::RenderPassDescriptor {
@@ -1240,7 +1459,21 @@ impl<'a> MeshPass<'a> {
                 0,
                 u64::from(self.count) * 48,
             );
-            self.instances.bind(ctx, p, &self.frame_group);
+            if self.temporal.is_some() && step.pass == Opaque {
+                let old = self.prior_vertices.as_ref().unwrap_or(&self.vertices);
+                (api.render_pass_encoder_set_vertex_buffer)(
+                    p,
+                    3,
+                    old.0,
+                    0,
+                    u64::from(self.count) * 48,
+                );
+            }
+            let group = match (&self.bed, step.pass) {
+                (Some(bed), Opaque) => &bed.receiver_group,
+                _ => &self.frame_group,
+            };
+            self.instances.bind(ctx, p, group);
             (api.render_pass_encoder_set_bind_group)(p, 0, self.atlas.bind_group(), 0, ptr::null());
             (api.render_pass_encoder_set_vertex_buffer)(
                 p,

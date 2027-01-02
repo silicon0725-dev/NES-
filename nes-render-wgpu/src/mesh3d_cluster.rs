@@ -61,6 +61,16 @@ pub(super) fn bindings(
     grid: Option<&Grid>,
     compute: bool,
 ) -> Result<(Handle, Handle), BackendError> {
+    frame_bindings(ctx, frame, grid, compute, None)
+}
+
+pub(super) fn frame_bindings(
+    ctx: &GpuContext,
+    frame: &Handle,
+    grid: Option<&Grid>,
+    compute: bool,
+    bed: Option<(&Handle, &Handle)>,
+) -> Result<(Handle, Handle), BackendError> {
     let api = ctx.api();
     let mut layouts = Vec::new();
     let mut entries = Vec::new();
@@ -103,6 +113,29 @@ pub(super) fn bindings(
         // WGPUBufferBindingType_ReadOnlyStorage=4, Storage=3.
         add(&g.lights, LIGHT_BYTES, 4, stage);
         add(&g.masks, g.bytes, if compute { 3 } else { 4 }, stage);
+    }
+    if let Some((color, depth)) = bed {
+        // Slots 1/2 are reserved for Forward+ even on the small-light path.
+        for (binding, view, sample_type) in [
+            (3, color, ffi::WGPU_TEXTURE_SAMPLE_TYPE_FLOAT),
+            (4, depth, 4),
+        ] {
+            layouts.push(ffi::BindGroupLayoutEntry {
+                binding,
+                visibility: ffi::WGPU_SHADER_STAGE_FRAGMENT,
+                texture: ffi::TextureBindingLayout {
+                    sample_type,
+                    view_dimension: ffi::WGPU_TEXTURE_VIEW_DIMENSION_2D,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            entries.push(ffi::BindGroupEntry {
+                binding,
+                texture_view: view.0,
+                ..Default::default()
+            });
+        }
     }
     // SAFETY: all referenced arrays are stable for synchronous creation.
     unsafe {

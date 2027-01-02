@@ -68,7 +68,10 @@ fn cascaded(in:Out,front:bool)->Shading {
     let g=gradients(in);
     return surface(in,cascade_visibility(in,front),g,front);
 }
-@fragment fn fs_indirect_csm(in:Out,@builtin(front_facing) front:bool)->Shading {
+@fragment fn fs_indirect_csm(in:Out,@builtin(front_facing) front:bool)->IndirectOutput {
+    return indirect_only(cascaded(in,front));
+}
+@fragment fn fs_reflect_csm(in:Out,@builtin(front_facing) front:bool)->Shading {
     return cascaded(in,front);
 }
 @fragment fn fs_csm(in:Out,@builtin(front_facing) front:bool)->@location(0) vec4f {

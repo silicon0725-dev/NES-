@@ -86,6 +86,7 @@ impl Lights {
         rgb
     }
 }
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: V,
     pub target: V,

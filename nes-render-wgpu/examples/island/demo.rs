@@ -283,11 +283,42 @@ pub fn run(
         mode = args.next();
         loop {
             let slot = match mode.as_deref() {
+                Some("--motion-vectors") => {
+                    settings.taa = true;
+                    settings.show_motion = true;
+                    mode = args.next();
+                    continue;
+                }
+                Some("--taa") => {
+                    settings.taa = true;
+                    mode = args.next();
+                    continue;
+                }
+                Some("--foam") => {
+                    settings.foam = true;
+                    mode = args.next();
+                    continue;
+                }
+                Some("--refraction") => {
+                    settings.refraction = true;
+                    mode = args.next();
+                    continue;
+                }
+                Some("--ssr") => {
+                    settings.ssr = true;
+                    mode = args.next();
+                    continue;
+                }
                 Some("--fxaa") => {
                     settings.fxaa = true;
                     mode = args.next();
                     continue;
                 }
+                Some("--fog") => &mut settings.fog.density,
+                Some("--fog-start") => &mut settings.fog.start,
+                Some("--fog-end") => &mut settings.fog.end,
+                Some("--fog-base") => &mut settings.fog.base,
+                Some("--fog-falloff") => &mut settings.fog.falloff,
                 Some("--exposure") => &mut settings.exposure,
                 Some("--bloom") => &mut settings.bloom,
                 Some("--threshold") => &mut settings.threshold,
@@ -307,10 +338,27 @@ pub fn run(
     } else {
         if matches!(
             mode.as_deref(),
-            Some("--bloom" | "--exposure" | "--threshold" | "--ssao" | "--ao-radius" | "--fxaa")
+            Some(
+                "--bloom"
+                    | "--exposure"
+                    | "--threshold"
+                    | "--ssao"
+                    | "--ao-radius"
+                    | "--fxaa"
+                    | "--ssr"
+                    | "--refraction"
+                    | "--foam"
+                    | "--taa"
+                    | "--motion-vectors"
+                    | "--fog"
+                    | "--fog-start"
+                    | "--fog-end"
+                    | "--fog-base"
+                    | "--fog-falloff"
+            )
         ) {
             return Err(
-                "--exposure, --bloom, --threshold, --ssao, --ao-radius, --fxaa require --post"
+                "--exposure, --bloom, --threshold, --ssao, --ao-radius, --fxaa, --ssr, --refraction, --foam, --taa and fog options require --post"
                     .into(),
             );
         }
@@ -436,6 +484,11 @@ pub fn run(
     let mut previous = None;
     let mut draw =
         |img: &mut Image, cam: Camera, seconds: f32| -> Result<(), Box<dyn std::error::Error>> {
+            if previous.is_some_and(|t: f32| seconds < t || seconds - t > 0.75) {
+                if let Some(pass) = &mut gpu {
+                    pass.reset_history();
+                }
+            }
             if previous != Some(seconds) {
                 if let Some(update) = &mut animate {
                     let ranges = update(seconds, &mut mesh, gpu.as_mut())?;
@@ -495,7 +548,14 @@ pub fn run(
         Some("--png") | None => {
             let path = args.next().unwrap_or_else(|| "island.png".into());
             let cam = scene_camera.unwrap_or_else(|| camera(0.57, 0.49, 13.4));
-            draw(&mut img, cam, time)?;
+            if post.is_some_and(|s| s.show_motion) {
+                draw(&mut img, cam, (time - 1. / 30.).max(0.))?;
+                draw(&mut img, cam, time)?;
+            } else {
+                for _ in 0..if post.is_some_and(|s| s.taa) { 8 } else { 1 } {
+                    draw(&mut img, cam, time)?;
+                }
+            }
             if let Some(pass) = &gpu {
                 eprintln!("{:?}", pass.draw_stats());
                 if let Some(stats) = pass.cluster_stats() {

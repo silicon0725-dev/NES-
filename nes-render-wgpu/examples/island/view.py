@@ -32,6 +32,7 @@ def timeline(e):
 
 last = time.monotonic()
 previous = None
+settle = 0
 
 
 def press(e):
@@ -58,7 +59,7 @@ def toggle(e):
 
 
 def frame():
-    global yaw, last, previous, seconds
+    global yaw, last, previous, seconds, settle
     now = time.monotonic()
     if spin:
         yaw += (now - last) * 0.32
@@ -66,6 +67,9 @@ def frame():
         seconds += now - last
     last = now
     if previous != (yaw, pitch, distance, seconds):
+        settle = 8 if '--taa' in render_args else 1
+    if settle:
+        settle -= 1
         previous = yaw, pitch, distance, seconds
         proc.stdin.write(f'{yaw} {pitch} {distance} {seconds}\n'.encode())
         proc.stdin.flush()

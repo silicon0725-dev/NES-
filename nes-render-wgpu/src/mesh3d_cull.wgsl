@@ -11,7 +11,7 @@ struct Chunk {
     // Coarse thresholds, batch index, instance count.
     lod: vec4f,
 }
-@group(0) @binding(0) var<uniform> frame: array<vec4f,24>;
+@group(0) @binding(0) var<uniform> frame: array<vec4f,30>;
 @group(0) @binding(1) var<storage,read> source: array<Model>;
 @group(0) @binding(2) var<storage,read> jobs: array<Chunk>;
 // x: one-based rank in selected LOD, y: one-based caster rank; zero means culled.
@@ -120,6 +120,12 @@ fn scatter(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
     if i>=job.span.y {return;}
     let base=job.bases+offsets[group.x+group.y*arrayLength(&jobs)];
     let rank=ranks[i+group.y*arrayLength(&source)];
+    // Only one invocation owns source i, including when it becomes invisible.
+    if group.y==0u && frame[29].x>0. {
+        let tail=arrayLength(&compact)-arrayLength(&source);
+        if rank.x>0u {compact[tail/2u+base[rank.z]+rank.x-1u]=compact[tail+i];}
+        compact[tail+i]=source[i];
+    }
     if rank.x>0u {compact[base[rank.z]+rank.x-1u]=source[i];}
     if rank.y>0u {compact[base.w+group.y*u32(job.lod.w)+rank.y-1u]=source[i];}
 }

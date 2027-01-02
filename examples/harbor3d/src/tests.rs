@@ -587,6 +587,7 @@ fn hdr_preserves_highlights_and_clears_bloom_on_reuse() {
                     bloom,
                     threshold,
                     fxaa,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -929,6 +930,483 @@ fn water_replays_with_fixed_sky_and_no_mesh_uploads() {
     let start = draw(0.);
     assert_ne!(start, draw(0.25));
     assert_eq!(start, draw(12.));
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn water_ssr_reflects_a_moving_wall_and_falls_back_on_miss() {
+    use nes_render_wgpu::mesh3d::{
+        MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 1., 0., 0.1],
+    ];
+    // A flat water surface one unit below the camera. Zero depth suppresses waves.
+    let quad = [
+        [-1., 0.],
+        [1., 0.],
+        [1., 1.],
+        [-1., 0.],
+        [1., 1.],
+        [-1., 1.],
+    ];
+    let water = quad.map(|[x, z]| Vertex3D {
+        water_depth: Some(0.),
+        position: [12. * x, -1., 0.5 + z * 11.],
+        normal: [0., 1., 0.],
+        color: [0.; 3],
+        surface: Default::default(),
+    });
+    let wall = |x_offset: f32| {
+        quad.map(|[x, y]| Vertex3D {
+            water_depth: None,
+            position: [x * 2. + x_offset, -1. + y * 4., 5.],
+            normal: [0., 0., -1.],
+            color: [1., 0., 0.],
+            surface: SurfaceResponse {
+                unlit: true,
+                ..Default::default()
+            },
+        })
+    };
+    let vertices = [water, wall(0.)].concat();
+    let make = |ssr| {
+        MeshPass::with_options(
+            &ctx,
+            [161, 121],
+            &vertices,
+            &[],
+            &[],
+            MeshOptions3D {
+                post: Some(PostProcess3D {
+                    ssr,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut off = make(false);
+    let mut on = make(true);
+    let base = off.draw(rows).unwrap().rgba;
+    let reflected = on.draw(rows).unwrap().rgba;
+    let mut red = 0;
+    assert_eq!(base.len(), 161 * 121 * 4);
+    assert_eq!(base.len(), reflected.len());
+    for (i, (a, b)) in base.chunks(4).zip(reflected.chunks(4)).enumerate() {
+        if i / 161 < 72 || (i % 161).abs_diff(80) > 36 {
+            assert_eq!(a, b, "non-reflected pixel {i}");
+        }
+        if b[0] > a[0].saturating_add(8) && b[2] < a[2] {
+            red += 1;
+        }
+    }
+    assert!(red > 300, "only {red} pixels reflected the red wall");
+    for pass in [&mut off, &mut on] {
+        pass.update_triangles(2, &wall(20.)).unwrap();
+    }
+    assert!(on.draw(rows).unwrap().rgba == off.draw(rows).unwrap().rgba);
+    on.update_triangles(2, &wall(0.)).unwrap();
+    assert!(on.draw(rows).unwrap().rgba == reflected);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn water_refraction_bends_to_marker_and_absorbs_by_distance() {
+    use nes_render_wgpu::mesh3d::{
+        MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 1., 0., 0.1],
+    ];
+    let plane = |y: f32, start: f32, end: f32, color: [f32; 3], water: bool| {
+        [
+            [-1., start],
+            [1., start],
+            [1., end],
+            [-1., start],
+            [1., end],
+            [-1., end],
+        ]
+        .map(|[x, z]| Vertex3D {
+            water_depth: water.then_some(0.),
+            position: [12. * x, y, z],
+            normal: [0., 1., 0.],
+            color,
+            surface: SurfaceResponse {
+                unlit: !water,
+                ..Default::default()
+            },
+        })
+    };
+    let water = plane(-1., 0.5, 12., [0.; 3], true);
+    let bed = |depth: f32, color| plane(-1. - depth, 0.5, 30., color, false);
+    let marker = |z| plane(-1.495, z, z + 0.44, [1., 0., 0.], false);
+    let vertices = [water, bed(0.5, [0.; 3]), marker(2.25)].concat();
+    let mut pass = MeshPass::with_options(
+        &ctx,
+        [161, 121],
+        &vertices,
+        &[],
+        &[],
+        MeshOptions3D {
+            post: Some(PostProcess3D {
+                refraction: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Pixel (80,90) crosses the surface at z=2.02. Straight projection sees
+    // black at z=3.03, Snell's law gives z=2.46 inside the red strip.
+    let mut sample = |depth, color, z| {
+        pass.update_triangles(2, &bed(depth, color)).unwrap();
+        pass.update_triangles(4, &marker(z)).unwrap();
+        let pixels = pass.draw(rows).unwrap().rgba;
+        let idx = (90 * 161 + 80) * 4;
+        [pixels[idx], pixels[idx + 1], pixels[idx + 2]]
+    };
+    let red = sample(0.5, [0.; 3], 2.25);
+    let black = sample(0.5, [0.; 3], 40.);
+    assert!(red[0] > black[0].saturating_add(45), "{red:?} vs {black:?}");
+    assert_eq!(&red[1..], &black[1..]);
+    let shallow = sample(0.15, [1.; 3], 40.);
+    let deep = sample(1.1, [1.; 3], 40.);
+    assert!(
+        (0..3).all(|i| deep[i] < shallow[i]),
+        "{shallow:?} vs {deep:?}"
+    );
+    assert!(shallow[0] - deep[0] > shallow[2] - deep[2]);
+    assert_eq!(sample(0.5, [0.; 3], 2.25), red);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn water_foam_tracks_contact_without_refraction_or_history() {
+    use nes_render_wgpu::mesh3d::{MeshOptions3D, MeshPass, PostProcess3D, Vertex3D};
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 1., 0., 0.1],
+    ];
+    let quad = [
+        [-1., 0.],
+        [1., 0.],
+        [1., 1.],
+        [-1., 0.],
+        [1., 1.],
+        [-1., 1.],
+    ];
+    let lake = quad.map(|[x, z]| Vertex3D {
+        position: [12. * x, -1., 0.5 + 11. * z],
+        water_depth: Some(0.),
+        normal: [0., 1., 0.],
+        color: [0.; 3],
+        surface: Default::default(),
+    });
+    let wall = |offset: f32| {
+        quad.map(|[x, y]| Vertex3D {
+            position: [x + offset, 4. * y - 3., 3.],
+            water_depth: None,
+            normal: [0., 0., -1.],
+            color: [0.; 3],
+            surface: Default::default(),
+        })
+    };
+    let vertices = [lake, wall(0.)].concat();
+    let make = |foam| {
+        MeshPass::with_options(
+            &ctx,
+            [161, 121],
+            &vertices,
+            &[],
+            &[],
+            MeshOptions3D {
+                post: Some(PostProcess3D {
+                    foam,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut on = make(true);
+    let mut off = make(false);
+    let draw = |pass: &mut MeshPass<'_>, t| {
+        pass.set_water_time(t).unwrap();
+        pass.draw(rows).unwrap().rgba
+    };
+    let a = draw(&mut on, 0.);
+    let b = draw(&mut off, 0.);
+    let mut changed = 0;
+    for (i, (p, q)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        if p != q {
+            assert!(
+                (80..=87).contains(&(i / 161)) && (i % 161).abs_diff(80) <= 27,
+                "unexpected foam at {i}"
+            );
+            changed += 1;
+        }
+    }
+    assert!(changed > 30, "only {changed} contact pixels");
+    assert!(a != draw(&mut on, 0.6));
+    assert!(a == draw(&mut on, 12.));
+    for pass in [&mut on, &mut off] {
+        pass.update_triangles(2, &wall(18.)).unwrap();
+    }
+    assert!(draw(&mut on, 0.) == draw(&mut off, 0.));
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn fog_distance_height_and_sky_are_independent() {
+    use nes_render_wgpu::mesh3d::{
+        Fog3D, Lighting, MeshOptions3D, MeshPass, PostProcess3D, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 1., 0., 0.1],
+    ];
+    let lighting = Lighting {
+        ambient: [1.; 3],
+        sunlight: [0.; 3],
+        ..Default::default()
+    };
+    let plane = |z: f32| {
+        [
+            [-1., -1.],
+            [1., -1.],
+            [1., 1.],
+            [-1., -1.],
+            [1., 1.],
+            [-1., 1.],
+        ]
+        .map(|[x, y]| Vertex3D {
+            position: [x * z * 0.8, y * z * 0.8, z],
+            normal: [0., 0., -1.],
+            color: [0.; 3],
+            water_depth: None,
+            surface: Default::default(),
+        })
+    };
+    let make = |fog| {
+        MeshPass::with_options(
+            &ctx,
+            [101, 101],
+            &plane(1.),
+            &[],
+            &[],
+            MeshOptions3D {
+                post: Some(PostProcess3D {
+                    fog,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut linear = make(Fog3D {
+        start: 2.,
+        end: 6.,
+        ..Default::default()
+    });
+    let mut height = make(Fog3D {
+        density: 0.2,
+        falloff: 2.,
+        ..Default::default()
+    });
+    let sample = |pass: &mut MeshPass<'_>, z| {
+        pass.update_triangles(0, &plane(z)).unwrap();
+        let img = pass.draw_lit(rows, &lighting).unwrap();
+        [0, 25, 50, 75].map(|y| img.rgba[4 * (y * 101 + 50)])
+    };
+    let near = sample(&mut linear, 1.);
+    let mid = sample(&mut linear, 4.);
+    let far = sample(&mut linear, 6.);
+    assert_eq!(near[2], 0);
+    assert!(near[2] < mid[2] && mid[2] < far[2]);
+    assert_eq!(far, sample(&mut linear, 12.));
+    let mist = sample(&mut height, 6.);
+    assert_eq!(near[0], mist[0]);
+    assert!(mist[1] < mist[2] && mist[2] <= mist[3], "{mist:?}");
+    let day = height.draw_sky(rows, &lighting, 12.).unwrap();
+    let night = height.draw_sky(rows, &lighting, 0.).unwrap();
+    assert!(day.rgba[4 * 5100] > night.rgba[4 * 5100]);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn taa_accumulates_edges_and_resets_after_cut_and_disocclusion() {
+    use nes_render_wgpu::mesh3d::{
+        MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 1., 0., 0.1],
+    ];
+    let triangle = |dx: f32| {
+        [[-0.72, -0.68], [0.72, -0.68], [0., 0.68]].map(|[x, y]| Vertex3D {
+            position: [x + dx, y, 1.],
+            water_depth: None,
+            normal: [0., 0., -1.],
+            color: [1., 0., 0.],
+            surface: SurfaceResponse {
+                unlit: true,
+                ..Default::default()
+            },
+        })
+    };
+    let mut pass = MeshPass::with_options(
+        &ctx,
+        [97, 65],
+        &triangle(0.),
+        &[],
+        &[],
+        MeshOptions3D {
+            post: Some(PostProcess3D {
+                taa: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let first = pass.draw(rows).unwrap().rgba;
+    let mut stable = first.clone();
+    for _ in 1..8 {
+        stable = pass.draw(rows).unwrap().rgba;
+    }
+    let partial = |img: &[u8]| img.chunks(4).filter(|p| p[0] > 125 && p[0] < 228).count();
+    assert!(
+        partial(&stable) > partial(&first) + 30,
+        "partial samples {} vs {}",
+        partial(&stable),
+        partial(&first)
+    );
+    pass.reset_history();
+    assert!(first == pass.draw(rows).unwrap().rgba);
+    let mut camera = rows;
+    camera[0][3] = -0.25;
+    let moved = pass.draw(camera).unwrap().rgba;
+    assert!(
+        moved[4 * (32 * 97 + 57)] < 120,
+        "stale red at exposed pixel"
+    );
+    camera[0][3] = 8.;
+    let sky = pass.draw(camera).unwrap().rgba;
+    assert!(first == pass.draw(rows).unwrap().rgba);
+    pass.update_triangles(0, &triangle(5.)).unwrap();
+    assert!(sky == pass.draw(rows).unwrap().rgba);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn motion_vectors_follow_source_slots_and_vertex_history() {
+    use nes_render_wgpu::mesh3d::{
+        InstanceBatch3D, MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 1., 0., 0.1],
+    ];
+    let triangle = |dx: f32| {
+        [[-0.25, -0.68], [0.25, -0.68], [0., 0.68]].map(|[x, y]| Vertex3D {
+            position: [x + dx, y, 1.],
+            water_depth: None,
+            normal: [0., 0., -1.],
+            color: [1., 0., 0.],
+            surface: SurfaceResponse {
+                unlit: true,
+                ..Default::default()
+            },
+        })
+    };
+    let matrix = |x| [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [x, 0., 0.]];
+    let batches = [InstanceBatch3D {
+        triangles: 1,
+        lods: vec![],
+        worlds: vec![matrix(-0.6), matrix(0.)],
+    }];
+    let make = |b: &[InstanceBatch3D]| {
+        MeshPass::with_options(
+            &ctx,
+            [96, 64],
+            &triangle(0.),
+            &[],
+            b,
+            MeshOptions3D {
+                post: Some(PostProcess3D {
+                    taa: true,
+                    show_motion: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let pixel = |img: &[u8], x: usize| {
+        let k = 4 * (32 * 96 + x);
+        [img[k], img[k + 2]]
+    };
+    let mut cpu = make(&batches);
+    let mut gpu = make(&batches);
+    gpu.enable_gpu_culling(true).unwrap();
+    for (x, y, px, channel) in [
+        (-0.6, 0., 48, 2),
+        (4., 0.15, 55, 0),
+        (-0.6, 0., 48, 1),
+        (-0.6, 0., 48, 2),
+    ] {
+        let mut expected = None;
+        for p in [&mut cpu, &mut gpu] {
+            p.update_instances(&[(0, matrix(x)), (1, matrix(y))])
+                .unwrap();
+            let img = p.draw(rows).unwrap().rgba;
+            let c = pixel(&img, px);
+            if channel == 2 {
+                assert_eq!(c, [0, 0]);
+            } else {
+                assert!(c[channel] > 180 && c[1 - channel] < 3, "{c:?}");
+            }
+            if let Some(old) = expected {
+                assert!(img == old, "CPU/GPU motion mismatch");
+            }
+            expected = Some(img);
+        }
+    }
+    let mut p = make(&[]);
+    p.draw(rows).unwrap();
+    p.update_triangles(0, &triangle(-0.3)).unwrap();
+    p.update_triangles(0, &triangle(0.15)).unwrap();
+    assert!(pixel(&p.draw(rows).unwrap().rgba, 55)[0] > 180);
+    assert_eq!(pixel(&p.draw(rows).unwrap().rgba, 55), [0, 0]);
+    p.reset_history();
+    p.update_triangles(0, &triangle(0.)).unwrap();
+    assert_eq!(pixel(&p.draw(rows).unwrap().rgba, 48), [0, 0]);
     assert_eq!(ctx.errors_len(), 0);
 }
 fn assets() -> PathBuf {

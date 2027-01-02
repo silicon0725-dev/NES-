@@ -1,6 +1,6 @@
-// Appended to mesh3d_post.wgsl only for the optional SSAO path.
+// Shared depth reconstruction for the optional SSAO and SSR paths.
 // The depth variant supplies depth_map and scene_depth for 1x or 4x.
-@group(0) @binding(4) var<uniform> camera: array<vec4f,12>;
+@group(0) @binding(4) var<uniform> camera: array<vec4f,29>;
 
 // View space: +X right, +Y up, +Z forward. Infinite far projection d=1-near/z.
 // Treat the sky triangle (0.999999) and cleared pixels as missing geometry.
@@ -10,7 +10,7 @@ fn view_point(p:vec2i) -> vec3f {
     let d = scene_depth(p);
     if d>=0.999999 { return vec3f(0.); }
     let z = camera[3].w/(1.-d);
-    let ndc = ((vec2f(p)+0.5)/vec2f(size)-0.5)*vec2f(2.,-2.);
+    let ndc = ((vec2f(p)+0.5)/vec2f(size)-0.5)*vec2f(2.,-2.)-camera[25].xy;
     let k = vec2f(length(camera[0].xyz),length(camera[1].xyz));
     return vec3f(ndc/k,1.)*z;
 }
