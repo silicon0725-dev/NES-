@@ -25,6 +25,7 @@ use core::ffi::c_void;
 use core::ptr;
 use std::cell::Cell;
 use std::sync::Mutex;
+pub use crate::input_queue::{drain_input, inject_input};
 
 #[path = "layered_window.rs"]
 mod layered;
@@ -75,16 +76,6 @@ const VK_DOWN: u32 = 0x28;
 
 use nes_render_api::input::{InputEvent, Key, MouseButton};
 
-/// 进程级中性输入事件队列（`wnd_proc` 里平台消息映射后入队；宿主每帧
-/// `drain_input` 取走交给 [`nes_render_api::input::InputCollector`]）。
-///
-/// **单窗口口径**：队列不区分来源窗口（一进程一窗口）；**容量上限**
-/// （S7.0 纪律）：宿主不排空也不无界增长，满时丢新。
-/// [`inject_input`] 是同队列的程序化入口（自动化测试 / headless 合成）。
-/// **WM_CHAR 不是引擎 API**：字符码在这层折成 `InputEvent::Char`，
-/// 引擎与脚本消费的是快照的 `text` 字段。
-static EVENTS: Mutex<Vec<InputEvent>> = Mutex::new(Vec::new());
-
 /// 施加最小窗口钳制的窗口表（S12-3）：只登记**开窗时客户区不小于**
 /// [`MIN_CLIENT_W`]x[`MIN_CLIENT_H`] 的窗口 —— 用户拖拽下限只对真实
 /// 产品窗口生效。小窗（测试/离屏替身）不登记：实证 Windows 在创建/
@@ -93,24 +84,6 @@ static EVENTS: Mutex<Vec<InputEvent>> = Mutex::new(Vec::new());
 /// 请求尺寸"契约（256x128 开窗实测变 384x240）。析构即除名（防句柄
 /// 复用串钳制）。
 static CLAMPED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-
-/// 队列容量上限（事件数）。
-const EVENTS_CAP: usize = 1024;
-
-/// 取走全部已入队的输入事件（按到达序）。
-pub fn drain_input() -> Vec<InputEvent> {
-    let mut guard = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
-    std::mem::take(&mut *guard)
-}
-
-/// 程序化注入一个输入事件（与真实消息同队列；自动化测试用）。
-/// 队列满时丢弃（见 [`EVENTS_CAP`]）。
-pub fn inject_input(ev: InputEvent) {
-    let mut guard = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.len() < EVENTS_CAP {
-        guard.push(ev);
-    }
-}
 
 /// Win32 虚拟键 → 中性 [`Key`]。
 ///

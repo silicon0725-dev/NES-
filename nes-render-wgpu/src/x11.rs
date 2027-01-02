@@ -806,6 +806,18 @@ impl ArgbWindow {
         }
         false
     }
+    /// Discard pointer and exposure notifications for hosts that do not route X11 input.
+    /// The Runtime still pumps close requests separately, so this prevents event buildup
+    /// without pretending to provide keyboard or pointer input parity.
+    pub fn discard_pointer_exposure_events(&self) {
+        let mut event = Event { pad: [0; 24] };
+        for kind in [BUTTON_PRESS, BUTTON_RELEASE, MOTION_NOTIFY, EXPOSE, ENTER_NOTIFY, LEAVE_NOTIFY] {
+            unsafe {
+                while XCheckTypedWindowEvent(self.d(), self.id, kind, &mut event) != 0 {}
+            }
+        }
+    }
+
     pub fn poll_left_press(&self) -> Option<LeftPress> {
         let mut e = Event { pad: [0; 24] };
         unsafe {

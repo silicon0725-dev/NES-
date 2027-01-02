@@ -286,6 +286,19 @@ pos = clamp(pos,
 ### 8.8 遗留
 
 1. **舞台尺寸场景化配置**：P0 编辑器常量 (0,0,768,432)；按项目设置/场景属性读取舞台矩形（含多舞台/多矩形）归编辑器项目系统里程碑。
-2. **拖拽中的实时越界提示**：钳制点写"拖拽落笔"，拖拽过程中无"到边"视觉反馈（Godot 有红色边框提示）；可在钳制生效帧闪描框 accent → danger 色，归交互打磨。
+2. **拖拽中的实时越界提示**：已由 S20.3 落地，见 §8.9；只在本帧预览落点被 CLAMP 实际修正时使用 danger。
 3. **变暗纹理的换肤联动**：`STAGE_DIM_RGB` 是 bg×0.6 预计算常量，换肤（改 PALETTE bg 槽）不会联动变暗色 —— 联动需要提取层每帧乘法 tint（`ns_modulate=true` 路线），P0 接受静态值。
 4. **CLAMP 对框选拖拽的语义**：P0 只钳 gizmo 单选拖拽；多选拖拽（P0 无此交互）与方向键（精确输入豁免）不涉及。
+
+### 8.9 S20.3 拖拽实时越界反馈
+
+实现范围：Editor Shell 会话态。舞台纯逻辑位于 `nes-runtime/examples/support/editor_shell_logic.rs`，由 `nes-runtime/examples/editor_shell.rs` 通过路径模块直接复用；`stage_clamp_feedback` 在吸附后调用同一 `clamp_to_stage`，以落点是否实际改变作为反馈条件；恰好贴边不提示，CLAMP 关闭直通不提示。拖拽预览期间若本帧发生修正，可视域内可见的舞台描框条带由 accent 切到 danger；松开、回到可行位置、关闭 CLAMP 或进入 PLAY 后下一次投影恢复 accent/隐藏。场景外 dim 条带、剪裁、层级、命中、事务与撤销路径不变。
+
+**回归入口**（仓库根目录，Linux/Xwayland 实测）：
+
+- 纯逻辑：`cargo test --locked --manifest-path nes-runtime/editor-logic-tests/Cargo.toml`，直接编译共享源码，不依赖窗口、GPU 或 Runtime。T-SB-04 覆盖贴边、界内、越界、单轴钳制、CLAMP 关闭、重新进入及可见性/PLAY 门控。1/1 通过，独立目标严格 Clippy 通过。
+- 工程：`cargo check --locked --manifest-path nes-runtime/Cargo.toml --all-targets` 通过。Editor Shell 单测 21/21（含同一 T-SB-04）；headless 20/20、输入 3/3、UI 交互 4/4。单测不执行 demo 主循环。
+- 桌面回放：`NES_EDIT_DEMO=1 NES_EDIT_FRAMES=520 cargo run --locked --manifest-path nes-runtime/Cargo.toml --example editor_shell`，真实 768×432 窗口跑完并正常退出。帧 451、452、460 分别断言可见描框越界警告、松开恢复、关闭 CLAMP 后无警告。文件面板回放按实际 ListView 位置、尺寸和滚动量点击，避免无视频时未切 F9 档而误开相邻脚本。回放包含 Ctrl+S，会写入示例场景。
+- Linux 小窗测试：`cargo test --locked --manifest-path nes-runtime/Cargo.toml --test criterion_surface_sync -- --include-ignored --test-threads=1`，需要可用桌面与 wgpu-native；Win32 的 SetWindowPos 测试仅在 Windows 编译。
+
+**平台边界**：Win32 与回放共用有界输入队列，原 Windows 导入路径保留。Linux 复用 X11 ARGB8888 窗口和 WGPU 表面，需要 XRender 与支持透明合成的桌面。已接入关闭请求和客户区实测同步；指针和曝光通知只清理，不转成输入。回放使用注入事件，不代表原生键鼠、IME、焦点或 resize 输入事件已接入。本机为软件渲染，无物理 GPU、Windows 构建或逐像素截图验证；未验证音频播放。

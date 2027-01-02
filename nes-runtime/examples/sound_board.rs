@@ -16,10 +16,6 @@ use nes_audio::{parse, Mixer};
 
 fn main() {
     let dir = std::env::var("NES_SFX_DIR").unwrap_or_else(|_| "E:/sound effects".into());
-    let frames_cap: u64 = std::env::var("NES_GAME_FRAMES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(u64::MAX);
 
     // ---- 扫描 + 全量解码报告 ----
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -72,6 +68,18 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    play_board(mixer, registered);
+    #[cfg(not(windows))]
+    println!("[audio] 交互播放需要 Win32/waveOut，当前平台仅输出扫描报告");
+}
+
+#[cfg(windows)]
+fn play_board(mixer: Mixer, registered: u32) {
+    let frames_cap: u64 = std::env::var("NES_GAME_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u64::MAX);
     // ---- 设备 ----
     let mixer = std::sync::Arc::new(std::sync::Mutex::new(mixer));
     let device = match nes_audio::AudioDevice::open(mixer.clone(), 48000, 2) {

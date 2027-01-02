@@ -457,7 +457,7 @@ nes.onUpdate(function () { nes.emitSignal("out", 1); });
 #[test]
 fn input_permission_gates_is_pressed() {
     // 进程级输入队列清残留（本二进制只有本测试走输入面）。
-    let _ = nes_render_wgpu::window::drain_input();
+    let _ = nes_render_wgpu::input_queue::drain_input();
     const PRESSED_OK: &str = r#"
 nes.registerExtension("inok", ["scene.read", "scene.write", "input"]);
 nes.onUpdate(function () {
@@ -467,7 +467,7 @@ nes.onUpdate(function () {
 "#;
     let mut rt = engine_with("permin", &[("log", 0.0, 0.0)], &[("inok", PRESSED_OK)]);
     // 注入 Space 按住 -> 收集进输入快照 -> 扩展读到并写位置。
-    nes_render_wgpu::window::inject_input(nes_render_api::input::InputEvent::Key {
+    nes_render_wgpu::input_queue::inject_input(nes_render_api::input::InputEvent::Key {
         key: Key::Space,
         down: true,
     });
@@ -500,7 +500,7 @@ nes.onUpdate(function () {
     assert_eq!(rt2.load_extension_file(&path).unwrap(), "inno");
     rt2.update_extensions();
     // 注入 + 收集 + 推进（与上面同条件）：读被拒 -> 无写、有 fault。
-    nes_render_wgpu::window::inject_input(nes_render_api::input::InputEvent::Key {
+    nes_render_wgpu::input_queue::inject_input(nes_render_api::input::InputEvent::Key {
         key: Key::Space,
         down: true,
     });

@@ -23,7 +23,7 @@ use nes_render_extract::{
     PROP_CONTROL_ANCHOR, PROP_CONTROL_OFFSET, PROP_CONTROL_SIZE, PROP_LABEL_TEXT, PROP_TEXTURE,
 };
 use nes_render_api::input::InputEvent;
-use nes_render_wgpu::window::inject_input;
+use nes_render_wgpu::input_queue::inject_input;
 use nes_render_wgpu::{bmp, FontParams};
 use nes_runtime::{write_bmp_rgba, NesRuntime};
 use nes_scene::{NodeKind, NodeId, ScriptVm, Transform2D, Value};

@@ -58,7 +58,7 @@ fn run_frames(
         for (fr, evs) in trace {
             if *fr == f {
                 for ev in evs {
-                    nes_render_wgpu::window::inject_input(*ev);
+                    nes_render_wgpu::input_queue::inject_input(*ev);
                 }
             }
         }

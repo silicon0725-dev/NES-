@@ -23,7 +23,7 @@ use std::path::Path;
 
 use nes_asset::fnv1a64;
 use nes_render_api::input::InputTrace;
-use nes_render_wgpu::window::inject_input;
+use nes_render_wgpu::input_queue::{drain_input, inject_input};
 use nes_scene::{ScriptVm, TickStats};
 
 use crate::{BackendError, NesRuntime};
@@ -89,7 +89,7 @@ impl NesRuntime {
         delta: f32,
     ) -> Result<HeadlessReport, BackendError> {
         // 队列清残留（进程级静态：其他测试/注入的遗留不该进本轨迹）。
-        let _ = nes_render_wgpu::window::drain_input();
+        let _ = drain_input();
         self.load_scene(scene_rel)?;
         let mut vm = ScriptVm::new();
         {

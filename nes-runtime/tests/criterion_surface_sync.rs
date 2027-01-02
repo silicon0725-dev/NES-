@@ -14,7 +14,9 @@ use nes_render_api::{FrameInfo, Vec2};
 use nes_runtime::NesRuntime;
 use nes_scene::NoObserver;
 
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -55,8 +57,28 @@ fn t_sync_01_no_window_returns_false() {
     assert_eq!(rt2.window_client_size(), (W, H), "离屏 = 装配目标尺寸");
 }
 
+/// Real X11 surface, opt-in so a display-less CI run needs no desktop.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires X11 ARGB8888, compositor and wgpu-native"]
+fn x11_small_client_presents_without_resize() {
+    let root = tmp_root("x11-small");
+    let mut rt = NesRuntime::open_windowed_with_root(&root, "NES X11 sync", W, H)
+        .expect("open X11 surface");
+    for index in 0..3 {
+        assert_eq!(rt.window_client_size(), (W, H));
+        let stats = rt
+            .frame_windowed_with(&frame(index, W as f32, H as f32), &mut NoObserver)
+            .expect("present X11 frame")
+            .expect("window remains open");
+        assert_eq!(stats.driver_errors, 0);
+        assert!(!rt.sync_surface_to_window().unwrap());
+    }
+}
+
 /// T-Sync-02：窗口运行时的显式同步（幂等 + 离屏读回不受扰）。
 #[test]
+#[cfg(windows)]
 fn t_sync_02_windowed_sync_tracks_resize() {
     let root = tmp_root("s02");
     let Ok(mut rt) = NesRuntime::open_windowed_with_root(&root, "t-sync-02", W, H) else {
@@ -86,6 +108,7 @@ fn t_sync_02_windowed_sync_tracks_resize() {
 /// T-Sync-03：帧路径自动同步 —— resize 后第一帧照常出帧，帧首的
 /// 自动 sync 已把表面追到新客户区（帧后再 sync 无事可做）。
 #[test]
+#[cfg(windows)]
 fn t_sync_03_frame_windowed_auto_syncs() {
     let root = tmp_root("s03");
     let Ok(mut rt) = NesRuntime::open_windowed_with_root(&root, "t-sync-03", W, H) else {
@@ -107,13 +130,16 @@ fn t_sync_03_frame_windowed_auto_syncs() {
 
 // ---- 测试侧 user32 FFI（程序化改窗；与被测引擎同纪律的手写绑定）----
 
+#[cfg(windows)]
 const SWP_FLAGS: u32 = 0x0002 | 0x0004; // SWP_NOMOVE | SWP_NOZORDER
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// 按标题寻窗并拉大整窗（`FindWindowW(null, title)` + `SetWindowPos`）。
+#[cfg(windows)]
 fn resize_window(title: &str, outer_w: i32, outer_h: i32) {
     #[link(name = "user32")]
     extern "system" {

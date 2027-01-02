@@ -524,7 +524,7 @@ fn t_em_01_mechanism_entity_model() {
     for f in 0..600u64 {
         for t in trace.iter().filter(|t| t.frame == f) {
             for ev in &t.events {
-                nes_render_wgpu::window::inject_input(*ev);
+                nes_render_wgpu::input_queue::inject_input(*ev);
             }
         }
         let snap = rt.collect_input();
@@ -768,7 +768,7 @@ fn t_ed_01_editor_object_system() {
     for f in 0..120u64 {
         for t in trace.iter().filter(|t| t.frame == f) {
             for ev in &t.events {
-                nes_render_wgpu::window::inject_input(*ev);
+                nes_render_wgpu::input_queue::inject_input(*ev);
             }
         }
         let snap = rt.collect_input();
@@ -841,7 +841,7 @@ fn t_farm_02_click_timer_win() {
     for f in 0..900u64 {
         for t in trace.iter().filter(|t| t.frame == f) {
             for ev in &t.events {
-                nes_render_wgpu::window::inject_input(*ev);
+                nes_render_wgpu::input_queue::inject_input(*ev);
             }
         }
         let snap = rt.collect_input();

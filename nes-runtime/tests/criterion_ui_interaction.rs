@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use nes_render_api::input::{InputEvent, Key, MouseButton};
 use nes_render_api::{FrameInfo, Vec2};
-use nes_render_wgpu::window::inject_input;
+use nes_render_wgpu::input_queue::inject_input;
 use nes_runtime::NesRuntime;
 use nes_scene::{NodeKind, NoObserver, NodeId, Value, Vec2 as SVec2};
 

@@ -106,10 +106,10 @@ fn main() {
     for index in 0..total {
         // 冒烟脚本：帧 100 按下空格、帧 130 抬起（输入能力 + 音频路径）。
         if index == 100 {
-            nes_render_wgpu::window::inject_input(InputEvent::Key { key: Key::Space, down: true });
+            nes_render_wgpu::input_queue::inject_input(InputEvent::Key { key: Key::Space, down: true });
         }
         if index == 130 {
-            nes_render_wgpu::window::inject_input(InputEvent::Key { key: Key::Space, down: false });
+            nes_render_wgpu::input_queue::inject_input(InputEvent::Key { key: Key::Space, down: false });
         }
         let snap = rt.collect_input();
         let _ = rt.emit_input_signals(&snap);

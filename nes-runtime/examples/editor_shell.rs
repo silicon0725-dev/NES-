@@ -205,7 +205,7 @@
 //! S19.2（**Inspector 三分区重组**，蓝图 §3.1 + §4.3）：检查器从两组扩
 //! 成**对象中心三分区** ——
 //! - **Transform**：name/x/y/z + 改名框（现状行不动，恒为首组）；
-//! - **Appearance**（新只读分区）：Sprite2D 选中时 alpha / pivot / frame
+//! - **Appearance**（S21.3：单选后左 Ctrl + 滚轮调整对应行，pivot 加左 Shift 调 Y）：Sprite2D 选中时 alpha / pivot / frame
 //!   三行 —— 每帧快照只读投影（S16 系既有属性读面：alpha F32 缺省
 //!   1.0 / pivot Vec2 缺省 (0,0) / frame I64 缺省 0，出生即满配）；非
 //!   Sprite 选中 = 单行 `(n/a)`；
@@ -397,6 +397,14 @@
 //!
 //! 运行：`cargo run --example editor_shell`
 
+#[path = "support/editor_shell_logic.rs"]
+mod editor_shell_logic;
+use editor_shell_logic::{
+    clamp_to_stage, stage_border_slot, stage_clamp_feedback, CLAMP_DEFAULT, STAGE,
+};
+#[cfg(test)]
+use editor_shell_logic::STAGE_CELL;
+
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -411,7 +419,7 @@ use nes_render_extract::{
     PROP_CONTROL_ANCHOR, PROP_CONTROL_OFFSET, PROP_CONTROL_SIZE, PROP_LABEL_TEXT, PROP_NS_B,
     PROP_NS_L, PROP_NS_R, PROP_NS_T, PROP_NS_TEX, PROP_TEXTURE,
 };
-use nes_render_wgpu::window::inject_input;
+use nes_render_wgpu::input_queue::inject_input;
 use nes_render_wgpu::ttf::TtfFont;
 use nes_render_wgpu::{bmp, FontParams};
 use nes_runtime::{write_bmp_rgba, NesRuntime};
@@ -475,8 +483,8 @@ mod editor_theme {
     pub const SLOT_BORDER_NAME: &str = "border";
     /// 正文槽（S19.1 菜单顶层项色槽）。
     pub const SLOT_TEXT_NAME: &str = "text";
-    /// 强调槽。
-    pub const SLOT_ACCENT_NAME: &str = "accent";
+    /// 强调 / 危险槽名由共享舞台逻辑模块提供，避免测试副本。
+    pub use super::editor_shell_logic::{SLOT_ACCENT_NAME, SLOT_DANGER_NAME};
     /// 次级文字槽。
     pub const SLOT_TEXT_DIM_NAME: &str = "text_dim";
     /// 选中槽（S18.1 时间轴进度条 —— 进度 = "走向哪里"的语义色）。
@@ -571,7 +579,8 @@ use editor_theme::{
     DOCK_H, DOCK_ROW_H, DOCK_TITLE_H, FS_ROW_H, FS_SEP_H, FS_TITLE_H, INS_ROW_H, INSPECTOR_INSET,
     INSPECTOR_W, LEFT_PANEL_W, MARGIN, MENU_H, MENU_HIT_LAST_W, MENU_ITEM_POOL, MENU_ITEM_X,
     MENU_W, PALETTE, RULER_W, SKIN_BTN_MARGIN, SKIN_PANEL_MARGIN, SPACE_S, SLOT_ACCENT_NAME,
-    SLOT_BORDER_NAME, SLOT_PANEL_NAME, SLOT_SELECTED_NAME, SLOT_TEXT_DIM_NAME, SLOT_TEXT_NAME,
+    SLOT_BORDER_NAME, SLOT_DANGER_NAME, SLOT_PANEL_NAME, SLOT_SELECTED_NAME, SLOT_TEXT_DIM_NAME,
+    SLOT_TEXT_NAME,
     STATUS_BAND, TAB_BTN_W_OUT, TAB_BTN_W_SIG, TAB_BTN_X, TL_LIST_H, TL_TITLE_H, TIMELINE_H,
     TOOLBAR_BTN_H, TOOLBAR_BTN_STEP, TOOLBAR_BTN_W, TOOLBAR_H, TOP_BAND, UI_FONT_SIZE,
 };
@@ -1055,7 +1064,7 @@ const MENUS: [&str; 4] = ["Scene", "Project", "Debug", "Help"];
 /// Help > Shortcut Table 的 Output 输出（全 ASCII —— 冒烟按行断言）。
 /// 快捷键与既有实现逐一对应（见模块头操作注），菜单化不改键位。
 /// S20.2 加舞台行（钳制开关双入口 + 舞台常量）。
-const SHORTCUT_TABLE: [&str; 11] = [
+const SHORTCUT_TABLE: [&str; 13] = [
     "shortcut table (editor):",
     "F5=play/restart  Shift+F5=stop",
     "F6=candidate  F7=groups  F8=scan  F9=split",
@@ -1067,6 +1076,8 @@ const SHORTCUT_TABLE: [&str; 11] = [
     "menu: click item / click elsewhere to close",
     "shortcuts unchanged by menu (visual entry only)",
     "stage 768x432  drag clamp: CLAMP btn / Project",
+    "Ctrl+Wheel: alpha/pivot X/frame; Shift: pivot Y",
+    "Click number: type, Enter=apply Esc=cancel",
 ];
 
 /// 下拉项文本表（每帧投影取用；音频/诊断/钳制三项带现态后缀 —— 显示
@@ -1241,10 +1252,6 @@ const ZOOM_LABEL_W: f32 = 64.0;
 /// 与引擎基准设计分辨率同源（装配开窗 [`OPEN_CLIENT`] 768×432 同值，
 /// 默认视图下舞台恰铺满窗口）。未来按场景/项目设置配置舞台尺寸归后续
 /// 里程碑（文档裁决：P0 单一常量，单一出口）。
-const STAGE: (f32, f32, f32, f32) = (0.0, 0.0, 768.0, 432.0);
-/// 精灵基准格边长（世界单位）：与引擎命中盒/SPRITE_PX=16 同源 —— 钳制
-/// 公式"节点 origin 钳在舞台内减一格"的一格。
-const STAGE_CELL: f32 = 16.0;
 /// 舞台描框条带池（顶/底/左/右 4 条 1px —— 控件数恒定有界，照
 /// GRID_POOL/TRAJ_POOL 纪律）。
 const STAGE_BORDER_POOL: usize = 4;
@@ -1266,27 +1273,6 @@ const STAGE_ANNOT_Z: i64 = 8;
 /// 纯色纹理走 S18 九宫格皮肤通道上屏（`ns_modulate=false` 成品绝对色
 /// —— panel_skin 同一路）。
 const STAGE_DIM_RGB: [u8; 3] = [12, 13, 16];
-/// 拖拽钳制默认值：**开**（用户直觉：拖出场景=不对；CLAMP 关 = 自由
-/// 拖拽 —— Godot 对齐，舞台边界只是参考线不是墙）。会话态，不进树、
-/// 不进指纹（CLAMP 只影响 gizmo 落笔 —— 拖拽本身就是会话编辑）。
-const CLAMP_DEFAULT: bool = true;
-
-/// S20.2 gizmo 拖拽落笔的舞台钳制（纯函数，T-SB-01 单元测试面）：节点
-/// origin（16px 精灵基准格左上角）钳在舞台内减一格 ——
-/// `pos = clamp(pos, (STAGE.x0, STAGE.y0), (STAGE.x0+STAGE.w-STAGE_CELL,
-/// STAGE.y0+STAGE.h-STAGE_CELL))`。`enabled=false` 原值直通（自由拖拽
-/// —— Godot 对齐）。**只作用于 gizmo 拖拽落笔**：方向键移动/Inspector
-/// 数值输入不经过此函数（精确输入是故意的 —— 文档裁决）。
-fn clamp_to_stage(pos: (f32, f32), enabled: bool) -> (f32, f32) {
-    if !enabled {
-        return pos;
-    }
-    let (x0, y0, w, h) = STAGE;
-    (
-        pos.0.clamp(x0, x0 + w - STAGE_CELL),
-        pos.1.clamp(y0, y0 + h - STAGE_CELL),
-    )
-}
 
 /// 屏上条带矩形（Option = None 不可见）。
 type StripRect = Option<(f32, f32, f32, f32)>;
@@ -1849,32 +1835,206 @@ fn script_list_rows(tree: &nes_scene::SceneTree, primary: nes_scene::NodeId) -> 
     rows
 }
 
-/// Appearance 分区正文（S19.2 只读快照投影）：Sprite2D 选中时 alpha /
-/// pivot / frame 三行 —— 全部是 S16 系既有属性读面，缺省兜底与提取层
-/// 同款（alpha F32 缺省 1.0 / pivot Vec2 缺省 (0,0) / frame I64 缺省
-/// 0；缺失/类型错按缺省显示）。非 Sprite 选中 = 单行 `(n/a)`。只读：
-/// 本分区无任何写路径（编辑归后续里程碑，见 S19.2 文档 §5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearanceField {
+    Alpha,
+    PivotX,
+    PivotY,
+    Frame,
+}
+
+impl AppearanceField {
+    // Only grouping and axis selection belong to the UI.
+    const ROWS: [Self; 3] = [Self::Alpha, Self::PivotX, Self::Frame];
+
+    fn hit(dy: f32, shift: bool) -> Option<Self> {
+        if !(0.0..Self::ROWS.len() as f32 * INS_ROW_H).contains(&dy) { return None; }
+        let field = *Self::ROWS.get((dy / INS_ROW_H) as usize)?;
+        Some(if shift && field == Self::PivotX { Self::PivotY } else { field })
+    }
+
+    fn binding<'a>(self, tree: &'a nes_scene::SceneTree, node: nes_scene::NodeId) -> Option<NumericBinding<'a>> {
+        let schema = tree.schema_of(node)?;
+        if schema.tag() != nes_scene::NodeKindTag::Sprite2D { return None; }
+        let key = match self {
+            Self::Alpha => "alpha", Self::PivotX | Self::PivotY => "pivot", Self::Frame => "frame",
+        };
+        let desc = schema.prop(key)?;
+        let binding = NumericBinding::new(desc, tree.prop(node, desc.name()))?;
+        let axis = matches!(self, Self::PivotX | Self::PivotY);
+        (axis == matches!(binding.value, Value::Vec2(_))).then_some(binding)
+    }
+}
+
+struct NumericBinding<'a> {
+    desc: &'a nes_scene::PropDesc,
+    value: &'a Value,
+    bounds: Option<(f32, f32)>,
+    step: f32,
+}
+
+impl<'a> NumericBinding<'a> {
+    fn new(desc: &'a nes_scene::PropDesc, current: Option<&'a Value>) -> Option<Self> {
+        use nes_scene::{EditorHint, ValueType};
+        let value = current.unwrap_or(desc.default_value());
+        if value.type_of() != desc.ty() || desc.default_value().type_of() != desc.ty() { return None; }
+        let (bounds, step) = match (desc.ty(), desc.hint()) {
+            (ValueType::F32, EditorHint::Number { min, max, step })
+                if min.is_finite() && max.is_finite() && min <= max && step.is_finite() && *step > 0.0 =>
+                    (Some((*min, *max)), *step),
+            (ValueType::F32 | ValueType::Vec2, EditorHint::None) => (None, 0.01),
+            (ValueType::I64, EditorHint::None) => (None, 1.0),
+            _ => return None,
+        };
+        match value {
+            Value::F32(v) if v.is_finite() && bounds.map_or(true, |(lo, hi)| (lo..=hi).contains(v)) => (),
+            Value::Vec2(v) if v.x.is_finite() && v.y.is_finite() => (),
+            Value::I64(_) => (),
+            _ => return None,
+        }
+        Some(Self { desc, value, bounds, step })
+    }
+
+    fn float(&self, old: f32, edit: NumericEdit<'_>) -> Result<f32, String> {
+        let next = match edit {
+            NumericEdit::Step(delta) => old + delta * self.step,
+            NumericEdit::Exact(text) => text.trim().parse::<f32>().map_err(|_| "expected number")?,
+        };
+        if !next.is_finite() { return Err("expected finite number".into()); }
+        if let Some((lo, hi)) = self.bounds {
+            if matches!(edit, NumericEdit::Step(_)) { return Ok(next.clamp(lo, hi)); }
+            if !(lo..=hi).contains(&next) { return Err(format!("{}: {lo}..{hi}", self.desc.name())); }
+        }
+        Ok(next)
+    }
+}
+
+enum NumericEdit<'a> {
+    Step(f32),
+    Exact(&'a str),
+}
+
+
+struct NumberDraft {
+    uid: Uid,
+    field: AppearanceField,
+    text: String,
+    replace: bool,
+    invalid: bool,
+}
+
+impl NumberDraft {
+    fn open(tree: &nes_scene::SceneTree, uid: &Uid, field: AppearanceField) -> Option<Self> {
+        let node = tree.find_by_uid(uid)?;
+        // Round-trip source precision, never the rounded Inspector string.
+        let text = match field.binding(tree, node)?.value {
+            Value::F32(v) => v.to_string(),
+            Value::I64(v) => v.to_string(),
+            Value::Vec2(v) if field == AppearanceField::PivotY => v.y.to_string(),
+            Value::Vec2(v) => v.x.to_string(),
+            _ => return None,
+        };
+        Some(Self { uid: uid.clone(), field, text, replace: true, invalid: false })
+    }
+
+    fn input(&mut self, text: &[u32], backspace: bool) {
+        if backspace {
+            if self.replace { self.text.clear(); } else { self.text.pop(); }
+            self.replace = false;
+            self.invalid = false;
+        }
+        for &unit in text {
+            if unit < 32 || unit == 127 { continue; }
+            if self.replace { self.text.clear(); self.replace = false; }
+            if self.text.len() >= 64 {
+                self.invalid = true;
+                self.replace = true;
+                return;
+            }
+            // Do not silently drop invalid characters and commit a different number.
+            self.text.push(if unit < 127 { unit as u8 as char } else { '?' });
+            self.invalid = false;
+        }
+    }
+
+    fn label(&self) -> (usize, String) {
+        use AppearanceField::*;
+        let (row, tag) = match self.field {
+            Alpha => (0, "A"), PivotX => (1, "X"), PivotY => (1, "Y"), Frame => (2, "F"),
+        };
+        let prefix = if self.invalid { "!" } else if self.replace { "=" } else { ":" };
+        let tail = &self.text[self.text.len().saturating_sub(8)..];
+        (row, format!("{tag}{prefix}{tail}|"))
+    }
+}
+
+/// One wheel packet is one transaction. Reject stale targets before begin.
+fn step_appearance(
+    tree: &mut nes_scene::SceneTree,
+    log: &mut TransactionLog,
+    sel: &Selection,
+    projected: &Uid,
+    field: AppearanceField,
+    wheel: f32,
+) -> Result<bool, String> {
+    if wheel == 0.0 || !wheel.is_finite() { return Ok(false); }
+    edit_appearance(tree, log, sel, projected, field, NumericEdit::Step(wheel))
+}
+
+fn edit_appearance(
+    tree: &mut nes_scene::SceneTree,
+    log: &mut TransactionLog,
+    sel: &Selection,
+    projected: &Uid,
+    field: AppearanceField,
+    edit: NumericEdit<'_>,
+) -> Result<bool, String> {
+    if sel.uids() != std::slice::from_ref(projected) {
+        return Ok(false);
+    }
+    let Some(node) = tree.find_by_uid(projected) else { return Ok(false) };
+    if tree.kind_tag(node) != Some(nes_scene::NodeKindTag::Sprite2D) {
+        return Ok(false);
+    }
+    let binding = field.binding(tree, node).ok_or("invalid Appearance property")?;
+    let key = binding.desc.name();
+    let value = match binding.value {
+        Value::F32(old) => Value::F32(binding.float(*old, edit)?),
+        Value::Vec2(old) => {
+            let mut pivot = *old;
+            let axis = if field == AppearanceField::PivotX { &mut pivot.x } else { &mut pivot.y };
+            *axis = binding.float(*axis, edit)?;
+            Value::Vec2(pivot)
+        }
+        Value::I64(old) => Value::I64(match edit {
+            NumericEdit::Step(wheel) => old.saturating_add((wheel * binding.step).trunc() as i64),
+            NumericEdit::Exact(text) => text.trim().parse::<i64>().map_err(|_| "expected i64")?,
+        }),
+        _ => return Err("unsupported Appearance property".into()),
+    };
+    if binding.value == &value { return Ok(false); }
+    let mut inspector = Inspector::new(tree, log);
+    inspector.begin()?;
+    let result = inspector.modify_prop(projected, key, value);
+    inspector.commit()?;
+    result.map(|_| true)
+}
+
+/// Appearance 快照投影；每个字段独占一个固定高度的标签。
 fn appearance_rows(tree: &nes_scene::SceneTree, node: nes_scene::NodeId) -> Vec<String> {
     if tree.kind_tag(node) != Some(nes_scene::NodeKindTag::Sprite2D) {
         return vec!["(n/a)".to_string()];
     }
-    let alpha = match tree.prop(node, "alpha") {
-        Some(Value::F32(f)) => *f,
-        _ => 1.0,
-    };
-    let (px, py) = match tree.prop(node, "pivot") {
-        Some(Value::Vec2(v)) => (v.x, v.y),
-        _ => (0.0, 0.0),
-    };
-    let frame = match tree.prop(node, "frame") {
-        Some(Value::I64(i)) => *i,
-        _ => 0,
-    };
-    vec![
-        format!("alpha: {alpha:.2}"),
-        format!("pivot: ({px:.2},{py:.2})"),
-        format!("frame: {frame}"),
-    ]
+    AppearanceField::ROWS.iter().map(|field| {
+        let Some(binding) = field.binding(tree, node) else { return "(n/a)".into() };
+        let name = binding.desc.name();
+        match binding.value {
+            Value::F32(v) => format!("{name}: {v:.2}"),
+            Value::Vec2(v) => format!("{name}: ({:.2},{:.2})", v.x, v.y),
+            Value::I64(v) => format!("{name}: {v}"),
+            _ => "(n/a)".into(),
+        }
+    }).collect()
 }
 
 /// F-4 挂载事务（S12-8 起为 FileSystem 双击与 Inspector Enter **两处
@@ -3306,7 +3466,7 @@ fn main() {
         // text_dim 色小节标题，展开 "-" / 折叠 "+"（后缀式 —— 蓝图 §3.1
         // 口径，S12-7 的显式前缀式退役）；点击标题行（宿主矩形命中）或
         // F7 切换折叠。位置/文本每帧投影（跟随右面板与组布局）。
-        // ins_appearance 是 Appearance 分区正文（alpha/pivot/frame 只读
+        // ins_appearance 是 Appearance 分区正文（alpha/pivot/frame
         // 快照行）；ins_script 是 Script 分区正文（脚本列表 + 挂载流行）。
         let ins_tf_title = tree.add_node(root, "ins_tf_title", NodeKind::Label);
         tree.set_local(ins_tf_title, Transform2D::from_pos(-1000.0, -1000.0));
@@ -3318,10 +3478,14 @@ fn main() {
         let _ = tree.set_prop(ins_ap_title, PROP_LABEL_TEXT, Value::Str("Appearance -".into()));
         let _ = tree.set_prop(ins_ap_title, "font_size", Value::I64(UI_FONT_SIZE));
         let _ = tree.set_prop(ins_ap_title, "color_slot", Value::Str(SLOT_TEXT_DIM_NAME.into()));
-        let ins_appearance = tree.add_node(root, "ins_appearance", NodeKind::Label);
-        tree.set_local(ins_appearance, Transform2D::from_pos(-1000.0, -1000.0));
-        let _ = tree.set_prop(ins_appearance, PROP_LABEL_TEXT, Value::Str(String::new()));
-        let _ = tree.set_prop(ins_appearance, "font_size", Value::I64(UI_FONT_SIZE));
+        // Fixed row origins keep bitmap and TTF labels aligned with wheel hit bands.
+        let ins_appearance = ["ins_appearance", "ins_pivot", "ins_frame"].map(|name| {
+            let label = tree.add_node(root, name, NodeKind::Label);
+            tree.set_local(label, Transform2D::from_pos(-1000.0, -1000.0));
+            tree.set_prop(label, PROP_LABEL_TEXT, Value::Str(String::new())).unwrap();
+            tree.set_prop(label, "font_size", Value::I64(UI_FONT_SIZE)).unwrap();
+            label
+        });
         let ins_sc_title = tree.add_node(root, "ins_sc_title", NodeKind::Label);
         tree.set_local(ins_sc_title, Transform2D::from_pos(-1000.0, -1000.0));
         let _ = tree.set_prop(ins_sc_title, PROP_LABEL_TEXT, Value::Str("Script -".into()));
@@ -3382,6 +3546,8 @@ fn main() {
     // 注；只影响 gizmo 拖拽落笔，不进树、不进指纹）。
     let mut clamp_enabled = CLAMP_DEFAULT;
     let mut title_rows: Vec<(f32, f32, usize)> = Vec::new();
+    let mut number_draft: Option<NumberDraft> = None;
+    let mut appearance_hit: Option<(Uid, f32, f32)> = None;
     // 文件系统 dock 会话态（S12-8，不进树、不落盘）：选中行（None =
     // 无选中，投影 -1）、F9 两档分割的焦点段（false = Scene 占大头）、
     // 双击合成的上次行点击 (帧号, 行)。
@@ -3663,7 +3829,7 @@ fn main() {
     // S19.2 Inspector 三分区取证闩锁（同款滞容口径）：①脚本列表行
     // ON（挂载沿后）②OFF（E 切换沿后）③空态 (no scripts)（U 卸载沿
     // 后）—— 三个沿都在注入流前段（帧 20/30/40），窗口互不重叠；④
-    // Appearance 只读分区正文（obj1 = Sprite2D 恒选中、分区展开态），
+    // Appearance 分区正文（obj1 = Sprite2D 恒选中、分区展开态），
     // alpha/pivot/frame 三行整体闩一次。
     let mut demo_script_row_on = false;
     let mut demo_script_row_off = false;
@@ -3722,6 +3888,9 @@ fn main() {
     let mut demo_clamp_text_off = String::new();
     let mut demo_stage_strip_edit = false;
     let mut demo_stage_strip_play = false;
+    let mut demo_stage_warning_seen = false;
+    let mut demo_stage_warning_restored = false;
+    let mut demo_stage_free_no_warning = false;
 
     // 自适应口径（S12-4 ①）：视口 = 窗口真实客户区，每帧实测。最小化
     // /遮蔽帧客户区可暂为 (0,0)（表面也不可重配）—— 沿用上次有效值，
@@ -3737,6 +3906,8 @@ fn main() {
     let mut elapsed = 0.0f64;
 
     for index in 0..total {
+        // Per-frame warning is set only by an actual clamped gizmo preview.
+        let mut stage_overflow_this_frame = false;
         let (raw_w, raw_h) = rt.window_client_size();
         let (cw_u, ch_u) = if raw_w == 0 || raw_h == 0 {
             last_client
@@ -3752,33 +3923,28 @@ fn main() {
         elapsed += delta as f64;
 
         if demo {
-            // S20 兼容修正：S12-8 的 fs 双击导航按"Media 在场时 spin.nes
-            // = 行 7 + 滚 4 格"写死 —— 资产树在 S16..S19 间长大（Textures/
-            // 等子目录条目增多），行号已漂移，写死坐标跨里程碑不稳。改
-            // **目标现算**：spin.nes 的实际行号（当帧 fs_entries）+ 一次
-            // 多格滚轮（单事件 —— 采集器同帧相加、无逐格丢格面）+ 行中
-            // 点击 y。布局取 files 档冻结式（F9 在帧 74 沿切档；768x432
-            // 基准窗）。fs 双击链路的断言面不变（fs open / mount 行）。
-            let fs_nav: (f32, f32) = {
-                let avail_h =
-                    (viewport.1 - MENU_H - TOP_BAND - STATUS_BAND - DOCK_H - TIMELINE_H).max(0.0);
-                let list_top = MENU_H
-                    + TOP_BAND
-                    + (avail_h - FS_SEP_H) * FS_SPLIT_ALT
-                    + FS_SEP_H
-                    + FS_TITLE_H;
-                let list_h = ((avail_h - FS_SEP_H) * (1.0 - FS_SPLIT_ALT) - FS_TITLE_H).max(1.0);
-                let spin_row = fs_entries
-                    .iter()
+            // 读取上一帧已布局的列表。无视频时 F9 不切档，且末页滚动量
+            // 可能被钳在非整行位置，不能拿请求格数反推实际偏移。
+            let fs_nav = if matches!(index, 78 | 80 | 88) {
+                let tree = rt.tree_mut();
+                let Some(Value::Vec2(offset)) = tree.prop(fs_tree, PROP_CONTROL_OFFSET) else {
+                    panic!("missing FileSystem offset");
+                };
+                let top = offset.y;
+                let Some(Value::Vec2(size)) = tree.prop(fs_tree, PROP_CONTROL_SIZE) else {
+                    panic!("missing FileSystem size");
+                };
+                let height = size.y;
+                let row = fs_entries.iter()
                     .position(|e| !e.is_dir && e.rel.ends_with("spin.nes"))
-                    .unwrap_or(0) as f32;
-                // spin 行滚入可见窗所需格数（行顶 ≤ 列表底 - 一行）。
-                let need = ((spin_row + 1.0) * FS_ROW_H - list_h).max(0.0);
-                let notches = (need / FS_ROW_H).ceil().clamp(0.0, 16.0);
-                (
-                    notches,
-                    list_top + 4.0 + spin_row * FS_ROW_H - notches * FS_ROW_H + FS_ROW_H * 0.5,
-                )
+                    .expect("demo requires spin.nes") as f32;
+                let states = rt.ui_vm_mut().states_rc();
+                let scroll = states.borrow().scrolls.get(&fs_tree).copied().unwrap_or(0.0);
+                let bottom = 4.0 + (row + 1.0) * FS_ROW_H - scroll;
+                let notches = ((bottom - height) / FS_ROW_H).ceil().max(0.0);
+                (notches, top + bottom - FS_ROW_H * 0.5, top + height * 0.5)
+            } else {
+                (0.0, 0.0, 0.0)
             };
             // S20.2 舞台钳制取证的目标屏位（当帧 rig.cam 现算 —— 相机随
             // S20 段滚轮/平移与本段 12 格滚轮+平移漂移，写死坐标不稳；
@@ -3798,10 +3964,92 @@ fn main() {
             // 同键连发必须隔一次 key_up：折叠器对已按住的键不重复闩锁
             // （自动重发幂等，T-In-C01 口径）—— 第二次 F7 down 前先抬键。
             match index {
+                2 => {
+                    let (_, x, y) = appearance_hit.as_ref().expect("Sprite alpha row");
+                    inject_input(InputEvent::MouseMove { x: x + 12.0, y: y + 8.0 });
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: true });
+                }
+                3 => inject_input(InputEvent::Wheel { x: 0.0, y: -10.0 }),
+                4 => {
+                    assert_eq!(rt.tree_mut().prop(obj1, "alpha"), Some(&Value::F32(0.9)));
+                    assert!(matches!(rt.tree_mut().prop(ins_appearance[0], PROP_LABEL_TEXT),
+                        Some(Value::Str(s)) if s.starts_with("alpha: 0.90")));
+                }
+                5 => inject_input(InputEvent::Key { key: Key::Z, down: true }),
+                6 => {
+                    inject_input(InputEvent::Key { key: Key::Z, down: false });
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: false });
+                    assert!(appearance_rows(rt.tree_mut(), obj1)[0].starts_with("alpha: 1.00"));
+                }
+                // S21.2/3: edit both axes and a negative frame, then undo each independently.
+                7 | 8 | 9 => {
+                    let (uid, x, y) = appearance_hit.as_ref().expect("Appearance rows");
+                    assert_eq!(rt.tree_mut().find_by_uid(uid), Some(obj1));
+                    let row = if index == 9 { 2.0 } else { 1.0 };
+                    inject_input(InputEvent::MouseMove { x: x + 12.0, y: y + row * INS_ROW_H + 8.0 });
+                    if index == 7 {
+                        inject_input(InputEvent::Key { key: Key::LCtrl, down: true });
+                    } else {
+                        inject_input(InputEvent::Key { key: Key::LShift, down: index == 8 });
+                    }
+                    let delta = match index { 7 => -25.0, 8 => 125.0, _ => -1.0 };
+                    inject_input(InputEvent::Wheel { x: 0.0, y: delta });
+                }
+                11 => {
+                    let tree = rt.tree_mut();
+                    assert_eq!(tree.prop(obj1, "pivot"), Some(&Value::Vec2(nes_scene::Vec2::new(-0.25, 1.25))));
+                    assert_eq!(tree.prop(obj1, "frame"), Some(&Value::I64(-1)));
+                    // Initial position (280,130), 16px sprite, pivot (-0.25,1.25), 2px padding.
+                    assert_eq!(tree.prop(sel_box, PROP_CONTROL_OFFSET),
+                        Some(&Value::Vec2(nes_scene::Vec2::new(282.0, 108.0))));
+                    for (id, text) in [(ins_appearance[1], "pivot: (-0.25,1.25)"), (ins_appearance[2], "frame: -1")] {
+                        assert_eq!(tree.prop(id, PROP_LABEL_TEXT), Some(&Value::Str(text.into())));
+                    }
+                }
+                13..=18 => inject_input(InputEvent::Key { key: Key::Z, down: index % 2 == 1 }),
+                19 => {
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: false });
+                    let rows = appearance_rows(rt.tree_mut(), obj1);
+                    assert_eq!(rows[1], "pivot: (0.00,0.00)");
+                    assert_eq!(rows[2], "frame: 0");
+                }
                 10 => inject_input(InputEvent::Key { key: Key::Other(VK_F6), down: true }),
                 12 => inject_input(InputEvent::Key { key: Key::Other(VK_F6), down: false }),
                 20 => inject_input(InputEvent::Key { key: Key::Enter, down: true }),
                 22 => inject_input(InputEvent::Key { key: Key::Enter, down: false }),
+                // S21.4: invalid alpha + Escape, then exact Y and a single undo.
+                23 | 33 => {
+                    let (_, x, y) = appearance_hit.as_ref().expect("number rows");
+                    let dy = if index == 33 { INS_ROW_H } else { 0.0 };
+                    inject_input(InputEvent::MouseMove { x: x + 10.0, y: y + dy + 5.0 });
+                    inject_input(InputEvent::Key { key: Key::LShift, down: index == 33 });
+                    inject_input(InputEvent::MouseButton { button: MouseButton::Left, down: true });
+                }
+                24 | 34 => {
+                    inject_input(InputEvent::MouseButton { button: MouseButton::Left, down: false });
+                    inject_input(InputEvent::Key { key: Key::LShift, down: false });
+                    let input = if index == 24 { "1.5" } else { "-0.1234567" };
+                    for c in input.chars() { inject_input(InputEvent::Char(c as u32)); }
+                }
+                25 | 35 => inject_input(InputEvent::Key { key: Key::Enter, down: true }),
+                26 | 36 => {
+                    inject_input(InputEvent::Key { key: Key::Enter, down: false });
+                    if index == 26 {
+                        assert!(number_draft.as_ref().is_some_and(|d| d.invalid));
+                        assert_eq!(appearance_rows(rt.tree_mut(), obj1)[0], "alpha: 1.00");
+                    } else {
+                        assert!(number_draft.is_none());
+                        assert_eq!(rt.tree_mut().prop(obj1, "pivot"),
+                            Some(&Value::Vec2(nes_scene::Vec2::new(0.0, -0.1234567))));
+                    }
+                }
+                27 | 28 => inject_input(InputEvent::Key { key: Key::Escape, down: index == 27 }),
+                29 => assert!(number_draft.is_none()),
+                37 | 38 => {
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: index == 37 });
+                    inject_input(InputEvent::Key { key: Key::Z, down: index == 37 });
+                }
+                39 => assert_eq!(appearance_rows(rt.tree_mut(), obj1)[1], "pivot: (0.00,0.00)"),
                 30 => inject_input(InputEvent::Key { key: Key::E, down: true }),
                 32 => inject_input(InputEvent::Key { key: Key::E, down: false }),
                 40 => inject_input(InputEvent::Key { key: Key::U, down: true }),
@@ -3813,12 +4061,12 @@ fn main() {
                 70 => inject_input(InputEvent::Key { key: Key::Other(VK_F8), down: true }),
                 72 => inject_input(InputEvent::Key { key: Key::Other(VK_F8), down: false }),
                 // S12-8：FileSystem 双击挂载 —— 鼠标先移到 fs 树待滚区
-                //（60,160 在 files/scene 两档的 fs 列表矩形内），帧 80 的
+                //（鼠标移到当前列表中部），帧 80 的
                 // 单次多格滚轮把 spin.nes 行滚入可见窗（格数见 fs_nav
                 // 现算），帧 88 移到该行行中、90/96 两次点击沿合成双击。
                 74 if video_present => inject_input(InputEvent::Key { key: Key::Other(VK_F9), down: true }),
                 76 if video_present => inject_input(InputEvent::Key { key: Key::Other(VK_F9), down: false }),
-                78 => inject_input(InputEvent::MouseMove { x: 60.0, y: 160.0 }),
+                78 => inject_input(InputEvent::MouseMove { x: 60.0, y: fs_nav.2 }),
                 80 => inject_input(InputEvent::Wheel { x: 0.0, y: -fs_nav.0 }),
                 88 => inject_input(InputEvent::MouseMove { x: 60.0, y: fs_nav.1 }),
                 90 => inject_input(InputEvent::MouseButton { button: MouseButton::Left, down: true }),
@@ -4029,7 +4277,37 @@ fn main() {
                 _ => {}
             }
         }
-        let snap = rt.collect_input();
+        let mut snap = rt.collect_input();
+        // Inline number input owns keyboard shortcuts until Enter/Escape or an outside click.
+        if let Some(mut draft) = number_draft.take() {
+            let cancel = play.playing || group_stage & 2 != 0 || open_menu.is_some()
+                || sel.uids() != std::slice::from_ref(&draft.uid)
+                || rt.tree_mut().find_by_uid(&draft.uid).is_none()
+                || snap.pressed.contains(&Key::Escape) || snap.pressed.contains(&Key::Tab)
+                || snap.buttons_pressed.iter().any(|down| *down);
+            if !cancel {
+                draft.input(&snap.text, snap.pressed.contains(&Key::Backspace));
+                if snap.pressed.contains(&Key::Enter) {
+                    let result = if draft.invalid {
+                        Err("replace invalid number".to_string())
+                    } else {
+                        edit_appearance(rt.tree_mut(), &mut log, &sel, &draft.uid,
+                            draft.field, NumericEdit::Exact(&draft.text))
+                    };
+                    if let Err(err) = result {
+                        log_line(&editor_log, format!("{:?}: {err}", draft.field));
+                        draft.invalid = true;
+                        draft.replace = true;
+                        number_draft = Some(draft);
+                    }
+                } else {
+                    number_draft = Some(draft);
+                }
+            }
+            snap.pressed.clear();
+            snap.held.clear();
+            snap.wheel.y = 0.0;
+        }
 
         // ---- 编辑器命令（消费输入快照 —— 与游戏脚本同一读面）----
         let (z_now, y_now, del_now, tab_now) = (
@@ -4271,11 +4549,14 @@ fn main() {
                 }
             }
         }
-        if demo && (12..=28).contains(&index) && demo_appearance_body.is_empty() {
-            if let Some(Value::Str(s)) = rt.tree_mut().prop(ins_appearance, PROP_LABEL_TEXT) {
-                if s.starts_with("alpha: ") {
-                    demo_appearance_body = s.clone();
-                }
+        if demo && (19..=28).contains(&index) && demo_appearance_body.is_empty() {
+            let tree = rt.tree_mut();
+            let rows = ins_appearance.map(|id| match tree.prop(id, PROP_LABEL_TEXT) {
+                Some(Value::Str(s)) => s.as_str(),
+                _ => "",
+            });
+            if rows[0].starts_with("alpha: ") {
+                demo_appearance_body = rows.join("\n");
             }
         }
         // S19.3 SIGNALS 页签取证（滞容闩锁，见上方声明注）：SIGNALS 激活
@@ -4436,6 +4717,7 @@ fn main() {
                     }
                     None => sprites[0].clone(),
                 };
+                sel.clear();
                 sel.select(next);
             }
         }
@@ -4618,6 +4900,20 @@ fn main() {
         if snap.pressed.contains(&Key::Escape) && open_menu.is_some() {
             open_menu = None;
         }
+        if click_edge && !menu_ate_click && !play.playing && group_stage & 2 == 0
+            && !middle_held && !bands.in_editable(mx, my) && my < viewport.1 - STATUS_BAND
+        {
+            if let Some((uid, x, y)) = &appearance_hit {
+                if *x == viewport.0 - INSPECTOR_W && mx >= *x && mx < viewport.0
+                    && sel.uids() == std::slice::from_ref(uid)
+                {
+                    if let Some(field) = AppearanceField::hit(my - *y, mouse_shift) {
+                        number_draft = NumberDraft::open(rt.tree_mut(), uid, field);
+                        menu_ate_click = true;
+                    }
+                }
+            }
+        }
         // S19.1：menu_ate_click = 本次按下已被菜单路径消费（开合/执行/
         // 收起）—— 编辑点击路径整体让路（Godot：点外部关菜单不产生编辑
         // 动作）。
@@ -4696,7 +4992,7 @@ fn main() {
                 // Gizmo：点在已选对象上 → 拖拽移动（记录鼠标-对象偏移，
                 // S20 起偏移在世界域 —— 拖拽偏移量随 1/zoom 折算，任意
                 // 缩放下 1:1 跟手）。
-                if sel.contains(&uid) {
+                if !mouse_shift && sel.len() == 1 && sel.contains(&uid) {
                     let tree = rt.tree_mut();
                     if let Some(id) = tree.find_by_uid(&uid) {
                         let w = tree.world(id).unwrap_or_default();
@@ -4716,6 +5012,7 @@ fn main() {
                         let cur = sel.primary(rt.tree_mut()).and_then(|p| rt.tree_mut().uid_of(p));
                         cur == Some(uid.clone())
                     };
+                    sel.clear();
                     sel.select(uid.clone());
                     if !already {
                         let name = {
@@ -4782,7 +5079,8 @@ fn main() {
                 // —— origin 钳在舞台内减一格（clamp_to_stage 注）。
                 // preview 直写的就是钳后值，松开提交从树回读同一值 ——
                 // 写位路径只有这一处，提交面天然一致。
-                let (tx, ty) = clamp_to_stage((tx, ty), clamp_enabled);
+                let ((tx, ty), clamped_now) = stage_clamp_feedback((tx, ty), clamp_enabled);
+                stage_overflow_this_frame = clamped_now;
                 let tree = rt.tree_mut();
                 if let Some(id) = tree.find_by_uid(uid) {
                     tree.set_local(id, Transform2D::from_pos(tx, ty));
@@ -4929,6 +5227,24 @@ fn main() {
             rt.ui_vm_mut().focus(),
             Some(f) if f == name_input || f == tl_x_in || f == tl_y_in || f == tl_ms_in
         );
+        // Use the projected target, not the new selection if Tab changed it this frame.
+        if !renaming && !play.playing && open_menu.is_none() && group_stage & 2 == 0
+            && gizmo.is_none() && drag_start.is_none() && !mouse_left_held && !middle_held
+            && snap.is_down("LCtrl") && snap.wheel.y != 0.0 && !z_now && !y_now
+            && !bands.in_editable(mx, my)
+        {
+            if let Some((uid, x, y)) = &appearance_hit {
+                if *x == viewport.0 - INSPECTOR_W && mx >= *x && mx < viewport.0
+                    && my < viewport.1 - STATUS_BAND
+                {
+                    if let Some(field) = AppearanceField::hit(my - *y, mouse_shift) {
+                        if let Err(err) = step_appearance(rt.tree_mut(), &mut log, &sel, uid, field, snap.wheel.y) {
+                            log_line(&editor_log, format!("{field:?}: {err}"));
+                        }
+                    }
+                }
+            }
+        }
         if !renaming {
             // F5：PLAY / 重启（Shift+F5 = STOP，Godot 同款；S12-9）。
             // 运行态编辑会话随 PLAY 收尾：拖拽/框选半途即刻作废（结构
@@ -5553,10 +5869,14 @@ fn main() {
             let (st_sx1, st_sy1) =
                 view.world_to_screen(STAGE.0 + STAGE.2, STAGE.1 + STAGE.3, vc);
             let vp = (vx0, vy0, vx1, vy1);
+            let border_rects = stage_border_rects((st_sx0, st_sy0), (st_sx1, st_sy1), vp);
             for (i, &b) in stage_borders.iter().enumerate() {
-                match stage_border_rects((st_sx0, st_sy0), (st_sx1, st_sy1), vp)[i] {
+                match border_rects[i] {
                     // 描框点亮（编辑态 + 该边线在可视域内）。
                     Some((x, y, w, h)) if stage_on => {
+                        // 只有可见描框才反馈钳制；PLAY/离屏边线始终恢复 accent。
+                        let border_slot = stage_border_slot(true, true, stage_overflow_this_frame);
+                        let _ = tree.set_prop(b, "fill_slot", Value::Str(border_slot.into()));
                         let _ = tree.set_prop(b, PROP_CONTROL_OFFSET,
                             Value::Vec2(nes_scene::Vec2::new(x, y)));
                         let _ = tree.set_prop(b, PROP_CONTROL_SIZE,
@@ -5564,9 +5884,28 @@ fn main() {
                         let _ = tree.set_prop(b, "visible", Value::Bool(true));
                     }
                     _ => {
-                        // 不可见边线 / 运行态：熄灭（投影无状态口径）。
+                        // 隐藏边线 / 运行态恢复 accent，防止反馈色残留到 PLAY。
+                        let _ = tree.set_prop(b, "fill_slot", Value::Str(SLOT_ACCENT_NAME.into()));
                         let _ = tree.set_prop(b, "visible", Value::Bool(false));
                     }
+                }
+            }
+            if demo && matches!(index, 451 | 452 | 460) {
+                let visible: Vec<_> = stage_borders
+                    .iter()
+                    .filter(|&&b| matches!(tree.prop(b, "visible"), Some(Value::Bool(true))))
+                    .collect();
+                let all_slot = |slot: &str| {
+                    !visible.is_empty()
+                        && visible.iter().all(|&&b| {
+                            matches!(tree.prop(b, "fill_slot"), Some(Value::Str(s)) if s == slot)
+                        })
+                };
+                match index {
+                    451 => demo_stage_warning_seen = stage_overflow_this_frame && all_slot(SLOT_DANGER_NAME),
+                    452 => demo_stage_warning_restored = !stage_overflow_this_frame && all_slot(SLOT_ACCENT_NAME),
+                    460 => demo_stage_free_no_warning = !stage_overflow_this_frame && all_slot(SLOT_ACCENT_NAME),
+                    _ => unreachable!(),
                 }
             }
             for (i, &d) in stage_dims.iter().enumerate() {
@@ -6083,6 +6422,7 @@ fn main() {
             // UI 命中同口径）。数值行随选中实时刷新。
             let ins_x = viewport.0 - INSPECTOR_W;
             title_rows.clear();
+            appearance_hit = None;
             let mut ins_text = String::from("Inspector");
             match sel.primary(tree) {
                 Some(p) => {
@@ -6141,7 +6481,7 @@ fn main() {
                     let _ = tree.set_prop(name_input, PROP_CONTROL_SIZE,
                         Value::Vec2(nes_scene::Vec2::new(INSPECTOR_W - 2.0 * INSPECTOR_INSET, 20.0)));
 
-                    // Appearance 分区标题（S19.2 新组，位 1）+ 只读正文：
+                    // Appearance 分区标题（S19.2 新组，位 1）+ 快照正文：
                     // Sprite2D 选中 = alpha/pivot/frame 三行快照；其余类
                     // 型 = (n/a)。正文行数进布局游标（折叠 = 0 行）。
                     let ap_y = input_y + 20.0 + 4.0;
@@ -6151,17 +6491,28 @@ fn main() {
                     let _ = tree.set_prop(ins_ap_title, PROP_LABEL_TEXT,
                         Value::Str(if ap_open { "Appearance -" } else { "Appearance +" }.into()));
                     let ap_lines: Vec<String> = if ap_open {
-                        appearance_rows(tree, p)
+                        if sel.len() == 1 && tree.kind_tag(p) == Some(nes_scene::NodeKindTag::Sprite2D) {
+                            appearance_hit = tree.uid_of(p).map(|uid| (uid, ins_x, ap_y + INS_ROW_H));
+                        }
+                        let mut rows = appearance_rows(tree, p);
+                        if appearance_hit.is_some() && !play.playing {
+                            if let Some(draft) = &number_draft {
+                                let (row, label) = draft.label();
+                                rows[row] = label;
+                            }
+                        }
+                        rows
                     } else {
                         Vec::new()
                     };
-                    if ap_open {
-                        place_at_screen(tree, ins_appearance, ins_x, ap_y + INS_ROW_H, &view, vc);
-                        let _ = tree.set_prop(ins_appearance, "visible", Value::Bool(true));
-                        let _ = tree.set_prop(ins_appearance, PROP_LABEL_TEXT,
-                            Value::Str(ap_lines.join("\n")));
-                    } else {
-                        let _ = tree.set_prop(ins_appearance, "visible", Value::Bool(false));
+                    for (i, label) in ins_appearance.iter().copied().enumerate() {
+                        let line = ap_lines.get(i);
+                        let _ = tree.set_prop(label, "visible", Value::Bool(line.is_some()));
+                        if let Some(text) = line {
+                            let y = ap_y + (i + 1) as f32 * INS_ROW_H;
+                            place_at_screen(tree, label, ins_x, y, &view, vc);
+                            let _ = tree.set_prop(label, PROP_LABEL_TEXT, Value::Str(text.clone()));
+                        }
                     }
 
                     // Script 分区标题（F-4 挂载流；S19.2 位 2）+ 正文 =
@@ -6207,7 +6558,7 @@ fn main() {
                     let _ = tree.set_prop(hud_ins, PROP_LABEL_TEXT, Value::Str(ins_text));
                     place_at_screen(tree, hud_ins, ins_x, 12.0 + MENU_H, &view, vc);
                     // 无选中：分区/输入框全部隐藏（Godot 空面板直感）。
-                    for n in [ins_tf_title, ins_ap_title, ins_appearance, ins_sc_title, ins_script] {
+                    for n in [ins_tf_title, ins_ap_title, ins_sc_title, ins_script].into_iter().chain(ins_appearance) {
                         let _ = tree.set_prop(n, "visible", Value::Bool(false));
                     }
                     let _ = tree.set_prop(name_input, "visible", Value::Bool(false));
@@ -6227,7 +6578,10 @@ fn main() {
                     underruns, ext_faults, ext_count, icons_cut
                 )
             };
-            let st = if play.playing {
+            let st = if let Some(draft) = &number_draft {
+                let state = if draft.invalid { "Invalid" } else if draft.replace { "Replace" } else { "Edit" };
+                format!("{state} {:?}: {} | Enter=apply Esc=cancel", draft.field, draft.text)
+            } else if play.playing {
                 let base = format!(
                     "st> PLAYING (F5=restart Shift+F5=stop RESET btn reverts scene) tools:{}{}{}{}",
                     if tool_sel_on { "S" } else { "-" },
@@ -6267,8 +6621,9 @@ fn main() {
             // 内衬观感；zoom=1 时与旧直写逐位同值）。
             match sel.primary(tree) {
                 Some(p) => {
-                    let w = tree.world(p).unwrap_or_default();
-                    let (sx, sy) = view.world_to_screen(w.tx, w.ty, vc);
+                    // Use the same pivot-adjusted corner as point and box picking.
+                    let origin = tree.sprite_hit_origin(p);
+                    let (sx, sy) = view.world_to_screen(origin.x, origin.y, vc);
                     let pad = 2.0 * view.zoom;
                     let _ = tree.set_prop(sel_box, PROP_CONTROL_OFFSET,
                         Value::Vec2(nes_scene::Vec2::new(sx - pad, sy - pad)));
@@ -6470,6 +6825,7 @@ fn main() {
             row_clicks.borrow_mut().clear();
         } else {
             for uid in row_clicks.borrow_mut().drain(..) {
+                sel.clear();
                 sel.select(uid);
             }
         }
@@ -6884,7 +7240,7 @@ fn main() {
             "shortcut table rows missing: {lines:?}"
         );
         // S19.2：对象中心脚本列表行变化三连（挂载 ON -> E 切 OFF -> U
-        // 卸载空态）+ Appearance 只读分区三行快照（Sprite 选中态，值 =
+        // 卸载空态）+ Appearance 分区三行快照（Sprite 选中态，值 =
         // schema 缺省：alpha 1.00 / pivot (0.00,0.00) / frame 0 —— 演示
         // 场景未写这三个属性，快照读面如实反映缺省）。
         assert!(demo_script_row_on, "script list row (ON) missing: {lines:?}");
@@ -7072,6 +7428,18 @@ fn main() {
             demo_stage_strip_play,
             "PLAY 窗内舞台条带未整池熄灭（gizmo 退场门未覆盖舞台件）"
         );
+        assert!(
+            demo_stage_warning_seen,
+            "CLAMP 开且本帧实际落点被修正时，舞台描框未切换 danger"
+        );
+        assert!(
+            demo_stage_warning_restored,
+            "拖拽释放后可见舞台描框未立即恢复 accent"
+        );
+        assert!(
+            demo_stage_free_no_warning,
+            "CLAMP 关闭的自由拖拽不应显示 danger"
+        );
         let saved_path = assets.join(SCENE_SAVE_REL);
         assert!(
             saved_path.is_file(),
@@ -7080,7 +7448,7 @@ fn main() {
         );
         let saved_text = std::fs::read_to_string(&saved_path).expect("读保存场景");
         assert!(saved_text.contains("cam"), "保存场景缺 cam 节点");
-        println!("[demo] 挂载/卸载/enabled/折叠/刷新/play/stop/reset/时间轴 APPLY/菜单链路/S19.2 三分区脚本列表与 Appearance 快照/S19.3 SIGNALS 页签/S19.5 轨迹三态/S19.6 真图标集/S20 滚轮缩放朝光标+中键平移+受保护保存+运行态 UI 锚定（gizmo 退场/复燃）/S20.2 舞台三件套（CLAMP 开钳制+关自由+按钮翻面+描框变暗编辑态点亮/运行态退场）冒烟断言通过");
+        println!("[demo] 挂载/卸载/enabled/折叠/刷新/play/stop/reset/时间轴 APPLY/菜单链路/S19.2 三分区脚本列表与 Appearance 快照/S19.3 SIGNALS 页签/S19.5 轨迹三态/S19.6 真图标集/S20 滚轮缩放朝光标+中键平移+受保护保存+运行态 UI 锚定（gizmo 退场/复燃）/S20.2 舞台三件套（CLAMP 开钳制+关自由+按钮翻面+描框变暗编辑态点亮/运行态退场）/S21.1–4 Alpha/Pivot/Frame 步进、精确输入、非法值取消与撤销冒烟断言通过");
     }
     println!("[完成] Editor Shell 退出");
     let _ = (grid, cam, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, tool_bg, tool_sep, theme_node, tool_plates, ins_tf_title, ins_ap_title, ins_appearance, ins_sc_title, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels);
@@ -7093,6 +7461,196 @@ fn main() {
 // CamRig::apply_editor），headless SceneTree 上断言 —— video/audio 无
 // GPU 也能跑（`cargo test --example editor_shell` / `--all-targets`）。
 // 端到端注入流（真实帧循环 + UiVm/提取/渲染链）归 NES_EDIT_DEMO 冒烟。
+#[cfg(test)]
+mod s21_tests {
+    use super::*;
+
+    #[test]
+    fn draft_replaces_initial_value_and_rejects_truncated_input() {
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(node).unwrap();
+        let mut draft = NumberDraft::open(&tree, &uid, AppearanceField::Frame).unwrap();
+        draft.input(&[45, 49, 50, 13], false);
+        assert_eq!(draft.text, "-12");
+        draft.input(&[8], true);
+        assert_eq!(draft.text, "-1");
+        draft.input(&[48; 65], false);
+        assert!(draft.invalid && draft.replace);
+        draft.input(&[55], false);
+        assert_eq!(draft.text, "7");
+        assert!(!draft.invalid);
+    }
+
+    #[test]
+    fn exact_numbers_validate_before_history_and_preserve_precision() {
+        use AppearanceField::*;
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(node).unwrap();
+        let mut sel = Selection::new();
+        sel.select(uid.clone());
+        let mut log = TransactionLog::new();
+        for (field, text) in [(PivotX, "1.234567"), (PivotY, "-0.312345"),
+            (Alpha, "0.456789"), (Frame, "-9223372036854775808")] {
+            assert!(edit_appearance(&mut tree, &mut log, &sel, &uid, field, NumericEdit::Exact(text)).unwrap());
+            let draft = NumberDraft::open(&tree, &uid, field).unwrap();
+            assert_eq!(draft.text, text);
+            assert!(!edit_appearance(&mut tree, &mut log, &sel, &uid, field, NumericEdit::Exact(&draft.text)).unwrap());
+        }
+        assert_eq!(tree.prop(node, "pivot"), Some(&Value::Vec2(nes_scene::Vec2::new(1.234567, -0.312345))));
+        assert!(log.undo(&mut tree).unwrap());
+        for (field, text) in [(Alpha, "-1"), (Alpha, "1.01"), (Alpha, "NaN"), (PivotY, "1e1000"),
+            (PivotX, ""), (Frame, "1.1"), (Frame, "9223372036854775808")] {
+            assert!(edit_appearance(&mut tree, &mut log, &sel, &uid, field, NumericEdit::Exact(text)).is_err());
+        }
+        assert!(log.redo(&mut tree).unwrap());
+        assert_eq!(tree.prop(node, "frame"), Some(&Value::I64(i64::MIN)));
+    }
+
+    #[test]
+    fn numeric_binding_uses_descriptor_not_alpha_constants() {
+        use nes_scene::{EditorHint, PropDesc, ValueType};
+        let d = PropDesc::new("gain", ValueType::F32, Value::F32(-0.5),
+            EditorHint::Number { min: -2.0, max: 3.0, step: 0.25 }, "");
+        let b = NumericBinding::new(&d, None).unwrap();
+        assert_eq!(b.value, &Value::F32(-0.5));
+        assert_eq!(b.float(-0.5, NumericEdit::Step(2.0)).unwrap(), 0.0);
+        assert_eq!(b.float(-0.5, NumericEdit::Step(-20.0)).unwrap(), -2.0);
+        assert_eq!(b.float(-0.5, NumericEdit::Exact("2.125")).unwrap(), 2.125);
+        assert!(b.float(-0.5, NumericEdit::Exact("3.1")).is_err());
+    }
+
+    #[test]
+    fn numeric_binding_rejects_invalid_metadata_and_stored_values() {
+        use nes_scene::{EditorHint, PropDesc, ValueType};
+        let desc = |step| PropDesc::new("gain", ValueType::F32, Value::F32(0.0),
+            EditorHint::Number { min: -1.0, max: 1.0, step }, "");
+        for step in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(NumericBinding::new(&desc(step), None).is_none());
+        }
+        for value in [Value::I64(1), Value::F32(f32::NAN), Value::F32(2.0)] {
+            assert!(NumericBinding::new(&desc(0.1), Some(&value)).is_none());
+        }
+        let flag = PropDesc::new("flag", ValueType::Bool, Value::Bool(false), EditorHint::None, "");
+        assert!(NumericBinding::new(&flag, None).is_none());
+    }
+
+    #[test]
+    fn appearance_rows_have_half_open_hit_bands() {
+        use AppearanceField::*;
+        let hit = AppearanceField::hit;
+        assert_eq!(hit(-0.01, false), None);
+        assert_eq!(hit(0.0, true), Some(Alpha));
+        assert_eq!(hit(INS_ROW_H, false), Some(PivotX));
+        assert_eq!(hit(INS_ROW_H, true), Some(PivotY));
+        assert_eq!(hit(2.0 * INS_ROW_H, true), Some(Frame));
+        assert_eq!(hit(3.0 * INS_ROW_H, false), None);
+        assert_eq!(hit(f32::NAN, false), None);
+    }
+
+    #[test]
+    fn outside_pivot_and_signed_frame_preserve_history_and_ron() {
+        use nes_scene::scene_io::{instantiate_doc, parse_ron, write_ron};
+        use AppearanceField::*;
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(node).unwrap();
+        let mut sel = Selection::new();
+        sel.select(uid.clone());
+        let mut log = TransactionLog::new();
+        let pivot = |x, y| Value::Vec2(nes_scene::Vec2::new(x, y));
+        for (field, wheel) in [(PivotX, -25.0), (PivotY, 125.0), (Frame, -1.0)] {
+            assert!(step_appearance(&mut tree, &mut log, &sel, &uid, field, wheel).unwrap());
+        }
+        assert_eq!(tree.sprite_hit_origin(node), nes_scene::Vec2::new(4.0, -20.0));
+        assert!(log.undo(&mut tree).unwrap());
+        assert_eq!(appearance_rows(&tree, node)[2], "frame: 0");
+        assert_eq!(tree.prop(node, "pivot"), Some(&pivot(-0.25, 1.25)));
+        assert!(log.undo(&mut tree).unwrap());
+        assert_eq!(tree.prop(node, "pivot"), Some(&pivot(-0.25, 0.0)));
+        assert!(log.undo(&mut tree).unwrap());
+        assert!(!log.can_undo());
+        assert_eq!(tree.sprite_hit_origin(node), nes_scene::Vec2::ZERO);
+        for _ in 0..3 { assert!(log.redo(&mut tree).unwrap()); }
+        let ron = write_ron(&tree, &Default::default());
+        let loaded = instantiate_doc(&parse_ron(&ron).unwrap()).unwrap();
+        let restored = loaded.find_by_uid(&uid).unwrap();
+        assert_eq!(loaded.prop(restored, "pivot"), Some(&pivot(-0.25, 1.25)));
+        assert_eq!(loaded.prop(restored, "frame"), Some(&Value::I64(-1)));
+    }
+
+    #[test]
+    fn frame_limits_and_fractional_noops_keep_redo() {
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(node).unwrap();
+        let mut sel = Selection::new();
+        sel.select(uid.clone());
+        for (bound, sign) in [(i64::MAX, 1.0), (i64::MIN, -1.0)] {
+            let mut log = TransactionLog::new();
+            tree.set_prop(node, "frame", Value::I64(bound)).unwrap();
+            let field = AppearanceField::Frame;
+            assert!(step_appearance(&mut tree, &mut log, &sel, &uid, field, -sign).unwrap());
+            assert!(log.undo(&mut tree).unwrap());
+            for delta in [sign, -0.5, f32::NAN] {
+                assert!(!step_appearance(&mut tree, &mut log, &sel, &uid, field, delta).unwrap());
+            }
+            assert_eq!(tree.prop(node, "frame"), Some(&Value::I64(bound)));
+            assert!(log.can_redo() && !log.can_undo());
+        }
+    }
+
+    #[test]
+    fn alpha_undo_redo_and_ron() {
+        use nes_scene::scene_io::{instantiate_doc, parse_ron, write_ron};
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(node).unwrap();
+        let mut sel = Selection::new();
+        sel.select(uid.clone());
+        let mut log = TransactionLog::new();
+        let initial = tree.prop(node, "alpha").cloned();
+        assert!(step_appearance(&mut tree, &mut log, &sel, &uid, AppearanceField::Alpha, -50.0).unwrap());
+        assert!(log.undo(&mut tree).unwrap());
+        assert_eq!(tree.prop(node, "alpha"), initial.as_ref());
+        assert!(!log.can_undo());
+        for wheel in [1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert!(!step_appearance(&mut tree, &mut log, &sel, &uid, AppearanceField::Alpha, wheel).unwrap());
+        }
+        assert!(log.redo(&mut tree).unwrap());
+        let ron = write_ron(&tree, &Default::default());
+        let loaded = instantiate_doc(&parse_ron(&ron).unwrap()).unwrap();
+        let restored = loaded.find_by_uid(&uid).unwrap();
+        assert_eq!(loaded.prop(restored, "alpha"), Some(&Value::F32(0.5)));
+        assert!(step_appearance(&mut tree, &mut log, &sel, &uid, AppearanceField::Alpha, -200.0).unwrap());
+        assert_eq!(tree.prop(node, "alpha"), Some(&Value::F32(0.0)));
+    }
+
+    #[test]
+    fn alpha_rejects_mixed_stale_and_non_sprite_targets() {
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let sprite = tree.uid_of(node).unwrap();
+        let root = tree.uid_of(tree.root()).unwrap();
+        let mut sel = Selection::new();
+        let mut log = TransactionLog::new();
+        sel.select(root.clone());
+        for target in [&root, &sprite] {
+            assert!(!step_appearance(&mut tree, &mut log, &sel, target, AppearanceField::Alpha, -1.0).unwrap());
+        }
+        sel.select(sprite.clone());
+        assert!(!step_appearance(&mut tree, &mut log, &sel, &sprite, AppearanceField::Alpha, -1.0).unwrap());
+        assert!(!log.can_undo());
+    }
+}
+
 #[cfg(test)]
 mod s20_viewport_tests {
     use super::*;

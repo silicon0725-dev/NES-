@@ -55,8 +55,12 @@ pub mod headless;
 mod video;
 
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::sync::{Arc, Mutex};
 
 use nes_asset::{AssetKey, AssetKind, AssetRegistry, FsLoader, ReloadReport};
@@ -69,7 +73,11 @@ use nes_render_wgpu::{
     BackendError, CommandConsumer, FrameOutcome, GpuContext, RenderTarget, SpriteAtlas,
     SurfaceTarget, WgpuRenderServer,
 };
-use nes_render_wgpu::window::{drain_input, Window};
+use nes_render_wgpu::input_queue::drain_input;
+#[cfg(windows)]
+use nes_render_wgpu::window::Window;
+#[cfg(target_os = "linux")]
+use nes_render_wgpu::x11::ArgbWindow;
 use nes_scene::scene_io::{instantiate_doc_with_resources, parse_ron, write_ron_with_resources};
 use nes_scene::{
     AdoptReport, BindReport, NoObserver, PackOptions, ResId, ResourceTable, SceneDoc, SceneObserver,
@@ -81,6 +89,76 @@ pub use extension::{
 };
 pub use headless::{run, HeadlessReport};
 
+/// Runtime-side adapter over native window APIs.
+enum PlatformWindow {
+    #[cfg(windows)]
+    Windows(Window),
+    #[cfg(target_os = "linux")]
+    X11 { native: Rc<ArgbWindow>, cached_size: Cell<(u32, u32)> },
+}
+
+impl PlatformWindow {
+    fn open(title: &str, width: u32, height: u32) -> Result<Self, BackendError> {
+        #[cfg(windows)]
+        { return Ok(Self::Windows(Window::open(title, width, height)?)); }
+        #[cfg(target_os = "linux")]
+        {
+            let title = CString::new(title).map_err(|_| BackendError::X11Window("window title contains NUL".into()))?;
+            let native = Rc::new(ArgbWindow::open(&title, width, height)?);
+            if width >= 384 && height >= 240 {
+                native.set_min_size(384, 240)?;
+            }
+            native.show();
+            let cached_size = Cell::new(native.client_size()?);
+            return Ok(Self::X11 { native, cached_size });
+        }
+        #[allow(unreachable_code)]
+        Err(BackendError::ConfigMismatch("windowed Runtime is supported on Windows and Linux/X11 only".into()))
+    }
+
+    fn pump(&self) -> bool {
+        match self {
+            #[cfg(windows)] Self::Windows(window) => window.pump(),
+            #[cfg(target_os = "linux")] Self::X11 { native, .. } => {
+                if native.poll_close_requested() {
+                    false
+                } else {
+                    native.discard_pointer_exposure_events();
+                    true
+                }
+            }
+        }
+    }
+
+    fn try_client_size(&self) -> Result<(u32, u32), BackendError> {
+        match self {
+            #[cfg(windows)] Self::Windows(window) => Ok(window.client_size()),
+            #[cfg(target_os = "linux")] Self::X11 { native, cached_size } => {
+                let size = native.client_size()?;
+                if size.0 > 0 && size.1 > 0 {
+                    cached_size.set(size);
+                }
+                Ok(size)
+            }
+        }
+    }
+
+    fn client_size(&self) -> (u32, u32) {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(window) => window.client_size(),
+            #[cfg(target_os = "linux")]
+            Self::X11 { cached_size, .. } => self.try_client_size().unwrap_or_else(|_| cached_size.get()),
+        }
+    }
+
+    fn set_ime_caret(&self, x: i32, y: i32) {
+        match self {
+            #[cfg(windows)] Self::Windows(window) => window.imm_set_caret_point(x, y),
+            #[cfg(target_os = "linux")] Self::X11 { .. } => { let _ = (x, y); }
+        }
+    }
+}
 /// 组装好的引擎帧循环。
 ///
 /// 装配一次、逐帧推进；`tree_mut` / `resources_mut` / `registry_mut` 暴露给
@@ -102,7 +180,7 @@ pub struct NesRuntime {
     /// 槽位 -> 已上传的资产版本（热重载判定：版本变化才重传）。
     uploaded_version: BTreeMap<ResId, u32>,
     /// 窗口模式（`open_windowed` 装配；析构序在消费器之后）。
-    window: Option<Window>,
+    window: Option<PlatformWindow>,
     /// 窗口呈现目标（窗口模式）。
     surface: Option<SurfaceTarget>,
     /// 当前场景的磁盘来源（`load_scene` 记录、`instantiate_scene` 清除）——
@@ -183,13 +261,18 @@ impl NesRuntime {
         height: u32,
     ) -> Result<Self, BackendError> {
         let mut rt = Self::assemble(root, width, height)?;
-        let window = Window::open(title, width, height)?;
+        let window = PlatformWindow::open(title, width, height)?;
         let Some(consumer) = &rt.consumer else {
             return Err(BackendError::ConfigMismatch(
                 "窗口模式需要 GPU 装配（此处不可达：assemble(true)）".into(),
             ));
         };
-        let surface = SurfaceTarget::new(consumer_ctx(consumer), &window)?;
+        let surface = match &window {
+            #[cfg(windows)]
+            PlatformWindow::Windows(native) => SurfaceTarget::new(consumer_ctx(consumer), native)?,
+            #[cfg(target_os = "linux")]
+            PlatformWindow::X11 { native, .. } => SurfaceTarget::new_x11(consumer_ctx(consumer), Rc::clone(native))?,
+        };
         rt.window = Some(window);
         rt.surface = Some(surface);
         Ok(rt)
@@ -1002,7 +1085,7 @@ impl NesRuntime {
 
     /// 把窗口呈现表面同步到当前客户区尺寸（S12-4）。
     ///
-    /// 窗口模式：实测 [`Window::client_size`]，与表面当前配置不同则
+    /// 窗口模式：实测平台窗口客户区，与表面当前配置不同则
     /// [`SurfaceTarget::reconfigure`] 并返回 `Ok(true)`（同步过）；相同
     /// （含客户区为 0 的最小化帧 —— 0 尺寸不可配置，保持旧配置）返回
     /// `Ok(false)`。无窗口（离屏/headless 装配）恒 `Ok(false)`。
@@ -1015,7 +1098,7 @@ impl NesRuntime {
         let Some(window) = &self.window else {
             return Ok(false);
         };
-        let (cw, ch) = window.client_size();
+        let (cw, ch) = window.try_client_size()?;
         let Some(surface) = &mut self.surface else {
             return Ok(false);
         };
@@ -1042,13 +1125,13 @@ impl NesRuntime {
     }
 
     /// IME 组合窗（预编辑/候选窗）定位到**客户区**指定点（IME 第 1 期，
-    /// [`Window::imm_set_caret_point`] 的直通包装）。
+    /// 平台适配层的直通包装）。
     ///
     /// 离屏/headless 装配无窗口 —— no-op（软契约：定位尽力而为，不报
     /// 错；无 IME 上下文时窗口侧同样静默）。
     pub fn imm_set_caret_point(&self, x: i32, y: i32) {
         if let Some(w) = &self.window {
-            w.imm_set_caret_point(x, y);
+            w.set_ime_caret(x, y);
         }
     }
 
