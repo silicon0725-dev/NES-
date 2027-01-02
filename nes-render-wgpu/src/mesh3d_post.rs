@@ -65,6 +65,12 @@ pub struct PostProcess3D {
     pub fog: Fog3D,
     /// Camera-reprojected temporal anti-aliasing. History belongs to the mesh pass.
     pub taa: bool,
+    /// Decode opaque materials to a G-buffer, then shade in screen space.
+    pub deferred: bool,
+    /// Composite Forward water over the deferred dry scene. Requires deferred.
+    pub hybrid: bool,
+    /// Deferred diagnostics: 0 lighting, 1 base color, 2 normals, 3 metallic/roughness/AO.
+    pub gbuffer: u32,
     /// Visualize screen-space motion instead of the scene (requires TAA).
     pub show_motion: bool,
 }
@@ -80,6 +86,9 @@ impl Default for PostProcess3D {
             foam: false,
             fog: Fog3D::default(),
             taa: false,
+            deferred: false,
+            hybrid: false,
+            gbuffer: 0,
             show_motion: false,
         }
     }
@@ -93,6 +102,21 @@ impl PostProcess3D {
         if self.show_motion && !self.taa {
             return Err(BackendError::ConfigMismatch(
                 "motion visualization requires TAA".into(),
+            ));
+        }
+        if self.gbuffer > 3 || (self.gbuffer > 0 && !self.deferred) {
+            return Err(BackendError::ConfigMismatch(
+                "G-buffer diagnostic requires deferred and index 0..3".into(),
+            ));
+        }
+        if self.hybrid && (!self.deferred || self.gbuffer != 0) {
+            return Err(BackendError::ConfigMismatch(
+                "hybrid requires deferred lighting without G-buffer diagnostics".into(),
+            ));
+        }
+        if self.deferred && !self.hybrid && (self.ssr || self.needs_bed()) {
+            return Err(BackendError::ConfigMismatch(
+                "use --hybrid or Forward for SSR/refraction/foam".into(),
             ));
         }
         self.fog.validate()?;
@@ -710,6 +734,33 @@ impl Post {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deferred_validates_diagnostics_and_water_options() {
+        let base = PostProcess3D {
+            deferred: true,
+            ..Default::default()
+        };
+        for gbuffer in 0..4 {
+            assert!(PostProcess3D { gbuffer, ..base }.validate().is_ok());
+        }
+        for p in [
+            PostProcess3D { gbuffer: 4, ..base },
+            PostProcess3D {
+                deferred: false,
+                gbuffer: 1,
+                ..base
+            },
+            PostProcess3D { ssr: true, ..base },
+            PostProcess3D {
+                refraction: true,
+                ..base
+            },
+            PostProcess3D { foam: true, ..base },
+        ] {
+            assert!(p.validate().is_err());
+        }
+    }
+
     use super::*;
     #[test]
     fn fog_modes_are_exclusive_and_finite() {

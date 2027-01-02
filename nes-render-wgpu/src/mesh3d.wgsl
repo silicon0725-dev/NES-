@@ -312,55 +312,66 @@ fn surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
     if frame[24].x==0. || in.color.w<0.5 {return s;}
     return fog_surface(in,s);
 }
+struct MeshPbr {
+    base:vec3f, n:vec3f, metal:f32, rough:f32, emissive:vec3f, ao:f32, opacity:f32,
+}
+fn decode_pbr(in:Out,g:Grad,front:bool)->MeshPbr {
+    var opacity=1.;
+    let packed = u32(-1.-in.eye_mode.w);
+    var rough = f32(packed & 255u)/255.;
+    var metal = f32(packed >> 8u)/255.;
+    var n = normalize(in.normal);
+    var ao = 1.;
+    var emissive = vec3f(0.);
+    var base = linear_rgb(in.color.rgb);
+    if in.mapping.z > 1.5 {
+        let p = material_origin(in.mapping);
+        let uv = in.mapping.xy;
+        let tex = rgba(p,uv,vec3f(1.),g,true);
+        let flags = record(p).w;
+        opacity = coverage(p,flags,tex.a,front);
+        base *= tex.rgb;
+        let mr = channel(p+vec2i(1,0),uv,vec3f(1.),g,false);
+        rough *= mr.g;
+        metal *= mr.b;
+        ao = mix(1.,channel(p+vec2i(2,0),uv,vec3f(1.),g,false).r,scalar(p+vec2i(6,0)));
+        let normal = channel(p+vec2i(3,0),uv,vec3f(0.5,0.5,1.),g,false);
+        n = perturb(n,g,normal,scalar(p+vec2i(5,0)));
+        if !front && (flags&4u)!=0u { n = -n; }
+        emissive = channel(p+vec2i(4,0),uv,vec3f(1.),g,true) *
+            vec3f(scalar(p+vec2i(7,0)),scalar(p+vec2i(8,0)),scalar(p+vec2i(9,0)));
+    }
+    rough = max(0.08,rough);
+    return MeshPbr(base,n,metal,rough,emissive,ao,opacity);
+}
+fn shade_pbr(in:Out,visibility:f32,env:vec4f,m:MeshPbr)->Shading {
+    let base=m.base; let n=m.n; let metal=m.metal; let rough=m.rough;
+    let emissive=m.emissive; let ao=m.ao; let opacity=m.opacity;
+    let b = Brdf(base, n, normalize(in.eye_mode.xyz-in.world),metal,rough*rough*rough*rough);
+    let direct = reflectance(b,in.sun_emission.xyz)*in.direct_rgb.rgb*visibility;
+    let local = accumulate(in,b,vec3f(0.));
+    if env.z < 0. {
+        let spec = day_sky(reflect(-b.v,n),in.sun_emission.xyz,false);
+        let fill = in.ambient.rgb;
+        let fresnel = mix(vec3f(0.04),base,metal);
+        let ibl = (base*(1.-metal)*fill + fresnel*mix(spec,fill,rough*rough))*ao;
+        return shaded(vec4f(display_color(direct+local+ibl+emissive+base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
+    }
+    if env.z > 0. {
+        let ibl = image_light(env,b,rough)*ao;
+        return shaded(vec4f(display_color(direct + local + ibl + emissive + base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
+    }
+    return shaded(vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity),
+                   vec4f(base*in.ambient.rgb*ao,0.));
+}
 fn material_surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
     let env=vec4f(in.ambient.w,in.direct_rgb.w,in.axis0.w,in.axis1.w);
     if in.mapping.z < 0. && env.z < 0. { return shaded(display_color(day_sky(normalize(in.world),in.sun_emission.xyz,true)),vec4f(0.)); }
     if in.mapping.z < 0. { return shaded(display_color(environment(env,normalize(in.world),0)),vec4f(0.)); }
     if in.eye_mode.w < -65536. {return lake_surface(in,env,visibility);}
     var b: Brdf;
-    var opacity=1.;
     if in.eye_mode.w < 0. {
-        let packed = u32(-1.-in.eye_mode.w);
-        var rough = f32(packed & 255u)/255.;
-        var metal = f32(packed >> 8u)/255.;
-        var n = normalize(in.normal);
-        var ao = 1.;
-        var emissive = vec3f(0.);
-        var base = linear_rgb(in.color.rgb);
-        if in.mapping.z > 1.5 {
-            let p = material_origin(in.mapping);
-            let uv = in.mapping.xy;
-            let tex = rgba(p,uv,vec3f(1.),g,true);
-            let flags = record(p).w;
-            opacity = coverage(p,flags,tex.a,front);
-            base *= tex.rgb;
-            let mr = channel(p+vec2i(1,0),uv,vec3f(1.),g,false);
-            rough *= mr.g;
-            metal *= mr.b;
-            ao = mix(1.,channel(p+vec2i(2,0),uv,vec3f(1.),g,false).r,scalar(p+vec2i(6,0)));
-            let normal = channel(p+vec2i(3,0),uv,vec3f(0.5,0.5,1.),g,false);
-            n = perturb(n,g,normal,scalar(p+vec2i(5,0)));
-            if !front && (flags&4u)!=0u { n = -n; }
-            emissive = channel(p+vec2i(4,0),uv,vec3f(1.),g,true) *
-                vec3f(scalar(p+vec2i(7,0)),scalar(p+vec2i(8,0)),scalar(p+vec2i(9,0)));
-        }
-        rough = max(0.08,rough);
-        b = Brdf(base, n, normalize(in.eye_mode.xyz-in.world),metal,rough*rough*rough*rough);
-        let direct = reflectance(b,in.sun_emission.xyz)*in.direct_rgb.rgb*visibility;
-        let local = accumulate(in,b,vec3f(0.));
-        if env.z < 0. {
-            let spec = day_sky(reflect(-b.v,n),in.sun_emission.xyz,false);
-            let fill = in.ambient.rgb;
-            let fresnel = mix(vec3f(0.04),base,metal);
-            let ibl = (base*(1.-metal)*fill + fresnel*mix(spec,fill,rough*rough))*ao;
-            return shaded(vec4f(display_color(direct+local+ibl+emissive+base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
-        }
-        if env.z > 0. {
-            let ibl = image_light(env,b,rough)*ao;
-            return shaded(vec4f(display_color(direct + local + ibl + emissive + base*in.sun_emission.w).rgb,opacity),vec4f(ibl,0.));
-        }
-        return shaded(vec4f(display_color(direct + local + emissive + base*(in.ambient.rgb*ao + in.sun_emission.w)).rgb,opacity),
-                       vec4f(base*in.ambient.rgb*ao,0.));
+        return shade_pbr(in,visibility,env,decode_pbr(in,g,front));
     }
     let illumination = accumulate(in,b,in.ambient.rgb + in.direct_rgb.rgb * visibility);
     var pigment = in.color.rgb;
@@ -399,12 +410,15 @@ fn material_surface(in: Out, visibility: f32, g: Grad, front:bool) -> Shading {
 }
 fn shadowed(in:Out, front:bool) -> Shading {
     let g = gradients(in);
+    return surface(in,fixed_visibility(in,front),g,front);
+}
+fn fixed_visibility(in:Out,front:bool)->f32 {
     let p = in.shadow.xyz;
     var direct = in.shadow.w;
     if !front && in.mapping.z>1.5 && (record(material_origin(in.mapping)).w&4u)!=0u {
         direct=max(0.,-dot(normalize(in.normal),in.sun_emission.xyz));
     }
-    if direct <= 0. || any(abs(p.xy)>=vec2f(1.)) || p.z<=0. || p.z>=1. { return surface(in,1.,g,front); }
+    if direct <= 0. || any(abs(p.xy)>=vec2f(1.)) || p.z<=0. || p.z>=1. { return 1.; }
     let size = vec2i(textureDimensions(shadow_map));
     let pixel = vec2i((p.xy*vec2f(0.5,-0.5)+0.5)*vec2f(size));
     var bias = 0.00055 + 0.0017*(1.-direct);
@@ -421,5 +435,5 @@ fn shadowed(in:Out, front:bool) -> Shading {
         }
     }
     // Keep ambient illumination; attenuate only the directional component.
-    return surface(in,1.-blocked/9.,g,front);
+    return 1.-blocked/9.;
 }

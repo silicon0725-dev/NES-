@@ -1,5 +1,47 @@
 # NES 3D · 港湾场景示例
 
+## v0.40 · 混合渲染：延迟陆地与前向水面
+
+在本目录运行。--hybrid 隐含 --deferred；Rust 使用 PostProcess3D { deferred: true, hybrid: true, ..Default::default() }。默认仍走 Forward；纯 --deferred 仍拒绝水面。混合路径仅支持单采样，不能与 --msaa4 或非零 --gbuffer 诊断同用，可选 FXAA 或 TAA。
+
+~~~sh
+cargo run --locked -- --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 --post --hybrid --refraction --ssr --foam --ssao 1 --fxaa --graph --time 1 --png hybrid-lake.png
+cargo run --locked -- --scene assets/foam.scene --wgpu --instances --gpu-cull --shadows --forward-plus --sky 16.8 --post --hybrid --refraction --foam --ssr --taa --view
+cargo test --locked hybrid_water -- --ignored --test-threads=1
+~~~
+
+GBuffer 排除水面，DeferredLighting 合成陆地。ForwardWater 复用同一批可见几何，在顶点阶段裁掉非水面，按已有深度测试并覆盖可见水面。复用陆地颜色、深度、间接光与运动附件，仅清空专用反射附件；随后执行可选 SSAO、SSR、透明混合与时序后处理。折射或泡沫仍需要独立 WaterBed 提供未加雾的水底颜色和深度。这意味着需要额外提交几何，现阶段没有按材质单独压缩水面批次。DrawStats3D 的三角形计数是相机可见集合，并非每个渲染阶段相加的工作量。
+
+## v0.39 · 可选 G-Buffer 与延迟光照
+
+![同一机位下的延迟光照、基础色、世界空间法线及金属度／粗糙度／AO](../../docs/images/harbor3d/deferred-gbuffer.png)
+
+上图使用同一组陶瓷模型。对照右上角的基础色和左下角的法线，可以看到中间花瓶的纵向凹槽来自法线贴图。
+
+在 --wgpu --post 后添加 --deferred。不透明与 MASK 材质先写入 G-Buffer，再在全屏三角形上计算光照。现有 Forward / Forward+ 默认行为保持不变。BLEND 透明物体继续在光照合成后排序并用 Forward 绘制。
+
+~~~sh
+cargo run --locked -- --scene assets/relief.scene --wgpu --shadows --environment --post --deferred --fxaa --graph --png deferred-relief.png
+cargo run --locked -- --scene assets/prism.scene --wgpu --instances --gpu-cull --csm --post --deferred --ssao 1 --taa --view
+cargo run --locked -- --scene assets/relief.scene --wgpu --environment --post --gbuffer 2 --png world-normals.png
+cargo test --locked deferred_ -- --ignored --test-threads=1
+~~~
+
+Rust 通过 PostProcess3D { deferred: true, ..Default::default() } 开启。gbuffer 为 0 时显示光照，1 显示基础色，2 显示世界法线，3 显示金属度／粗糙度／AO。--gbuffer 1..3 隐含 --deferred；这些诊断图仍经过曝光、色调映射和 sRGB 编码，不能当作原始数据贴图导出。
+
+| 附件 | RGB | Alpha |
+|---|---|---|
+| GBase · RGBA16Float | 线性基础色 | 金属度或材质模式 |
+| GNormal · RGBA16Float | 世界空间着色法线 | 粗糙度 |
+| GEmission · RGBA16Float | 自发光，含旧材质 emission 项 | PBR 为 AO，旧材质为分离间接光所需的标量 |
+| Depth · Depth32Float | 由深度重建世界位置 | — |
+
+三张新增 G-Buffer 附件共 24 字节/像素，800×600 约 10.99 MiB，1920×1080 约 47.46 MiB，不含已有深度、HDR、AO、历史、运动附件和驱动开销。启用 TAA 时在几何阶段另写运动附件，四张 RGBA16Float 输出恰好为 32 字节/采样。窗口尺寸固定时复用附件，每帧一个命令缓冲提交。CPU/GPU 实例剔除、LOD、蒙皮后的顶点、局部点光/聚光、集群光照、固定/级联阴影、环境光、天空、SSAO、雾、Bloom、FXAA、TAA 均沿用既有接口。
+
+本版选择单采样的不透明延迟路径，MSAA4、水面、SSR、折射与泡沫组合会明确报错。动态更新也不能将普通几何切换为水面。Forward 保留这些功能。后续需要单独实现多采样材质解析和水面的混合调度。
+
+延迟与 Forward 共用 PBR 材质解码和 BRDF。半精度缓存、深度重建、使用最终着色法线计算阴影斜率，以及 Lambert 日照改为逐像素计算，会产生数值或边缘差异。当前验证在 Vulkan CPU 软件适配器上进行，尚无独立显卡性能数据，不能据此宣称延迟路径比 Forward+ 更快。
+
 ## v0.38 · 独立物体运动向量
 
 --wgpu --post --taa 自动使用运动向量。--motion-vectors 隐含 --taa，但显示诊断颜色。PNG 比较 max(0, t−1/30) 和 t 两个时刻，需指定正的 --time；--stream 和 --view 比较相邻绘制。首帧、重置帧和静止区域为黑；向右偏红、向左偏蓝、向上偏绿，向下偏蓝紫。颜色经过色调映射，不能从截图反推精确速度。

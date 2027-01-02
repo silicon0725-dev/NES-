@@ -61,6 +61,8 @@ pub use nes_render_api::frame3d::{Lighting, LocalLight, SurfaceResponse};
 pub use texture::{Address3D, Sampler3D, TextureStats3D};
 #[path = "mesh3d_cluster.rs"]
 mod cluster;
+#[path = "mesh3d_deferred.rs"]
+mod deferred;
 #[path = "mesh3d_graph.rs"]
 mod graph;
 pub use cluster::{ClusterStats3D, LightMode3D};
@@ -271,6 +273,7 @@ pub struct MeshPass<'a> {
     graph: graph::Graph,
     grid: Option<cluster::Grid>,
     post: Option<post::Post>,
+    deferred: Option<deferred::Deferred>,
     bed: Option<WaterBed>,
     pipeline: Handle,
     blend: Option<Handle>,
@@ -501,6 +504,14 @@ impl<'a> MeshPass<'a> {
             environment,
             post,
         } = options;
+        let deferred = post.is_some_and(|s| s.deferred);
+        let hybrid = post.is_some_and(|s| s.hybrid);
+        if deferred && (msaa4 || (!hybrid && vertices.iter().any(|v| v.water_depth.is_some()))) {
+            return Err(BackendError::ConfigMismatch(
+                "deferred requires single sampling; use --hybrid for water or Forward for MSAA4"
+                    .into(),
+            ));
+        }
         let taa = post.is_some_and(|s| s.taa);
         let ssr = post.is_some_and(|s| s.ssr);
         let shadows = shadows || cascaded;
@@ -612,7 +623,7 @@ impl<'a> MeshPass<'a> {
             .transpose()?;
         let tex = ffi::TextureDescriptor {
             usage: ffi::WGPU_TEXTURE_USAGE_RENDER_ATTACHMENT
-                | if ao || ssr || taa {
+                | if ao || ssr || taa || deferred {
                     ffi::WGPU_TEXTURE_USAGE_TEXTURE_BINDING
                 } else {
                     0
@@ -637,9 +648,9 @@ impl<'a> MeshPass<'a> {
         )?;
         // Compile two actual shader variants: Forward retains its original uniform-only layout.
         macro_rules! mesh_shader {
-            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_fog.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_motion.wgsl"),
+            ($linear:literal, small) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_fog.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_motion.wgsl"),include_str!("mesh3d_deferred.wgsl"),
                 "\nfn accumulate(in:Out,b:Brdf,initial:vec3f)->vec3f {return initial + local_light(in,frame[6],in.rgb0,in.axis0,b) + local_light(in,in.pos1,in.rgb1,in.axis1,b);}")};
-            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_fog.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_motion.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
+            ($linear:literal, many) => {concat!("const LINEAR_OUTPUT = ",$linear,";\n",include_str!("mesh3d.wgsl"),include_str!("mesh3d_sky.wgsl"),include_str!("mesh3d_fog.wgsl"),include_str!("mesh3d_water.wgsl"),include_str!("mesh3d_csm.wgsl"),include_str!("mesh3d_motion.wgsl"),include_str!("mesh3d_deferred.wgsl"),include_str!("mesh3d_grid.wgsl"),include_str!("mesh3d_lights.wgsl"))};
         }
         macro_rules! dry {
             ($linear:literal,$lights:ident) => {concat!(mesh_shader!($linear,$lights),
@@ -817,6 +828,25 @@ impl<'a> MeshPass<'a> {
                 "mesh pipeline",
             )
         };
+        let deferred = if deferred {
+            Some(deferred::Deferred::new(
+                ctx,
+                [width, height],
+                &view,
+                &layouts,
+                &desc,
+                [taa, ao || ssr],
+                shadow.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let main_entry = if hybrid {
+            ffi::StringView::from_static(if taa { "vs_water_motion" } else { "vs_water" })
+        } else {
+            main_entry
+        };
+        desc.vertex.entry_point = main_entry;
         let (pipeline, bed) = if post.is_some_and(|s| s.needs_bed()) {
             let color = post::color_target(ctx, [width, height], format, 1)?;
             let bed_depth = post::color_target(ctx, [width, height], DEPTH32_FLOAT, 1)?;
@@ -1017,6 +1047,7 @@ impl<'a> MeshPass<'a> {
             grid,
             graph,
             post,
+            deferred,
             bed,
             pipeline,
             blend,
@@ -1094,6 +1125,16 @@ impl<'a> MeshPass<'a> {
             return Ok(());
         }
         Self::check_water(vertices)?;
+        if self
+            .post
+            .as_ref()
+            .is_some_and(|p| p.settings.deferred && !p.settings.hybrid)
+            && vertices.iter().any(|v| v.water_depth.is_some())
+        {
+            return Err(BackendError::ConfigMismatch(
+                "deferred cannot update dry geometry to water".into(),
+            ));
+        }
         if let Some(h) = &mut self.temporal {
             h.changed = true;
             let start = ((first + 1) * 144) as u64;
@@ -1210,6 +1251,12 @@ impl<'a> MeshPass<'a> {
         if let Some(h) = &mut self.temporal {
             h.prepare(&mut frame);
         }
+        if let Some(post) = &self.post {
+            if post.settings.deferred {
+                frame[29][2] = layers as f32;
+                frame[29][3] = post.settings.gbuffer as f32;
+            }
+        }
         frame[4] = row(lights.ambient, 0.);
         frame[5] = row(lights.sunlight, 0.);
         for (slot, l) in frame[6..12].chunks_exact_mut(3).zip(&lights.local) {
@@ -1263,7 +1310,14 @@ impl<'a> MeshPass<'a> {
                         self.encode_render(enc.0, step, rows[2], Some(i))?;
                     }
                 }
-                WaterBed | Opaque | Transparent => {
+                DeferredLighting => self.deferred.as_ref().expect("compiled deferred").encode(
+                    ctx,
+                    enc.0,
+                    self.post.as_ref().expect("linear post"),
+                    &self.atlas,
+                    &self.frame_group,
+                )?,
+                WaterBed | Opaque | GBuffer | ForwardWater | Transparent => {
                     self.encode_render(enc.0, step, rows[2], None)?
                 }
                 Ssao | Bilateral | ApplyAo | WaterSsr | BloomExtract | BlurX | BlurY | ToneMap
@@ -1341,7 +1395,17 @@ impl<'a> MeshPass<'a> {
                 let bed = self.bed.as_ref().expect("compiled bed");
                 ("nes-water-bed", bed.depth.0, bed.pipeline.0)
             }
+            ForwardWater => ("nes-forward-water", self.view.0, self.pipeline.0),
             Opaque => ("nes-opaque", self.view.0, self.pipeline.0),
+            GBuffer => (
+                "nes-gbuffer",
+                self.view.0,
+                self.deferred
+                    .as_ref()
+                    .expect("compiled deferred")
+                    .geometry
+                    .0,
+            ),
             Transparent => {
                 self.queues.sort(forward);
                 (
@@ -1410,7 +1474,7 @@ impl<'a> MeshPass<'a> {
         };
         let mut colors = [color; 4];
         let mut count = usize::from(!shadow);
-        if step.pass == Opaque {
+        if matches!(step.pass, Opaque | ForwardWater) {
             if let Some(post) = &self.post {
                 for aux in post
                     .indirect
@@ -1420,6 +1484,11 @@ impl<'a> MeshPass<'a> {
                 {
                     let dst = &mut colors[count];
                     dst.clear_value.a = 0.;
+                    if step.pass == ForwardWater
+                        && post.water.as_ref().is_some_and(|w| std::ptr::eq(w, aux))
+                    {
+                        dst.load_op = ffi::WGPU_LOAD_OP_CLEAR;
+                    }
                     dst.view = aux.view.0;
                     dst.resolve_target = ptr::null_mut();
                     dst.store_op = ffi::WGPU_STORE_OP_STORE;
@@ -1430,6 +1499,20 @@ impl<'a> MeshPass<'a> {
                     }
                     count += 1;
                 }
+            }
+        }
+        if step.pass == GBuffer {
+            let g = self.deferred.as_ref().expect("compiled G-buffer");
+            count = 3;
+            for (dst, src) in colors.iter_mut().zip(&g.material) {
+                dst.view = src.0;
+                dst.clear_value.a = -3.;
+            }
+            if let Some(m) = self.post.as_ref().and_then(|p| p.motion.as_ref()) {
+                colors[3] = color;
+                colors[3].view = m.view.0;
+                colors[3].clear_value.a = 0.;
+                count = 4;
             }
         }
         let desc = ffi::RenderPassDescriptor {
@@ -1459,7 +1542,7 @@ impl<'a> MeshPass<'a> {
                 0,
                 u64::from(self.count) * 48,
             );
-            if self.temporal.is_some() && step.pass == Opaque {
+            if self.temporal.is_some() && matches!(step.pass, Opaque | GBuffer | ForwardWater) {
                 let old = self.prior_vertices.as_ref().unwrap_or(&self.vertices);
                 (api.render_pass_encoder_set_vertex_buffer)(
                     p,
@@ -1470,7 +1553,7 @@ impl<'a> MeshPass<'a> {
                 );
             }
             let group = match (&self.bed, step.pass) {
-                (Some(bed), Opaque) => &bed.receiver_group,
+                (Some(bed), Opaque | ForwardWater) => &bed.receiver_group,
                 _ => &self.frame_group,
             };
             self.instances.bind(ctx, p, group);

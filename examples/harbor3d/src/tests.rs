@@ -935,6 +935,14 @@ fn water_replays_with_fixed_sky_and_no_mesh_uploads() {
 #[test]
 #[ignore = "needs wgpu-native"]
 fn water_ssr_reflects_a_moving_wall_and_falls_back_on_miss() {
+    check_wall_reflection(false);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn hybrid_water_tracks_moving_reflector_and_clears_history() {
+    check_wall_reflection(true);
+}
+fn check_wall_reflection(hybrid: bool) {
     use nes_render_wgpu::mesh3d::{
         MeshOptions3D, MeshPass, PostProcess3D, SurfaceResponse, Vertex3D,
     };
@@ -984,6 +992,8 @@ fn water_ssr_reflects_a_moving_wall_and_falls_back_on_miss() {
             MeshOptions3D {
                 post: Some(PostProcess3D {
                     ssr,
+                    hybrid,
+                    deferred: hybrid,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1407,6 +1417,231 @@ fn motion_vectors_follow_source_slots_and_vertex_history() {
     p.reset_history();
     p.update_triangles(0, &triangle(0.)).unwrap();
     assert_eq!(pixel(&p.draw(rows).unwrap().rgba, 48), [0, 0]);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn deferred_matches_forward_materials_and_transparency() {
+    use nes_render_wgpu::mesh3d::{
+        EnvironmentMap, LightMode3D, MeshOptions3D, MeshPass, PostProcess3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let env = EnvironmentMap::studio();
+    for name in [
+        "gallery.scene",
+        "relief.scene",
+        "signals.scene",
+        "glass.scene",
+        "prism.scene",
+    ] {
+        let scene = Scene3D::load(&assets().join(name)).unwrap();
+        let frame = scene.frame(0.).unwrap();
+        let mesh = scene.build(&frame).unwrap();
+        let v: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+        let maps: Vec<_> = mesh.0.iter().map(|f| f.2.clone()).collect();
+        let rows = camera(frame.camera.unwrap()).rows(129. / 97., lights(&frame).0);
+        let mut images = Vec::new();
+        for deferred in [false, true] {
+            let mut p = MeshPass::with_options(
+                &ctx,
+                [129, 97],
+                &v,
+                &maps,
+                &[],
+                MeshOptions3D {
+                    lighting: LightMode3D::Reference,
+                    environment: Some(&env),
+                    post: Some(PostProcess3D {
+                        deferred,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if deferred {
+                let mut water = v[..3].to_vec();
+                for v in &mut water {
+                    v.water_depth = Some(1.);
+                }
+                assert!(p.update_triangles(0, &water).is_err());
+            }
+            images.push(p.draw_lit(rows, &frame.lighting).unwrap().rgba);
+        }
+        let diff: Vec<_> = images[0]
+            .chunks(4)
+            .zip(images[1].chunks(4))
+            .flat_map(|(a, b)| (0..3).map(move |i| a[i].abs_diff(b[i])))
+            .collect();
+        let mean = diff.iter().map(|&v| v as f64).sum::<f64>() / diff.len() as f64;
+        let large = diff.iter().filter(|&&d| d > 8).count() as f64 / diff.len() as f64;
+        eprintln!(
+            "deferred {name}: mean={mean:.4} >8={large:.4} max={:?}",
+            diff.iter().max()
+        );
+        assert!(
+            mean < 2. && large < 0.02,
+            "{name}: mean {mean}, large {large}"
+        );
+    }
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn deferred_clusters_match_reference_with_culling_ao_and_taa() {
+    use nes_render_wgpu::mesh3d::{
+        LightMode3D, MeshEffects3D, MeshOptions3D, MeshPass, PostProcess3D, Ssao3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let scene = Scene3D::load(&assets().join("prism.scene")).unwrap();
+    let frame = scene.frame(0.).unwrap();
+    let (mesh, batches) = scene.rigid_batches(&frame, true).unwrap();
+    let v: Vec<_> = mesh.0.iter().flat_map(Face::vertices).collect();
+    let maps: Vec<_> = mesh.0.iter().map(|f| f.2.clone()).collect();
+    let make = |lighting| {
+        MeshPass::with_effects(
+            &ctx,
+            [129, 97],
+            &v,
+            &maps,
+            &batches,
+            MeshOptions3D {
+                lighting,
+                post: Some(PostProcess3D {
+                    deferred: true,
+                    taa: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            MeshEffects3D {
+                ssao: Ssao3D {
+                    strength: 1.,
+                    ..Default::default()
+                },
+                cascade_distance: Some(36.),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut reference = make(LightMode3D::Reference);
+    let mut clustered = make(LightMode3D::Clustered { measure: true });
+    clustered.enable_gpu_culling(true).unwrap();
+    let rows = camera(frame.camera.unwrap()).rows(129. / 97., lights(&frame).0);
+    for step in 0..3 {
+        let mut world = batches[0].worlds[0];
+        world[3][1] += step as f32 * 0.02;
+        reference.update_instances(&[(0, world)]).unwrap();
+        clustered.update_instances(&[(0, world)]).unwrap();
+        let mut view = rows;
+        view[0][3] += step as f32 * 0.03;
+        let a = reference.draw_sky(view, &frame.lighting, 14.).unwrap().rgba;
+        let b = clustered.draw_sky(view, &frame.lighting, 14.).unwrap().rgba;
+        assert!(a == b, "clustered and reference disagree at frame {step}");
+    }
+    assert!(clustered.draw_stats().visible > 0);
+    assert_eq!(ctx.errors_len(), 0);
+}
+#[test]
+#[ignore = "needs wgpu-native"]
+fn deferred_preserves_interpolated_legacy_emission() {
+    use nes_render_wgpu::mesh3d::{
+        Lighting, MeshOptions3D, MeshPass, PostProcess3D, Ssao3D, SurfaceResponse, Vertex3D,
+    };
+    let ctx = nes_render_wgpu::GpuContext::open().unwrap();
+    let rows = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [0., 0., -1., 0.1],
+    ];
+    let mut v = Vec::new();
+    for (unlit, dx) in [(false, -0.5), (true, 0.5)] {
+        for ([x, y], emission) in [[-0.45, -0.6], [0.45, -0.6], [0., 0.6]]
+            .into_iter()
+            .zip([0., 1., 0.3])
+        {
+            v.push(Vertex3D {
+                position: [x + dx, y, 1.],
+                normal: [0., 0., -1.],
+                color: [0.7, 0.9, 0.4],
+                water_depth: None,
+                surface: SurfaceResponse {
+                    unlit,
+                    emission,
+                    ..Default::default()
+                },
+            });
+        }
+    }
+    let mut images = Vec::new();
+    for deferred in [false, true] {
+        let mut p = MeshPass::with_ssao(
+            &ctx,
+            [97, 65],
+            &v,
+            &[],
+            &[],
+            MeshOptions3D {
+                post: Some(PostProcess3D {
+                    deferred,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Ssao3D {
+                strength: 1.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if deferred {
+            let mut water = v[..3].to_vec();
+            for v in &mut water {
+                v.water_depth = Some(1.);
+            }
+            assert!(p.update_triangles(0, &water).is_err());
+            assert!(MeshPass::with_effects(
+                &ctx,
+                [97, 65],
+                &v,
+                &[],
+                &[],
+                MeshOptions3D {
+                    post: Some(PostProcess3D {
+                        deferred: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                nes_render_wgpu::mesh3d::MeshEffects3D {
+                    msaa4: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        }
+        images.push(
+            p.draw_lit(
+                rows,
+                &Lighting {
+                    ambient: [0.15; 3],
+                    sunlight: [0.2; 3],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .rgba,
+        );
+    }
+    let max = images[0]
+        .iter()
+        .zip(&images[1])
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(max <= 2, "interpolated emission error {max}");
     assert_eq!(ctx.errors_len(), 0);
 }
 fn assets() -> PathBuf {

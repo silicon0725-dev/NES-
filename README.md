@@ -1,6 +1,32 @@
 # NES 2.0
 
-NES 是用 Rust 编写的 2D 引擎，以场景树、渲染命令和契约测试为核心。渲染后端通过手写 C ABI 动态加载 wgpu-native。引擎核心不依赖第三方 crate，媒体解码与 JavaScript 扩展通过独立适配层接入。GUI host、输入桥接与 Overlay crate 现提供独立 Phase 0/1 原型，尚未连接 NES 窗口循环或外部 GUI toolkit；详见 [NES-GUI-ARCHITECTURE](docs/nes-engine/NES-GUI-ARCHITECTURE.md)。
+NES 是用 Rust 编写的引擎，以场景树、渲染命令和契约测试为核心。除 2D 精灵、文本和控件外，独立示例 [Harbor3D](examples/harbor3d/README.md) 还展示了基于 wgpu-native 的 3D 渲染管线。
+
+[运行 YouZiPet（Linux）](#在-linux-上运行-youzipet) · [Harbor3D 使用指南](examples/harbor3d/README.md) · [架构文档](#文档)
+
+## 3D 渲染画廊
+
+| 高山湖泊 · 混合渲染与级联阴影 | 水面近景 · 反射、折射与接触泡沫 |
+| :---: | :---: |
+| [![山林倒映在湖面，岸线泛起白色泡沫](docs/images/harbor3d/hybrid-lake.png)](docs/images/harbor3d/hybrid-lake.png) | [![礁石周围的泡沫与红球的水面倒影](docs/images/harbor3d/hybrid-foam.png)](docs/images/harbor3d/hybrid-foam.png) |
+| **陶瓷与金属 · 延迟光照与法线贴图** | **环形展台 · 64 盏局部灯与集群光照** |
+| [![蓝釉金边花瓶与纵向浮雕纹理](docs/images/harbor3d/deferred-relief.png)](docs/images/harbor3d/deferred-relief.png) | [![彩色灯阵照亮中央球体和环形立柱](docs/images/harbor3d/deferred-prism.png)](docs/images/harbor3d/deferred-prism.png) |
+
+点击图片查看 800 × 600 原图。以上画面由 Harbor3D 使用 Vulkan 软件适配器离屏渲染。默认路径为 Forward；用 `--deferred` 分离材质与光照，用 `--hybrid` 在延迟光照后绘制水面。透明物体仍由前向管线绘制。
+
+<details>
+<summary>从仓库根目录复现高山湖泊截图</summary>
+
+准备 Rust、Cargo 和 wgpu-native 29.0.1.1。以下为 Linux 示例，请替换动态库路径。
+
+~~~bash
+cd examples/harbor3d
+NES_RENDER_WGPU_LIB=/absolute/path/libwgpu_native.so cargo run --locked -- \
+  --scene assets/water.scene --wgpu --instances --gpu-cull --csm --sky 14 \
+  --post --hybrid --refraction --ssr --foam --ssao 1 --fxaa --time 1 --png hybrid-lake.png
+~~~
+
+</details>
 
 ## 在 Linux 上运行 YouZiPet
 
@@ -27,6 +53,8 @@ NES_RENDER_WGPU_LIB=/absolute/path/libwgpu_native.so python3 youzipet-linux/laun
 
 ## Crate 地图（G1–G15）
 
+渲染后端通过手写 C ABI 动态加载 wgpu-native。引擎核心不依赖第三方 crate，媒体解码与 JavaScript 扩展通过独立适配层接入。GUI host、输入桥接与 Overlay crate 现提供独立 Phase 0/1 原型，尚未连接 NES 窗口循环或外部 GUI toolkit；详见 [NES-GUI-ARCHITECTURE](docs/nes-engine/NES-GUI-ARCHITECTURE.md)。
+
 ```text
 nes-asset ──▶ nes-scene ──▶ nes-render-extract ──▶ nes-render-api ──▶ nes-render-wgpu
      └────────────┴──────────────┴────────────────────┴──────────────┘
@@ -39,7 +67,7 @@ nes-asset ──▶ nes-scene ──▶ nes-render-extract ──▶ nes-render-
 | `nes-scene` | 场景树（延迟结构变更 + 命令缓冲）、schema 属性、tick 生命周期（enter/ready/process、暂停/时间缩放）、RON 序列化（含子场景嵌套与实例级覆盖） |
 | `nes-render-extract` | 语义 -> 渲染物的唯一翻译点（每帧提取，方案 D） |
 | `nes-render-api` | 渲染命令契约（RenderServer trait、DrawKey 全序、I1~I10 不变量） |
-| `nes-render-wgpu` | wgpu-native 后端：图集/注册表/精灵管线/文本/控件 + Win32 / X11 窗口与 Surface（手写 FFI） |
+| `nes-render-wgpu` | wgpu-native 后端：图集、精灵、文本、控件、3D 网格与渲染图 + Win32 / X11 窗口与 Surface（手写 FFI） |
 | `nes-runtime` | 组装层：场景树 + 磁盘资产驱动整条帧循环（离屏与窗口共用一条绘制路径） |
 | `nes-gui-api` / `nes-gui` | NES-owned GUI 后端契约、共享帧上下文和多层生命周期/输入/绘制编排原型 |
 | `nes-gui-input` | 框架无关输入分发与消费路由原型（含指针坐标及 UTF-16 文本事件） |

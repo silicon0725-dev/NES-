@@ -289,6 +289,23 @@ pub fn run(
                     mode = args.next();
                     continue;
                 }
+                Some("--hybrid") => {
+                    settings.deferred = true;
+                    settings.hybrid = true;
+                    mode = args.next();
+                    continue;
+                }
+                Some("--deferred") => {
+                    settings.deferred = true;
+                    mode = args.next();
+                    continue;
+                }
+                Some("--gbuffer") => {
+                    settings.deferred = true;
+                    settings.gbuffer = args.next().ok_or("missing G-buffer index")?.parse()?;
+                    mode = args.next();
+                    continue;
+                }
                 Some("--taa") => {
                     settings.taa = true;
                     mode = args.next();
@@ -348,6 +365,9 @@ pub fn run(
                     | "--ssr"
                     | "--refraction"
                     | "--foam"
+                    | "--hybrid"
+                    | "--deferred"
+                    | "--gbuffer"
                     | "--taa"
                     | "--motion-vectors"
                     | "--fog"
@@ -358,7 +378,7 @@ pub fn run(
             )
         ) {
             return Err(
-                "--exposure, --bloom, --threshold, --ssao, --ao-radius, --fxaa, --ssr, --refraction, --foam, --taa and fog options require --post"
+                "--exposure, --bloom, --threshold, --ssao, --ao-radius, --fxaa, --ssr, --refraction, --foam, --taa, --motion-vectors, --deferred, --hybrid, --gbuffer and fog options require --post"
                     .into(),
             );
         }

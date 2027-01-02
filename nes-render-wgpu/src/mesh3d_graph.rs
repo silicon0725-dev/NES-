@@ -11,6 +11,9 @@ pub(super) enum Pass {
     Shadow,
     WaterBed,
     Opaque,
+    GBuffer,
+    DeferredLighting,
+    ForwardWater,
     Ssao,
     Bilateral,
     ApplyAo,
@@ -43,6 +46,13 @@ enum Resource {
     ShadowDepth,
     Depth,
     OpaqueColor,
+    DryColor,
+    DryDepth,
+    DryIndirect,
+    DryMotion,
+    GBase,
+    GNormal,
+    GEmission,
     IndirectLight,
     RawAo,
     FilteredAo,
@@ -220,7 +230,42 @@ impl Graph {
         if post.is_some_and(|s| s.taa) {
             outputs.push(MotionVectors);
         }
-        nodes.push(Node::new(Opaque, &lit, &outputs));
+        if post.is_some_and(|p| p.deferred) {
+            let hybrid = post.is_some_and(|s| s.hybrid);
+            let dry_depth = if hybrid { DryDepth } else { Depth };
+            let mut material = vec![GBase, GNormal, GEmission, dry_depth];
+            if post.is_some_and(|p| p.taa) {
+                material.push(if hybrid { DryMotion } else { MotionVectors });
+            }
+            nodes.push(Node::new(GBuffer, &draw, &material));
+            let mut inputs = vec![Frame, Atlas, dry_depth, GBase, GNormal, GEmission];
+            if shadows {
+                inputs.push(ShadowDepth);
+            }
+            if lighting != LightMode3D::Forward {
+                inputs.push(Emitters);
+            }
+            if matches!(lighting, LightMode3D::Clustered { .. }) {
+                inputs.push(LightMasks);
+            }
+            if hybrid {
+                let mut dry = vec![DryColor];
+                if ssao || ssr {
+                    dry.push(DryIndirect);
+                }
+                lit.extend_from_slice(&dry);
+                lit.push(DryDepth);
+                if outputs.contains(&MotionVectors) {
+                    lit.push(DryMotion);
+                }
+                nodes.push(Node::new(ForwardWater, &lit, &outputs));
+                outputs = dry;
+            }
+            outputs.retain(|r| !matches!(r, Depth | MotionVectors));
+            nodes.push(Node::new(DeferredLighting, &inputs, &outputs));
+        } else {
+            nodes.push(Node::new(Opaque, &lit, &outputs));
+        }
         if shadows {
             nodes.push(Node::new(Shadow, &draw, &[ShadowDepth]));
         }
@@ -280,6 +325,7 @@ impl Graph {
         let mut steps = Vec::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             let previous = match n.pass {
+                Pass::ForwardWater => Some(DryColor),
                 Pass::ApplyAo => Some(OpaqueColor),
                 Pass::Transparent if ranges.contains_key(&Reflected) => Some(Reflected),
                 Pass::Transparent if ranges.contains_key(&Shaded) => Some(Shaded),
@@ -291,7 +337,16 @@ impl Graph {
                     return Err(format!("in-place composite would overwrite live {r:?}"));
                 }
             }
-            let depth = if n.pass == Pass::WaterBed {
+            if n.pass == Pass::ForwardWater {
+                for r in [DryDepth, DryIndirect, DryMotion] {
+                    if ranges.contains_key(&r) && (!n.reads.contains(&r) || ranges[&r].1 != i) {
+                        return Err(format!("water would overwrite live {r:?}"));
+                    }
+                }
+            }
+            let depth = if n.pass == Pass::GBuffer && n.writes.contains(&DryDepth) {
+                DryDepth
+            } else if n.pass == Pass::WaterBed {
                 BedDepth
             } else if n.pass == Pass::Shadow {
                 ShadowDepth
@@ -303,7 +358,7 @@ impl Graph {
                 keep_samples: false,
                 pass: n.pass,
                 load_color: previous.is_some(),
-                load_depth: n.pass == Pass::Transparent,
+                load_depth: matches!(n.pass, Pass::Transparent | Pass::ForwardWater),
                 store_depth: (n.writes.contains(&depth) || n.pass == Pass::Transparent)
                     && ranges[&depth].1 > i,
             });
@@ -330,7 +385,12 @@ impl fmt::Display for Graph {
             }
             if matches!(
                 n.pass,
-                Pass::Shadow | Pass::WaterBed | Pass::Opaque | Pass::Transparent
+                Pass::Shadow
+                    | Pass::WaterBed
+                    | Pass::Opaque
+                    | Pass::GBuffer
+                    | Pass::ForwardWater
+                    | Pass::Transparent
             ) {
                 write!(
                     f,
@@ -353,6 +413,105 @@ impl fmt::Display for Graph {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hybrid_water_preserves_dry_attachments_until_forward_water() {
+        for bits in 0..64 {
+            let (bed, ssr, taa, ao, alpha, gpu) = (
+                bits & 1 != 0,
+                bits & 2 != 0,
+                bits & 4 != 0,
+                bits & 8 != 0,
+                bits & 16 != 0,
+                bits & 32 != 0,
+            );
+            let p = super::super::PostProcess3D {
+                deferred: true,
+                hybrid: true,
+                foam: bed,
+                ssr,
+                taa,
+                ..Default::default()
+            };
+            let g = Graph::build(
+                gpu,
+                true,
+                alpha,
+                Some(p),
+                ao,
+                LightMode3D::Clustered { measure: false },
+            )
+            .unwrap();
+            let at = |pass| g.steps.iter().position(|s| s.pass == pass).unwrap();
+            let w = at(ForwardWater);
+            assert!(at(DeferredLighting) < w && g.steps[at(GBuffer)].store_depth);
+            assert!(g.steps[w].load_color && g.steps[w].load_depth);
+            assert_eq!(g.steps[w].store_depth, alpha || ao || ssr || taa);
+            assert_eq!(g.ranges[&DryDepth], (at(GBuffer), w));
+            assert_eq!(g.ranges[&DryColor], (at(DeferredLighting), w));
+            if bed {
+                assert!(at(WaterBed) < w);
+            }
+            if ssr || ao {
+                assert_eq!(g.ranges[&DryIndirect].1, w);
+            }
+            if taa {
+                assert_eq!(g.ranges[&DryMotion].1, w);
+                assert_eq!(g.ranges[&MotionVectors], (w, at(TaaResolve)));
+            }
+            if alpha {
+                assert!(at(Transparent) > w);
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_separates_materials_lighting_and_blend() {
+        for gpu in [false, true] {
+            for sun in [false, true] {
+                for alpha in [false, true] {
+                    for ao in [false, true] {
+                        for taa in [false, true] {
+                            let post = super::super::PostProcess3D {
+                                deferred: true,
+                                taa,
+                                ..Default::default()
+                            };
+                            let g = Graph::build(
+                                gpu,
+                                sun,
+                                alpha,
+                                Some(post),
+                                ao,
+                                LightMode3D::Clustered { measure: false },
+                            )
+                            .unwrap();
+                            let at = |pass| g.steps.iter().position(|s| s.pass == pass).unwrap();
+                            assert!(at(GBuffer) < at(DeferredLighting));
+                            assert!(g.steps[at(GBuffer)].store_depth);
+                            assert_eq!(g.ranges[&GBase], (at(GBuffer), at(DeferredLighting)));
+                            let geometry = g.nodes.iter().find(|n| n.pass == GBuffer).unwrap();
+                            assert!(!geometry.reads.contains(&ShadowDepth));
+                            assert!(!geometry.reads.contains(&LightMasks));
+                            assert!(at(ClusterLights) < at(DeferredLighting));
+                            if sun {
+                                assert!(at(Shadow) < at(DeferredLighting));
+                            }
+                            if alpha {
+                                assert!(at(DeferredLighting) < at(Transparent));
+                            }
+                            if ao {
+                                assert!(at(DeferredLighting) < at(ApplyAo));
+                            }
+                            if taa {
+                                assert!(at(DeferredLighting) < at(TaaResolve));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
     use Pass::*;
     #[test]

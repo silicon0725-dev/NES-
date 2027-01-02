@@ -1,10 +1,31 @@
 
 // Previous clip coordinates use perspective interpolation BEFORE division by w.
 // This also tracks non-rigid CPU skinning, provided triangle indices stay stable.
+@vertex fn vs_water(@builtin(vertex_index) id:u32,model:Model,@location(0) local:vec4f,
+    @location(1) normal:vec4f,@location(2) color:vec4f,@location(7) mapping:vec4f)->Out {
+    if id<3u || color.w>=-65536. {return clipped_dry();}
+    return project_mesh(id,model,local,normal,color,mapping);
+}
+fn clipped_dry()->Out {
+    var o:Out;
+    o.position=vec4f(0.,0.,-1.,1.);
+    return o;
+}
+@vertex fn vs_water_motion(@builtin(vertex_index) id:u32, model:Model,
+    @location(0) local:vec4f,@location(1) normal:vec4f,@location(2) color:vec4f,@location(7) mapping:vec4f,
+    @location(8) old:vec4f,@location(9) old_normal:vec4f,
+    @location(10) x:vec4f,@location(11) y:vec4f,@location(12) z:vec4f)->Out {
+    if id<3u || color.w>=-65536. {return clipped_dry();}
+    return motion_vertex(id,model,local,normal,color,mapping,old,old_normal,x,y,z);
+}
 @vertex fn vs_motion(@builtin(vertex_index) id:u32, model:Model,
     @location(0) local:vec4f,@location(1) normal:vec4f,@location(2) color:vec4f,@location(7) mapping:vec4f,
     @location(8) old:vec4f,@location(9) old_normal:vec4f,
     @location(10) x:vec4f,@location(11) y:vec4f,@location(12) z:vec4f)->Out {
+    return motion_vertex(id,model,local,normal,color,mapping,old,old_normal,x,y,z);
+}
+fn motion_vertex(id:u32,model:Model,local:vec4f,normal:vec4f,color:vec4f,mapping:vec4f,
+    old:vec4f,old_normal:vec4f,x:vec4f,y:vec4f,z:vec4f)->Out {
     var out=project_mesh(id,model,local,normal,color,mapping);
     if id>=3u && frame[25].z>0. {
         var prev=old;
