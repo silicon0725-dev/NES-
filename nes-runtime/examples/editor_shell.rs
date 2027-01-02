@@ -400,7 +400,7 @@
 #[path = "support/editor_shell_logic.rs"]
 mod editor_shell_logic;
 use editor_shell_logic::{
-    clamp_to_stage, stage_border_slot, stage_clamp_feedback, CLAMP_DEFAULT, STAGE,
+    clamp_to_stage, stage_border_slot, CLAMP_DEFAULT, STAGE,
 };
 #[cfg(test)]
 use editor_shell_logic::STAGE_CELL;
@@ -1897,6 +1897,7 @@ impl<'a> NumericBinding<'a> {
 
     fn float(&self, old: f32, edit: NumericEdit<'_>) -> Result<f32, String> {
         let next = match edit {
+            NumericEdit::Reset => return Err("reset requires a whole property".into()),
             NumericEdit::Step(delta) => old + delta * self.step,
             NumericEdit::Exact(text) => text.trim().parse::<f32>().map_err(|_| "expected number")?,
         };
@@ -1909,32 +1910,134 @@ impl<'a> NumericBinding<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum NumericEdit<'a> {
+    Reset,
     Step(f32),
     Exact(&'a str),
 }
 
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LocalField { X, Y, Radians, ScaleX, ScaleY }
+
+impl LocalField {
+    fn hit(dy: f32, shift: bool) -> Option<Self> {
+        if !(0.0..3.0 * INS_ROW_H).contains(&dy) { return None; }
+        Some(match (dy / INS_ROW_H) as usize {
+            0 if shift => Self::Y, 0 => Self::X, 1 => Self::Radians,
+            _ if shift => Self::ScaleY, _ => Self::ScaleX,
+        })
+    }
+
+    fn axis(self, t: &mut Transform2D) -> &mut f32 {
+        match self {
+            Self::X => &mut t.pos.x, Self::Y => &mut t.pos.y, Self::Radians => &mut t.rot,
+            Self::ScaleX => &mut t.scale.x, Self::ScaleY => &mut t.scale.y,
+        }
+    }
+
+    fn apply(self, t: &mut Transform2D, edit: NumericEdit<'_>) -> Result<(), String> {
+        let axis = self.axis(t);
+        *axis = match edit {
+            NumericEdit::Reset => *self.axis(&mut Transform2D::default()),
+            NumericEdit::Exact(s) => s.trim().parse::<f32>().map_err(|_| "expected number")?,
+            NumericEdit::Step(d) => *axis + d * match self { Self::X | Self::Y => 1.0, _ => 0.01 },
+        };
+        if !axis.is_finite() { return Err("expected finite transform".into()); }
+        Ok(())
+    }
+}
+
+#[path = "support/gizmo.rs"]
+mod handles;
+
+fn edit_locals(tree: &mut nes_scene::SceneTree, log: &mut TransactionLog, sel: &Selection,
+    targets: &[Uid], edits: &[(LocalField, NumericEdit<'_>)]) -> Result<bool, String> {
+    if targets != sel.uids() || targets.is_empty() { return Ok(false); }
+    let mut changes = Vec::new();
+    for uid in targets {
+        let Some(id) = tree.find_by_uid(uid) else { return Ok(false) };
+        // Preserve the existing single-node arrow shortcut outside Sprite2D.
+        if targets.len() > 1 && tree.kind_tag(id) != Some(nes_scene::NodeKindTag::Sprite2D) { return Ok(false); }
+        let old = tree.local(id).ok_or("missing local transform")?;
+        let mut next = old;
+        for &(field, edit) in edits { field.apply(&mut next, edit)?; }
+        if ![next.pos.x, next.pos.y, next.rot, next.scale.x, next.scale.y, next.skew]
+            .iter().all(|v| v.is_finite()) { return Err("invalid local transform".into()); }
+        if next != old { changes.push((uid, next)); }
+    }
+    if changes.is_empty() { return Ok(false); }
+    let mut inspector = Inspector::new(tree, log);
+    inspector.begin()?;
+    for (uid, next) in changes { inspector.modify_local(uid, next)?; }
+    inspector.commit()?;
+    Ok(true)
+}
+
+fn common_axis(tree: &nes_scene::SceneTree, nodes: &[nes_scene::NodeId], field: LocalField) -> Option<f32> {
+    let v = *field.axis(&mut tree.local(*nodes.first()?)?);
+    nodes.iter().skip(1).all(|&id| tree.local(id).is_some_and(|mut t| *field.axis(&mut t) == v)).then_some(v)
+}
+
+fn local_rows(tree: &nes_scene::SceneTree, nodes: &[nes_scene::NodeId]) -> [String; 3] {
+    use LocalField::*;
+    let show = |field| common_axis(tree, nodes, field).map_or_else(|| "--".into(), |v| format!("{v:.2}"));
+    [format!("P {},{}", show(X), show(Y)), format!("Rad {}", show(Radians)),
+        format!("S {},{}", show(ScaleX), show(ScaleY))]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NumberField { Appearance(AppearanceField), Local(LocalField) }
+
+impl NumberField {
+    fn group(self) -> u8 { match self { Self::Local(_) => 1, Self::Appearance(_) => 2 } }
+
+    fn edit(self, tree: &mut nes_scene::SceneTree, log: &mut TransactionLog, sel: &Selection,
+        targets: &[Uid], edit: NumericEdit<'_>) -> Result<bool, String> {
+        match self {
+            Self::Appearance(f) => edit_appearance(tree, log, sel, targets, f, edit),
+            Self::Local(f) => edit_locals(tree, log, sel, targets, &[(f, edit)]),
+        }
+    }
+}
+
 struct NumberDraft {
-    uid: Uid,
-    field: AppearanceField,
+    targets: Vec<Uid>,
+    field: NumberField,
     text: String,
     replace: bool,
     invalid: bool,
 }
 
 impl NumberDraft {
-    fn open(tree: &nes_scene::SceneTree, uid: &Uid, field: AppearanceField) -> Option<Self> {
-        let node = tree.find_by_uid(uid)?;
-        // Round-trip source precision, never the rounded Inspector string.
-        let text = match field.binding(tree, node)?.value {
-            Value::F32(v) => v.to_string(),
-            Value::I64(v) => v.to_string(),
-            Value::Vec2(v) if field == AppearanceField::PivotY => v.y.to_string(),
-            Value::Vec2(v) => v.x.to_string(),
-            _ => return None,
+    fn open(tree: &nes_scene::SceneTree, targets: &[Uid], field: AppearanceField) -> Option<Self> {
+        let nodes = sprite_targets(tree, targets)?;
+        let mut text = None;
+        let mut mixed = false;
+        for node in nodes {
+            let current = match field.binding(tree, node)?.value {
+                Value::F32(v) => v.to_string(),
+                Value::I64(v) => v.to_string(),
+                Value::Vec2(v) if field == AppearanceField::PivotY => v.y.to_string(),
+                Value::Vec2(v) => v.x.to_string(),
+                _ => return None,
+            };
+            mixed |= text.as_ref().is_some_and(|first| first != &current);
+            text = Some(current);
+        }
+        // Never seed a mixed edit with the primary sprite's value.
+        let text = if mixed { String::new() } else { text? };
+        Some(Self { targets: targets.to_vec(), field: NumberField::Appearance(field), text, replace: true, invalid: false })
+    }
+
+    fn start(tree: &nes_scene::SceneTree, targets: &[Uid], field: NumberField) -> Option<Self> {
+        let text = match field {
+            NumberField::Appearance(f) => return Self::open(tree, targets, f),
+            NumberField::Local(f) => common_axis(tree, &sprite_targets(tree, targets)?, f)
+                .map(|v| v.to_string()).unwrap_or_default(),
         };
-        Some(Self { uid: uid.clone(), field, text, replace: true, invalid: false })
+        Some(Self { targets: targets.to_vec(), field, text, replace: true, invalid: false })
     }
 
     fn input(&mut self, text: &[u32], backspace: bool) {
@@ -1960,7 +2063,13 @@ impl NumberDraft {
     fn label(&self) -> (usize, String) {
         use AppearanceField::*;
         let (row, tag) = match self.field {
-            Alpha => (0, "A"), PivotX => (1, "X"), PivotY => (1, "Y"), Frame => (2, "F"),
+            NumberField::Appearance(f) => match f {
+                Alpha => (0, "A"), PivotX => (1, "X"), PivotY => (1, "Y"), Frame => (2, "F"),
+            },
+            NumberField::Local(f) => match f {
+                LocalField::X => (0, "X"), LocalField::Y => (0, "Y"), LocalField::Radians => (1, "R"),
+                LocalField::ScaleX => (2, "SX"), LocalField::ScaleY => (2, "SY"),
+            },
         };
         let prefix = if self.invalid { "!" } else if self.replace { "=" } else { ":" };
         let tail = &self.text[self.text.len().saturating_sub(8)..];
@@ -1969,11 +2078,12 @@ impl NumberDraft {
 }
 
 /// One wheel packet is one transaction. Reject stale targets before begin.
+#[cfg(test)]
 fn step_appearance(
     tree: &mut nes_scene::SceneTree,
     log: &mut TransactionLog,
     sel: &Selection,
-    projected: &Uid,
+    projected: &[Uid],
     field: AppearanceField,
     wheel: f32,
 ) -> Result<bool, String> {
@@ -1985,55 +2095,88 @@ fn edit_appearance(
     tree: &mut nes_scene::SceneTree,
     log: &mut TransactionLog,
     sel: &Selection,
-    projected: &Uid,
+    projected: &[Uid],
     field: AppearanceField,
     edit: NumericEdit<'_>,
 ) -> Result<bool, String> {
-    if sel.uids() != std::slice::from_ref(projected) {
-        return Ok(false);
+    if sel.uids() != projected { return Ok(false); }
+    let Some(nodes) = sprite_targets(tree, projected) else { return Ok(false) };
+    // Preflight under the same exclusive borrow, before touching history or the tree.
+    let mut changes = Vec::new();
+    for (uid, node) in projected.iter().zip(nodes) {
+        let binding = field.binding(tree, node).ok_or("invalid Appearance property")?;
+        let (key, value) = appearance_change(&binding, field, edit)?;
+        if binding.value != &value { changes.push((uid, key, value)); }
     }
-    let Some(node) = tree.find_by_uid(projected) else { return Ok(false) };
-    if tree.kind_tag(node) != Some(nes_scene::NodeKindTag::Sprite2D) {
-        return Ok(false);
+    if changes.is_empty() { return Ok(false); }
+    let mut inspector = Inspector::new(tree, log);
+    inspector.begin()?;
+    for (uid, key, value) in changes {
+        inspector.modify_prop(uid, key, value)?;
     }
-    let binding = field.binding(tree, node).ok_or("invalid Appearance property")?;
+    inspector.commit()?;
+    Ok(true)
+}
+
+fn sprite_targets(tree: &nes_scene::SceneTree, targets: &[Uid]) -> Option<Vec<nes_scene::NodeId>> {
+    if targets.is_empty() { return None; }
+    targets.iter().map(|uid| {
+        let id = tree.find_by_uid(uid)?;
+        (tree.kind_tag(id) == Some(nes_scene::NodeKindTag::Sprite2D)).then_some(id)
+    }).collect()
+}
+
+fn appearance_change(binding: &NumericBinding<'_>, field: AppearanceField, edit: NumericEdit<'_>)
+    -> Result<(&'static str, Value), String>
+{
     let key = binding.desc.name();
-    let value = match binding.value {
-        Value::F32(old) => Value::F32(binding.float(*old, edit)?),
-        Value::Vec2(old) => {
+    let value = match (edit, binding.value) {
+        // Built-ins are materialized by default_store, not sparse overrides.
+        (NumericEdit::Reset, _) => binding.desc.default_value().clone(),
+        (edit, Value::F32(old)) => Value::F32(binding.float(*old, edit)?),
+        (edit, Value::Vec2(old)) => {
             let mut pivot = *old;
             let axis = if field == AppearanceField::PivotX { &mut pivot.x } else { &mut pivot.y };
             *axis = binding.float(*axis, edit)?;
             Value::Vec2(pivot)
         }
-        Value::I64(old) => Value::I64(match edit {
-            NumericEdit::Step(wheel) => old.saturating_add((wheel * binding.step).trunc() as i64),
-            NumericEdit::Exact(text) => text.trim().parse::<i64>().map_err(|_| "expected i64")?,
-        }),
+        (NumericEdit::Step(wheel), Value::I64(old)) =>
+            Value::I64(old.saturating_add((wheel * binding.step).trunc() as i64)),
+        (NumericEdit::Exact(text), Value::I64(_)) =>
+            Value::I64(text.trim().parse::<i64>().map_err(|_| "expected i64")?),
         _ => return Err("unsupported Appearance property".into()),
     };
-    if binding.value == &value { return Ok(false); }
-    let mut inspector = Inspector::new(tree, log);
-    inspector.begin()?;
-    let result = inspector.modify_prop(projected, key, value);
-    inspector.commit()?;
-    result.map(|_| true)
+    Ok((key, value))
 }
 
 /// Appearance 快照投影；每个字段独占一个固定高度的标签。
 fn appearance_rows(tree: &nes_scene::SceneTree, node: nes_scene::NodeId) -> Vec<String> {
-    if tree.kind_tag(node) != Some(nes_scene::NodeKindTag::Sprite2D) {
-        return vec!["(n/a)".to_string()];
-    }
+    selection_rows(tree, &[node])
+}
+
+fn selection_rows(tree: &nes_scene::SceneTree, nodes: &[nes_scene::NodeId]) -> Vec<String> {
+    let Some(&first) = nodes.first() else { return vec!["(n/a)".into()] };
     AppearanceField::ROWS.iter().map(|field| {
-        let Some(binding) = field.binding(tree, node) else { return "(n/a)".into() };
-        let name = binding.desc.name();
-        match binding.value {
-            Value::F32(v) => format!("{name}: {v:.2}"),
-            Value::Vec2(v) => format!("{name}: ({:.2},{:.2})", v.x, v.y),
-            Value::I64(v) => format!("{name}: {v}"),
-            _ => "(n/a)".into(),
+        let Some(base) = field.binding(tree, first) else { return "(n/a)".into() };
+        let mut changed = !base.desc.is_default(base.value);
+        let (mut mixed, mut mixed_y) = (false, false);
+        for &node in &nodes[1..] {
+            let Some(b) = field.binding(tree, node) else { return "(n/a)".into() };
+            changed |= !b.desc.is_default(b.value);
+            match (base.value, b.value) {
+                (Value::Vec2(a), Value::Vec2(b)) => { mixed |= a.x != b.x; mixed_y |= a.y != b.y; }
+                (a, b) => mixed |= a != b,
+            }
         }
+        let mark = if changed { "*" } else { "" };
+        let float = |v: f32, differs| if differs { "--".into() } else { format!("{v:.2}") };
+        let text = match base.value {
+            Value::F32(v) => float(*v, mixed),
+            Value::Vec2(v) => format!("({},{})", float(v.x, mixed), float(v.y, mixed_y)),
+            Value::I64(v) => if mixed { "--".into() } else { v.to_string() },
+            _ => return "(n/a)".into(),
+        };
+        format!("{mark}{}: {text}", base.desc.name())
     }).collect()
 }
 
@@ -2689,9 +2832,8 @@ fn main() {
         432,
     )
     .expect("窗口装配");
-    for t in ["player", "enemy", "bullet", "heart", "door"] {
-        let _ = rt.declare_texture(&format!("Textures/{t}.bmp")).expect("声明纹理");
-    }
+    let [_, axis_red, axis_gold, _, axis_green] = ["player", "enemy", "bullet", "heart", "door"].map(|t|
+        rt.declare_texture(&format!("Textures/{t}.bmp")).expect("声明纹理"));
     // S18 皮肤纹理声明（资源 id 经返回值取用，不写死槽位号；面板/按钮
     // 九宫格 ns_tex 引用这两个键，见装配段 skin_panel/skin_button）。
     let panel_skin_id = rt.declare_texture("Textures/panel_skin.bmp").expect("声明面板皮肤");
@@ -2769,7 +2911,7 @@ fn main() {
     }
 
     // 编辑目标场景（自建 —— 编辑器也可以加载任意场景文件）。
-    let (grid, grid_bars, ruler, ruler_h, ruler_v, ruler_corner, ruler_ticks, ruler_labels, dock, dock_bg, dock_title, hud_dock, toolbar, tool_bg, tool_sep, theme_node, tool_plates, tool_sel, tool_snap, tool_grid, tool_clamp, tool_zoom_out, tool_zoom_in, zoom_label, tool_play, tool_stop, tool_reset, ins_tf_title, ins_ap_title, ins_appearance, ins_sc_title, ins_script, cam, obj1, obj2, obj3, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels, tab_output, tab_signals, tab_plate_out, tab_plate_sig) = {
+    let (grid, grid_bars, ruler, ruler_h, ruler_v, ruler_corner, ruler_ticks, ruler_labels, dock, dock_bg, dock_title, hud_dock, toolbar, tool_bg, tool_sep, theme_node, tool_plates, tool_sel, tool_snap, tool_grid, tool_clamp, tool_zoom_out, tool_zoom_in, zoom_label, tool_play, tool_stop, tool_reset, ins_tf_title, ins_ap_title, ins_appearance, ins_local, ins_sc_title, ins_script, cam, obj1, obj2, obj3, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, handle_parts, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels, tab_output, tab_signals, tab_plate_out, tab_plate_sig) = {
         let tree = rt.tree_mut();
         let root = tree.root();
         // S18：主题节点（"主题即场景节点"，nes-scene/ui.rs 既有机制 ——
@@ -3429,6 +3571,13 @@ fn main() {
         for _ in 0..STAGE_DIM_POOL {
             stage_dims.push(mk_stage_strip(tree, "stage_dim", true));
         }
+        let handle_parts: Vec<_> = (0..handles::PARTS).map(|i| {
+            let n = mk_stage_strip(tree, "move_handle", true);
+            let color = match i { 0 | 1 => axis_red, 2 | 3 => axis_green, _ => axis_gold };
+            tree.set_prop_raw(n, PROP_NS_TEX, Value::Resource(color.get() as u64));
+            tree.set_prop_raw(n, "z_index", Value::I64(STAGE_ANNOT_Z + 1));
+            n
+        }).collect();
         let mut stage_borders = Vec::with_capacity(STAGE_BORDER_POOL);
         for _ in 0..STAGE_BORDER_POOL {
             stage_borders.push(mk_stage_strip(tree, "stage_border", false));
@@ -3479,13 +3628,15 @@ fn main() {
         let _ = tree.set_prop(ins_ap_title, "font_size", Value::I64(UI_FONT_SIZE));
         let _ = tree.set_prop(ins_ap_title, "color_slot", Value::Str(SLOT_TEXT_DIM_NAME.into()));
         // Fixed row origins keep bitmap and TTF labels aligned with wheel hit bands.
-        let ins_appearance = ["ins_appearance", "ins_pivot", "ins_frame"].map(|name| {
+        let mut make_row = |name| {
             let label = tree.add_node(root, name, NodeKind::Label);
             tree.set_local(label, Transform2D::from_pos(-1000.0, -1000.0));
             tree.set_prop(label, PROP_LABEL_TEXT, Value::Str(String::new())).unwrap();
             tree.set_prop(label, "font_size", Value::I64(UI_FONT_SIZE)).unwrap();
             label
-        });
+        };
+        let ins_appearance = ["ins_appearance", "ins_pivot", "ins_frame"].map(&mut make_row);
+        let ins_local = ["ins_position", "ins_rotation", "ins_scale"].map(make_row);
         let ins_sc_title = tree.add_node(root, "ins_sc_title", NodeKind::Label);
         tree.set_local(ins_sc_title, Transform2D::from_pos(-1000.0, -1000.0));
         let _ = tree.set_prop(ins_sc_title, PROP_LABEL_TEXT, Value::Str("Script -".into()));
@@ -3496,7 +3647,7 @@ fn main() {
         let _ = tree.set_prop(ins_script, PROP_LABEL_TEXT, Value::Str(String::new()));
         let _ = tree.set_prop(ins_script, "font_size", Value::I64(UI_FONT_SIZE));
         tree.apply_pending();
-        (grid, grid_bars, ruler, ruler_h, ruler_v, ruler_corner, ruler_ticks, ruler_labels, dock, dock_bg, dock_title, hud_dock, toolbar, tool_bg, tool_sep, theme_node, tool_plates, tool_sel, tool_snap, tool_grid, tool_clamp, tool_zoom_out, tool_zoom_in, zoom_label, tool_play, tool_stop, tool_reset, ins_tf_title, ins_ap_title, ins_appearance, ins_sc_title, ins_script, cam, obj1, obj2, obj3, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels, tab_output, tab_signals, tab_plate_out, tab_plate_sig)
+        (grid, grid_bars, ruler, ruler_h, ruler_v, ruler_corner, ruler_ticks, ruler_labels, dock, dock_bg, dock_title, hud_dock, toolbar, tool_bg, tool_sep, theme_node, tool_plates, tool_sel, tool_snap, tool_grid, tool_clamp, tool_zoom_out, tool_zoom_in, zoom_label, tool_play, tool_stop, tool_reset, ins_tf_title, ins_ap_title, ins_appearance, ins_local, ins_sc_title, ins_script, cam, obj1, obj2, obj3, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, handle_parts, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels, tab_output, tab_signals, tab_plate_out, tab_plate_sig)
     };
     let _ = (obj1, obj2, obj3);
 
@@ -3547,7 +3698,8 @@ fn main() {
     let mut clamp_enabled = CLAMP_DEFAULT;
     let mut title_rows: Vec<(f32, f32, usize)> = Vec::new();
     let mut number_draft: Option<NumberDraft> = None;
-    let mut appearance_hit: Option<(Uid, f32, f32)> = None;
+    let mut appearance_hit: Option<(Vec<Uid>, f32, f32)> = None;
+    let mut local_hit: Option<(Vec<Uid>, f32, f32)> = None;
     // 文件系统 dock 会话态（S12-8，不进树、不落盘）：选中行（None =
     // 无选中，投影 -1）、F9 两档分割的焦点段（false = Scene 占大头）、
     // 双击合成的上次行点击 (帧号, 行)。
@@ -3593,7 +3745,7 @@ fn main() {
     // 框选拖拽状态（编辑器会话态 —— 不进事务/不落盘）。
     let mut drag_start: Option<(f32, f32)> = None;
     // Gizmo 拖拽（选中的对象直接拖动移动）：(uid, 鼠标偏移)。
-    let mut gizmo: Option<(Uid, f32, f32)> = None;
+    let mut gizmo: Option<handles::Drag> = None;
     // 重命名输入框的绑定（会话态）：当前 text 属性投影的是哪个选中节点。
     let mut bound_sel: Option<Uid> = None;
     // 编辑器日志环形缓冲（Output dock 的数据面，会话态不落盘）：
@@ -3973,7 +4125,7 @@ fn main() {
                 4 => {
                     assert_eq!(rt.tree_mut().prop(obj1, "alpha"), Some(&Value::F32(0.9)));
                     assert!(matches!(rt.tree_mut().prop(ins_appearance[0], PROP_LABEL_TEXT),
-                        Some(Value::Str(s)) if s.starts_with("alpha: 0.90")));
+                        Some(Value::Str(s)) if s.starts_with("*alpha: 0.90")));
                 }
                 5 => inject_input(InputEvent::Key { key: Key::Z, down: true }),
                 6 => {
@@ -3984,7 +4136,7 @@ fn main() {
                 // S21.2/3: edit both axes and a negative frame, then undo each independently.
                 7 | 8 | 9 => {
                     let (uid, x, y) = appearance_hit.as_ref().expect("Appearance rows");
-                    assert_eq!(rt.tree_mut().find_by_uid(uid), Some(obj1));
+                    assert_eq!(rt.tree_mut().find_by_uid(&uid[0]), Some(obj1));
                     let row = if index == 9 { 2.0 } else { 1.0 };
                     inject_input(InputEvent::MouseMove { x: x + 12.0, y: y + row * INS_ROW_H + 8.0 });
                     if index == 7 {
@@ -4002,7 +4154,7 @@ fn main() {
                     // Initial position (280,130), 16px sprite, pivot (-0.25,1.25), 2px padding.
                     assert_eq!(tree.prop(sel_box, PROP_CONTROL_OFFSET),
                         Some(&Value::Vec2(nes_scene::Vec2::new(282.0, 108.0))));
-                    for (id, text) in [(ins_appearance[1], "pivot: (-0.25,1.25)"), (ins_appearance[2], "frame: -1")] {
+                    for (id, text) in [(ins_appearance[1], "*pivot: (-0.25,1.25)"), (ins_appearance[2], "*frame: -1")] {
                         assert_eq!(tree.prop(id, PROP_LABEL_TEXT), Some(&Value::Str(text.into())));
                     }
                 }
@@ -4046,16 +4198,88 @@ fn main() {
                 27 | 28 => inject_input(InputEvent::Key { key: Key::Escape, down: index == 27 }),
                 29 => assert!(number_draft.is_none()),
                 37 | 38 => {
+                    // Ctrl-click resets the whole pivot, even from the X hit band.
                     inject_input(InputEvent::Key { key: Key::LCtrl, down: index == 37 });
-                    inject_input(InputEvent::Key { key: Key::Z, down: index == 37 });
+                    inject_input(InputEvent::MouseButton { button: MouseButton::Left, down: index == 37 });
+                    if index == 38 { assert!(number_draft.is_none()); }
                 }
                 39 => assert_eq!(appearance_rows(rt.tree_mut(), obj1)[1], "pivot: (0.00,0.00)"),
                 30 => inject_input(InputEvent::Key { key: Key::E, down: true }),
                 32 => inject_input(InputEvent::Key { key: Key::E, down: false }),
                 40 => inject_input(InputEvent::Key { key: Key::U, down: true }),
                 42 => inject_input(InputEvent::Key { key: Key::U, down: false }),
+                // S21.7: fixture selects two sprites; real wheel and undo go through the input queue.
+                43 => sel.select(rt.tree_mut().uid_of(obj2).unwrap()),
+                44 => {
+                    let (targets, x, y) = appearance_hit.as_ref().expect("batch rows");
+                    assert_eq!(targets.len(), 2);
+                    inject_input(InputEvent::MouseMove { x: x + 12.0, y: y + 5.0 });
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: true });
+                    inject_input(InputEvent::Wheel { x: 0.0, y: -10.0 });
+                }
+                45 => {
+                    for node in [obj1, obj2] {
+                        assert_eq!(rt.tree_mut().prop(node, "alpha"), Some(&Value::F32(0.9)));
+                    }
+                    inject_input(InputEvent::Key { key: Key::Z, down: true });
+                }
+                46 => {
+                    for node in [obj1, obj2] {
+                        assert_eq!(rt.tree_mut().prop(node, "alpha"), Some(&Value::F32(1.0)));
+                    }
+                    inject_input(InputEvent::Key { key: Key::Z, down: false });
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: false });
+                }
+                47 => {
+                    let (ids, x, y) = local_hit.as_ref().expect("batch transform rows");
+                    assert_eq!(ids.len(), 2);
+                    inject_input(InputEvent::MouseMove { x: x + 8.0, y: y + INS_ROW_H + 4.0 });
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: true });
+                    inject_input(InputEvent::Wheel { x: 0.0, y: 25.0 });
+                }
+                48 => {
+                    for n in [obj1, obj2] { assert_eq!(rt.tree_mut().local(n).unwrap().rot, 0.25); }
+                    inject_input(InputEvent::Key { key: Key::Z, down: true });
+                }
+                49 => {
+                    for n in [obj1, obj2] { assert_eq!(rt.tree_mut().local(n).unwrap().rot, 0.0); }
+                    inject_input(InputEvent::Key { key: Key::Z, down: false });
+                    inject_input(InputEvent::Key { key: Key::LCtrl, down: false });
+                    sel.toggle(rt.tree_mut().uid_of(obj2).unwrap());
+                }
                 50 => inject_input(InputEvent::Key { key: Key::Other(VK_F7), down: true }),
                 52 => inject_input(InputEvent::Key { key: Key::Other(VK_F7), down: false }),
+                // Drag the primary's X tip with a diagonal pointer path; Escape restores both.
+                53 => {
+                    sel.select(rt.tree_mut().uid_of(obj2).unwrap());
+                    sel.select(rt.tree_mut().uid_of(obj1).unwrap());
+                }
+                54 => {
+                    let (x,y) = rig.cam.world_to_screen(280.0,130.0,vc_demo);
+                    assert_eq!(rt.tree_mut().prop(handle_parts[1], "visible"), Some(&Value::Bool(true)));
+                    inject_input(InputEvent::MouseMove { x: x + 40.0, y });
+                    inject_input(InputEvent::MouseButton { button: MouseButton::Left, down: true });
+                }
+                55 => {
+                    assert!(gizmo.is_some());
+                    let (x,y) = rig.cam.world_to_screen(280.0,130.0,vc_demo);
+                    inject_input(InputEvent::MouseMove { x: x + 64.0, y: y + 20.0 });
+                }
+                56 => {
+                    for (n,x) in [(obj1,304.0),(obj2,404.0)] {
+                        assert_eq!(rt.tree_mut().local(n).unwrap().pos, nes_scene::Vec2::new(x,130.0));
+                    }
+                    inject_input(InputEvent::Key { key: Key::Escape, down: true });
+                }
+                57 => {
+                    assert!(gizmo.is_none());
+                    for (n,x) in [(obj1,280.0),(obj2,380.0)] {
+                        assert_eq!(rt.tree_mut().local(n).unwrap().pos, nes_scene::Vec2::new(x,130.0));
+                    }
+                    inject_input(InputEvent::Key { key: Key::Escape, down: false });
+                    inject_input(InputEvent::MouseButton { button: MouseButton::Left, down: false });
+                    sel.toggle(rt.tree_mut().uid_of(obj2).unwrap());
+                }
                 60 => inject_input(InputEvent::Key { key: Key::Other(VK_F7), down: true }),
                 62 => inject_input(InputEvent::Key { key: Key::Other(VK_F7), down: false }),
                 70 => inject_input(InputEvent::Key { key: Key::Other(VK_F8), down: true }),
@@ -4278,11 +4502,16 @@ fn main() {
             }
         }
         let mut snap = rt.collect_input();
+        // Cancel before shortcuts (including save/play) can observe an uncommitted preview.
+        if gizmo.is_some() && (snap.pressed.iter().any(|k| !matches!(k, Key::LCtrl | Key::LShift))
+            || snap.wheel.y != 0.0 || snap.buttons_pressed.iter().any(|&down| down)) {
+            if let Some(drag) = gizmo.take() { drag.restore(rt.tree_mut()); }
+        }
         // Inline number input owns keyboard shortcuts until Enter/Escape or an outside click.
         if let Some(mut draft) = number_draft.take() {
-            let cancel = play.playing || group_stage & 2 != 0 || open_menu.is_some()
-                || sel.uids() != std::slice::from_ref(&draft.uid)
-                || rt.tree_mut().find_by_uid(&draft.uid).is_none()
+            let cancel = play.playing || group_stage & draft.field.group() != 0 || open_menu.is_some()
+                || sel.uids() != draft.targets.as_slice()
+                || sprite_targets(rt.tree_mut(), &draft.targets).is_none()
                 || snap.pressed.contains(&Key::Escape) || snap.pressed.contains(&Key::Tab)
                 || snap.buttons_pressed.iter().any(|down| *down);
             if !cancel {
@@ -4291,8 +4520,7 @@ fn main() {
                     let result = if draft.invalid {
                         Err("replace invalid number".to_string())
                     } else {
-                        edit_appearance(rt.tree_mut(), &mut log, &sel, &draft.uid,
-                            draft.field, NumericEdit::Exact(&draft.text))
+                        draft.field.edit(rt.tree_mut(), &mut log, &sel, &draft.targets, NumericEdit::Exact(&draft.text))
                     };
                     if let Err(err) = result {
                         log_line(&editor_log, format!("{:?}: {err}", draft.field));
@@ -4900,18 +5128,28 @@ fn main() {
         if snap.pressed.contains(&Key::Escape) && open_menu.is_some() {
             open_menu = None;
         }
-        if click_edge && !menu_ate_click && !play.playing && group_stage & 2 == 0
-            && !middle_held && !bands.in_editable(mx, my) && my < viewport.1 - STATUS_BAND
-        {
-            if let Some((uid, x, y)) = &appearance_hit {
-                if *x == viewport.0 - INSPECTOR_W && mx >= *x && mx < viewport.0
-                    && sel.uids() == std::slice::from_ref(uid)
-                {
-                    if let Some(field) = AppearanceField::hit(my - *y, mouse_shift) {
-                        number_draft = NumberDraft::open(rt.tree_mut(), uid, field);
-                        menu_ate_click = true;
+        let numeric_hit = [(true, &local_hit), (false, &appearance_hit)].into_iter().find_map(|(local, hit)| {
+            let (targets, x, y) = hit.as_ref()?;
+            if *x != viewport.0 - INSPECTOR_W || mx < *x || mx >= viewport.0 || my >= viewport.1 - STATUS_BAND {
+                return None;
+            }
+            let field = if local {
+                NumberField::Local(LocalField::hit(my - *y, mouse_shift)?)
+            } else {
+                NumberField::Appearance(AppearanceField::hit(my - *y, mouse_shift)?)
+            };
+            (group_stage & field.group() == 0).then_some((targets.as_slice(), field))
+        });
+        if click_edge && !menu_ate_click && !play.playing && !middle_held && !bands.in_editable(mx, my) {
+            if let Some((targets, field)) = numeric_hit.filter(|(ids, _)| *ids == sel.uids()) {
+                if snap.is_down("LCtrl") {
+                    if let Err(err) = field.edit(rt.tree_mut(), &mut log, &sel, targets, NumericEdit::Reset) {
+                        log_line(&editor_log, format!("reset {field:?}: {err}"));
                     }
+                } else {
+                    number_draft = NumberDraft::start(rt.tree_mut(), targets, field);
                 }
+                menu_ate_click = true;
             }
         }
         // S19.1：menu_ate_click = 本次按下已被菜单路径消费（开合/执行/
@@ -4956,7 +5194,13 @@ fn main() {
                 .chain(menu_item_plates.iter())
                 .any(|&n| press_in_control(tree, n, viewport, (mx, my)))
             };
-            let hit_uid: Option<Uid> = {
+            let handle = if !over_ui && !mouse_shift && bands.in_editable(mx, my) {
+                handles::anchor(rt.tree_mut(), sel.uids()).and_then(|p| {
+                    let (x,y) = rig.cam.world_to_screen(p.x,p.y,vc);
+                    handles::hit(mx-x,my-y)
+                })
+            } else { None };
+            let hit_uid: Option<Uid> = if handle.is_some() { sel.uids().first().cloned() } else {
                 let tree = rt.tree_mut();
                 let mut cands: Vec<(i64, nes_scene::NodeId)> = tree
                     .preorder()
@@ -4989,15 +5233,9 @@ fn main() {
                 found
             };
             if let Some(uid) = hit_uid {
-                // Gizmo：点在已选对象上 → 拖拽移动（记录鼠标-对象偏移，
-                // S20 起偏移在世界域 —— 拖拽偏移量随 1/zoom 折算，任意
-                // 缩放下 1:1 跟手）。
-                if !mouse_shift && sel.len() == 1 && sel.contains(&uid) {
-                    let tree = rt.tree_mut();
-                    if let Some(id) = tree.find_by_uid(&uid) {
-                        let w = tree.world(id).unwrap_or_default();
-                        gizmo = Some((uid.clone(), mwx - w.tx, mwy - w.ty));
-                    }
+                if !mouse_shift && !over_ui && sel.contains(&uid) {
+                    gizmo = handles::Drag::begin(rt.tree_mut(), sel.uids(), nes_scene::Vec2::new(mwx,mwy),
+                        handle.unwrap_or(handles::Handle::Move));
                 }
                 if mouse_shift {
                     sel.toggle(uid.clone());
@@ -5006,7 +5244,7 @@ fn main() {
                         tree.find_by_uid(&uid).and_then(|id| tree.name(id).map(str::to_string))
                     };
                     log_line(&editor_log, format!("toggle {}", name.unwrap_or_default()));
-                } else {
+                } else if gizmo.is_none() {
                     // 单选：与上次主选中相同就不刷日志（重复点击不灌水）。
                     let already = {
                         let cur = sel.primary(rt.tree_mut()).and_then(|p| rt.tree_mut().uid_of(p));
@@ -5058,52 +5296,16 @@ fn main() {
         //（S12-5：Godot 2D 的 Ctrl 拖动直感，状态栏 Ctrl=snap）—— 目标
         // 位置取整到 GRID_SNAP 的整数倍，松开提交的也是已取整的终值。
         // 运行态：编辑动作让路（gizmo 在 PLAY 时已强制收尾/丢弃）。
-        if !play.playing {
-        if let Some((ref uid, ox, oy)) = gizmo {
-            if mouse_left_held {
-                // preview：直写树位置（会话态，微批次之外）。吸附口径
-                //（S12-7）：SNAP 开关 ON 恒吸附、Ctrl 反转；OFF 时 Ctrl
-                // 临时吸附（S12-5 既有）—— 即 tool_snap XOR Ctrl。
-                // S20：鼠标世界位直接驱动（拖拽偏移量是世界域记录 ——
-                // 缩放下 1/zoom 折算已在偏移里，无需再乘）。
-                let (tx, ty) = (mwx - ox, mwy - oy);
-                let (tx, ty) = if tool_snap_on != snap.is_down("LCtrl") {
-                    (
-                        (tx / GRID_SNAP).round() * GRID_SNAP,
-                        (ty / GRID_SNAP).round() * GRID_SNAP,
-                    )
-                } else {
-                    (tx, ty)
-                };
-                // S20.2 舞台钳制（CLAMP 开，默认）：gizmo 拖拽落笔单点
-                // —— origin 钳在舞台内减一格（clamp_to_stage 注）。
-                // preview 直写的就是钳后值，松开提交从树回读同一值 ——
-                // 写位路径只有这一处，提交面天然一致。
-                let ((tx, ty), clamped_now) = stage_clamp_feedback((tx, ty), clamp_enabled);
-                stage_overflow_this_frame = clamped_now;
-                let tree = rt.tree_mut();
-                if let Some(id) = tree.find_by_uid(uid) {
-                    tree.set_local(id, Transform2D::from_pos(tx, ty));
-                }
-            } else {
-                // 松开：一次事务提交最终位置。
-                let final_pos = {
-                    let tree = rt.tree_mut();
-                    tree.find_by_uid(uid)
-                        .and_then(|id| tree.local(id))
-                        .map(|t| (t.pos.x, t.pos.y))
-                };
-                if let Some((fx, fy)) = final_pos {
-                    log.begin().unwrap();
-                    Inspector::new(rt.tree_mut(), &mut log)
-                        .modify_local(uid, Transform2D::from_pos(fx, fy))
-                        .unwrap();
-                    log.commit().unwrap();
-                    log_line(&editor_log, format!("move {:.0},{:.0}", fx, fy));
-                }
-                gizmo = None;
+        if let Some(drag) = gizmo.take() {
+            if play.playing || !drag.matches(sel.uids()) {
+                drag.restore(rt.tree_mut());
+            } else if mouse_left_held {
+                stage_overflow_this_frame = drag.preview(rt.tree_mut(), nes_scene::Vec2::new(mwx,mwy),
+                    tool_snap_on != snap.is_down("LCtrl"), clamp_enabled);
+                gizmo = Some(drag);
+            } else if let Err(err) = drag.commit(rt.tree_mut(), &mut log) {
+                log_line(&editor_log, format!("drag: {err}"));
             }
-        }
         }
 
         // 框选拖拽中：mouse up → 选中矩形内全部 Sprite（运行态让路）。
@@ -5149,6 +5351,14 @@ fn main() {
         prev_click = mouse_left_held;
 
         // 方向键：移动选中（Inspector 事务）。
+        // 焦点门：文本输入框（改名框或时间轴三个输入框 —— S18.1 并入同
+        // 一道门）持焦时 Enter/字母/数字属于输入框 —— 键盘挂载流与音乐
+        // 键整体让路。focus 是上一帧 UiVm 更新的结果（一帧滞后，与既有
+        // UI 命中口径一致）。
+        let renaming = matches!(
+            rt.ui_vm_mut().focus(),
+            Some(f) if f == name_input || f == tl_x_in || f == tl_y_in || f == tl_ms_in
+        );
         let (dx, dy) = {
             let s = &snap;
             let mut d = (0.0f32, 0.0f32);
@@ -5160,19 +5370,10 @@ fn main() {
         };
         // 方向键：移动选中（Inspector 事务）。运行态让路（方向键属于
         // 游戏输入 —— WASD/方向键直达脚本）。
-        if (dx != 0.0 || dy != 0.0) && !play.playing {
-            if let Some(p) = sel.primary(rt.tree_mut()) {
-                if let Some(uid) = rt.tree_mut().uid_of(p) {
-                    let cur = rt.tree_mut().local(p).unwrap_or_default();
-                    let _ = &mut Inspector::new(rt.tree_mut(), &mut log);
-                    // 简化：直接经 Inspector（一步一事务的演示口径 ——
-                    // gizmo 合并提交见 T-INS-02）。
-                    log.begin().unwrap();
-                    Inspector::new(rt.tree_mut(), &mut log)
-                        .modify_local(&uid, Transform2D::from_pos(cur.pos.x + dx, cur.pos.y + dy))
-                        .unwrap();
-                    log.commit().unwrap();
-                }
+        if (dx != 0.0 || dy != 0.0) && !play.playing && !renaming && gizmo.is_none() {
+            let edits = [(LocalField::X, NumericEdit::Step(dx)), (LocalField::Y, NumericEdit::Step(dy))];
+            if let Err(err) = edit_locals(rt.tree_mut(), &mut log, &sel, sel.uids(), &edits) {
+                log_line(&editor_log, err);
             }
         }
         // Delete：删除子树（Hierarchy 事务）。运行态让路（Del 是编辑
@@ -5219,29 +5420,16 @@ fn main() {
             let ext_subs = rt.extension_signal_subscriptions();
             sig_index = scan_signal_index(rt.tree_mut(), &assets, &ext_subs);
         }
-        // 焦点门：文本输入框（改名框或时间轴三个输入框 —— S18.1 并入同
-        // 一道门）持焦时 Enter/字母/数字属于输入框 —— 键盘挂载流与音乐
-        // 键整体让路。focus 是上一帧 UiVm 更新的结果（一帧滞后，与既有
-        // UI 命中口径一致）。
-        let renaming = matches!(
-            rt.ui_vm_mut().focus(),
-            Some(f) if f == name_input || f == tl_x_in || f == tl_y_in || f == tl_ms_in
-        );
+
         // Use the projected target, not the new selection if Tab changed it this frame.
-        if !renaming && !play.playing && open_menu.is_none() && group_stage & 2 == 0
-            && gizmo.is_none() && drag_start.is_none() && !mouse_left_held && !middle_held
-            && snap.is_down("LCtrl") && snap.wheel.y != 0.0 && !z_now && !y_now
+        if !renaming && !play.playing && open_menu.is_none() && gizmo.is_none()
+            && drag_start.is_none() && !mouse_left_held && !middle_held
+            && snap.is_down("LCtrl") && snap.wheel.y.is_finite() && snap.wheel.y != 0.0 && !z_now && !y_now
             && !bands.in_editable(mx, my)
         {
-            if let Some((uid, x, y)) = &appearance_hit {
-                if *x == viewport.0 - INSPECTOR_W && mx >= *x && mx < viewport.0
-                    && my < viewport.1 - STATUS_BAND
-                {
-                    if let Some(field) = AppearanceField::hit(my - *y, mouse_shift) {
-                        if let Err(err) = step_appearance(rt.tree_mut(), &mut log, &sel, uid, field, snap.wheel.y) {
-                            log_line(&editor_log, format!("{field:?}: {err}"));
-                        }
-                    }
+            if let Some((targets, field)) = numeric_hit {
+                if let Err(err) = field.edit(rt.tree_mut(), &mut log, &sel, targets, NumericEdit::Step(snap.wheel.y)) {
+                    log_line(&editor_log, format!("{field:?}: {err}"));
                 }
             }
         }
@@ -5257,7 +5445,7 @@ fn main() {
                     play.stop(&mut rt, &editor_log);
                 } else {
                     drag_start = None;
-                    gizmo = None;
+                    if let Some(drag) = gizmo.take() { drag.restore(rt.tree_mut()); }
                     pan_anchor = None;
                     {
                         let tree = rt.tree_mut();
@@ -6423,6 +6611,8 @@ fn main() {
             let ins_x = viewport.0 - INSPECTOR_W;
             title_rows.clear();
             appearance_hit = None;
+            local_hit = None;
+            for id in ins_local { let _ = tree.set_prop(id, "visible", Value::Bool(false)); }
             let mut ins_text = String::from("Inspector");
             match sel.primary(tree) {
                 Some(p) => {
@@ -6450,10 +6640,23 @@ fn main() {
                             .prop(p, "z_index")
                             .and_then(|v| if let Value::I64(i) = v { Some(*i) } else { None })
                             .unwrap_or(0);
-                        ins_text.push_str(&format!(
-                            "\n\nname {}\nx {:.0}\ny {:.0}\nz {}",
-                            name, local.pos.x, local.pos.y, z
-                        ));
+                        if let Some(nodes) = sprite_targets(tree, sel.uids()) {
+                            ins_text.push_str(&format!("\n\n{name} z{z}"));
+                            let y = 12.0 + MENU_H + 3.0 * INS_ROW_H;
+                            local_hit = Some((sel.uids().to_vec(), ins_x, y));
+                            let mut rows = local_rows(tree, &nodes);
+                            if let Some(d) = number_draft.as_ref().filter(|d| d.field.group() == 1) {
+                                let (row, label) = d.label();
+                                rows[row] = label;
+                            }
+                            for (i, (id, text)) in ins_local.into_iter().zip(rows).enumerate() {
+                                place_at_screen(tree, id, ins_x, y + i as f32 * INS_ROW_H, &view, vc);
+                                let _ = tree.set_prop(id, "visible", Value::Bool(true));
+                                let _ = tree.set_prop(id, PROP_LABEL_TEXT, Value::Str(text));
+                            }
+                        } else {
+                            ins_text.push_str(&format!("\n\nname {name}\nx {:.0}\ny {:.0}\nz {z}", local.pos.x, local.pos.y));
+                        }
                     }
                     let _ = tree.set_prop(hud_ins, PROP_LABEL_TEXT, Value::Str(ins_text));
                     // 标题/信息 Label 每帧投影到右面板顶（x = cw-190，
@@ -6491,12 +6694,12 @@ fn main() {
                     let _ = tree.set_prop(ins_ap_title, PROP_LABEL_TEXT,
                         Value::Str(if ap_open { "Appearance -" } else { "Appearance +" }.into()));
                     let ap_lines: Vec<String> = if ap_open {
-                        if sel.len() == 1 && tree.kind_tag(p) == Some(nes_scene::NodeKindTag::Sprite2D) {
-                            appearance_hit = tree.uid_of(p).map(|uid| (uid, ins_x, ap_y + INS_ROW_H));
-                        }
-                        let mut rows = appearance_rows(tree, p);
+                        let mut rows = if let Some(nodes) = sprite_targets(tree, sel.uids()) {
+                            appearance_hit = Some((sel.uids().to_vec(), ins_x, ap_y + INS_ROW_H));
+                            selection_rows(tree, &nodes)
+                        } else { vec!["(n/a)".into()] };
                         if appearance_hit.is_some() && !play.playing {
-                            if let Some(draft) = &number_draft {
+                            if let Some(draft) = number_draft.as_ref().filter(|d| d.field.group() == 2) {
                                 let (row, label) = draft.label();
                                 rows[row] = label;
                             }
@@ -6580,7 +6783,7 @@ fn main() {
             };
             let st = if let Some(draft) = &number_draft {
                 let state = if draft.invalid { "Invalid" } else if draft.replace { "Replace" } else { "Edit" };
-                format!("{state} {:?}: {} | Enter=apply Esc=cancel", draft.field, draft.text)
+                format!("{state} {:?} x{}: {} | Enter=apply Esc=cancel", draft.field, draft.targets.len(), draft.text)
             } else if play.playing {
                 let base = format!(
                     "st> PLAYING (F5=restart Shift+F5=stop RESET btn reverts scene) tools:{}{}{}{}",
@@ -6616,6 +6819,20 @@ fn main() {
             let _ = tree.set_prop(hud_st, PROP_LABEL_TEXT, Value::Str(st));
 
             // Selection indicator: Control rect follows primary selection.
+            let center = if play.playing || !tool_sel_on { None } else {
+                handles::anchor(tree, sel.uids()).map(|p| view.world_to_screen(p.x,p.y,vc))
+            };
+            let clip = BandRects::compute(viewport);
+            for (i,&id) in handle_parts.iter().enumerate() {
+                let (x,y,w,h) = handles::part(i);
+                let rect = center.map(|(cx,cy)| (cx+x-w*0.5,cy+y-h*0.5))
+                    .filter(|&(l,t)| clip.in_editable(l,t) && clip.in_editable(l+w,t+h));
+                let _ = tree.set_prop(id, "visible", Value::Bool(rect.is_some()));
+                if let Some((l,t)) = rect {
+                    let _ = tree.set_prop(id, PROP_CONTROL_OFFSET, Value::Vec2(nes_scene::Vec2::new(l,t)));
+                    let _ = tree.set_prop(id, PROP_CONTROL_SIZE, Value::Vec2(nes_scene::Vec2::new(w,h)));
+                }
+            }
             // S20：框随精灵的世界位走 —— 屏位 = world_to_screen(world 位)，
             // 尺寸随 zoom 缩放（精灵屏显 16×zoom，框 = 20×zoom 保持 2px
             // 内衬观感；zoom=1 时与旧直写逐位同值）。
@@ -6966,7 +7183,7 @@ fn main() {
             match name.as_str() {
                 "play" => {
                     drag_start = None;
-                    gizmo = None;
+                    if let Some(drag) = gizmo.take() { drag.restore(rt.tree_mut()); }
                     pan_anchor = None;
                     // S20：PLAY 三时机 —— 还原场景相机（同 F5 路径）。
                     {
@@ -7448,10 +7665,10 @@ fn main() {
         );
         let saved_text = std::fs::read_to_string(&saved_path).expect("读保存场景");
         assert!(saved_text.contains("cam"), "保存场景缺 cam 节点");
-        println!("[demo] 挂载/卸载/enabled/折叠/刷新/play/stop/reset/时间轴 APPLY/菜单链路/S19.2 三分区脚本列表与 Appearance 快照/S19.3 SIGNALS 页签/S19.5 轨迹三态/S19.6 真图标集/S20 滚轮缩放朝光标+中键平移+受保护保存+运行态 UI 锚定（gizmo 退场/复燃）/S20.2 舞台三件套（CLAMP 开钳制+关自由+按钮翻面+描框变暗编辑态点亮/运行态退场）/S21.1–4 Alpha/Pivot/Frame 步进、精确输入、非法值取消与撤销冒烟断言通过");
+        println!("[demo] 挂载/卸载/enabled/折叠/刷新/play/stop/reset/时间轴 APPLY/菜单链路/S19.2 三分区脚本列表与 Appearance 快照/S19.3 SIGNALS 页签/S19.5 轨迹三态/S19.6 真图标集/S20 滚轮缩放朝光标+中键平移+受保护保存+运行态 UI 锚定（gizmo 退场/复燃）/S20.2 舞台三件套（CLAMP 开钳制+关自由+按钮翻面+描框变暗编辑态点亮/运行态退场）/S21.1–9 Gizmo 轴向多选与取消、Transform/Alpha/Pivot/Frame 批量编辑、步进、精确输入、重置、非法值取消与撤销冒烟断言通过");
     }
     println!("[完成] Editor Shell 退出");
-    let _ = (grid, cam, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, tool_bg, tool_sep, theme_node, tool_plates, ins_tf_title, ins_ap_title, ins_appearance, ins_sc_title, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels);
+    let _ = (grid, cam, hud_tree, hud_ins_bg, hud_ins, hud_st, sel_box, name_input, hud_scene, traj, traj_dots, icons, icon_sprites, stage, stage_borders, stage_dims, tool_bg, tool_sep, theme_node, tool_plates, ins_tf_title, ins_ap_title, ins_appearance, ins_local, ins_sc_title, fsdock, fs_bg, fs_title, fs_sep, fs_tree, tldock, tl_bg, tl_title, hud_tl, tl_bars, tl_new_label, tl_to_label, tl_ms_label, tl_plates, tl_pos, tl_scale, tl_alpha, tl_ease, tl_mode, tl_apply, tl_x_in, tl_y_in, tl_ms_in, menubar, menu_bg, menu_sep, menu_pop_bg, menu_labels, menu_item_plates, menu_item_labels);
 }
 
 // ---- S20 契约测试（editor headless 可测面）----
@@ -7471,7 +7688,7 @@ mod s21_tests {
         let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
         tree.apply_pending();
         let uid = tree.uid_of(node).unwrap();
-        let mut draft = NumberDraft::open(&tree, &uid, AppearanceField::Frame).unwrap();
+        let mut draft = NumberDraft::open(&tree, std::slice::from_ref(&uid), AppearanceField::Frame).unwrap();
         draft.input(&[45, 49, 50, 13], false);
         assert_eq!(draft.text, "-12");
         draft.input(&[8], true);
@@ -7495,16 +7712,16 @@ mod s21_tests {
         let mut log = TransactionLog::new();
         for (field, text) in [(PivotX, "1.234567"), (PivotY, "-0.312345"),
             (Alpha, "0.456789"), (Frame, "-9223372036854775808")] {
-            assert!(edit_appearance(&mut tree, &mut log, &sel, &uid, field, NumericEdit::Exact(text)).unwrap());
-            let draft = NumberDraft::open(&tree, &uid, field).unwrap();
+            assert!(edit_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, NumericEdit::Exact(text)).unwrap());
+            let draft = NumberDraft::open(&tree, std::slice::from_ref(&uid), field).unwrap();
             assert_eq!(draft.text, text);
-            assert!(!edit_appearance(&mut tree, &mut log, &sel, &uid, field, NumericEdit::Exact(&draft.text)).unwrap());
+            assert!(!edit_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, NumericEdit::Exact(&draft.text)).unwrap());
         }
         assert_eq!(tree.prop(node, "pivot"), Some(&Value::Vec2(nes_scene::Vec2::new(1.234567, -0.312345))));
         assert!(log.undo(&mut tree).unwrap());
         for (field, text) in [(Alpha, "-1"), (Alpha, "1.01"), (Alpha, "NaN"), (PivotY, "1e1000"),
             (PivotX, ""), (Frame, "1.1"), (Frame, "9223372036854775808")] {
-            assert!(edit_appearance(&mut tree, &mut log, &sel, &uid, field, NumericEdit::Exact(text)).is_err());
+            assert!(edit_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, NumericEdit::Exact(text)).is_err());
         }
         assert!(log.redo(&mut tree).unwrap());
         assert_eq!(tree.prop(node, "frame"), Some(&Value::I64(i64::MIN)));
@@ -7564,7 +7781,7 @@ mod s21_tests {
         let mut log = TransactionLog::new();
         let pivot = |x, y| Value::Vec2(nes_scene::Vec2::new(x, y));
         for (field, wheel) in [(PivotX, -25.0), (PivotY, 125.0), (Frame, -1.0)] {
-            assert!(step_appearance(&mut tree, &mut log, &sel, &uid, field, wheel).unwrap());
+            assert!(step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, wheel).unwrap());
         }
         assert_eq!(tree.sprite_hit_origin(node), nes_scene::Vec2::new(4.0, -20.0));
         assert!(log.undo(&mut tree).unwrap());
@@ -7595,14 +7812,203 @@ mod s21_tests {
             let mut log = TransactionLog::new();
             tree.set_prop(node, "frame", Value::I64(bound)).unwrap();
             let field = AppearanceField::Frame;
-            assert!(step_appearance(&mut tree, &mut log, &sel, &uid, field, -sign).unwrap());
+            assert!(step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, -sign).unwrap());
             assert!(log.undo(&mut tree).unwrap());
             for delta in [sign, -0.5, f32::NAN] {
-                assert!(!step_appearance(&mut tree, &mut log, &sel, &uid, field, delta).unwrap());
+                assert!(!step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, delta).unwrap());
             }
             assert_eq!(tree.prop(node, "frame"), Some(&Value::I64(bound)));
             assert!(log.can_redo() && !log.can_undo());
         }
+    }
+
+    #[test]
+    fn local_batch_move_preserves_linear_parts_and_undo() {
+        use LocalField::*;
+        use NumericEdit::*;
+        let mut tree = nes_scene::SceneTree::new("root");
+        let a = tree.add_node(tree.root(), "a", NodeKind::Sprite2D);
+        let b = tree.add_node(tree.root(), "b", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let mut sel = Selection::new();
+        let mut log = TransactionLog::new();
+        for (id, x) in [(a, 1.0), (b, 10.0)] {
+            tree.set_local(id, Transform2D { rot: 0.34, skew: 0.2,
+                scale: nes_scene::Vec2::new(-1.5, 2.0), ..Transform2D::from_pos(x, 8.0) });
+            sel.select(tree.uid_of(id).unwrap());
+        }
+        let ids = sel.uids();
+        let start = [a, b].map(|id| tree.local(id).unwrap());
+        assert_eq!(local_rows(&tree, &[a,b])[0], "P --,8.00");
+        assert!(NumberDraft::start(&tree, ids, NumberField::Local(X)).unwrap().text.is_empty());
+        assert!(edit_locals(&mut tree, &mut log, &sel, ids, &[(X, Step(2.0)), (Y, Step(-2.0))]).unwrap());
+        for (id, mut expected) in [a, b].into_iter().zip(start) {
+            expected.pos.x += 2.0;
+            expected.pos.y -= 2.0;
+            assert_eq!(tree.local(id), Some(expected));
+        }
+        assert!(log.undo(&mut tree).unwrap());
+        assert!(!log.can_undo());
+        assert_eq!([a,b].map(|id| tree.local(id).unwrap()), start);
+        assert!(edit_locals(&mut tree, &mut log, &sel, ids, &[(X, Exact("2")), (Radians, Exact("NaN"))]).is_err());
+        assert!(!edit_locals(&mut tree, &mut log, &sel, ids, &[(Y, Exact("8"))]).unwrap());
+        assert!(log.redo(&mut tree).unwrap());
+        for (field, edit) in [(ScaleX, Exact("-0.1234567")), (ScaleY, Reset), (Radians, Exact("1.25"))] {
+            assert!(edit_locals(&mut tree, &mut log, &sel, ids, &[(field, edit)]).unwrap());
+        }
+        for id in [a,b] {
+            let t = tree.local(id).unwrap();
+            assert_eq!(t.scale, nes_scene::Vec2::new(-0.1234567, 1.0));
+            assert_eq!((t.rot, t.skew), (1.25, 0.2));
+        }
+    }
+
+    #[test]
+    fn drag_preserves_linear_parts_and_before_image() {
+        let mut tree = nes_scene::SceneTree::new("root");
+        let id = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(id).unwrap();
+        let mut log = TransactionLog::new();
+        let original = Transform2D { rot: 0.75, skew: -0.2, scale: nes_scene::Vec2::new(-2.0, 3.5),
+            ..Transform2D::from_pos(5.0, -2.0) };
+        let next = Transform2D { pos: nes_scene::Vec2::new(12.0, 14.0), ..original };
+        tree.set_local(id, original);
+        let ids = std::slice::from_ref(&uid);
+        let drag = handles::Drag::begin(&tree, ids, original.pos, handles::Handle::Move).unwrap();
+        drag.preview(&mut tree, next.pos, false, false);
+        drag.commit(&mut tree, &mut log).unwrap();
+        handles::Drag::begin(&tree, ids, next.pos, handles::Handle::Move).unwrap().commit(&mut tree, &mut log).unwrap();
+        assert!(log.undo(&mut tree).unwrap());
+        assert_eq!(tree.local(id), Some(original));
+        assert!(!log.can_undo());
+        assert!(log.redo(&mut tree).unwrap());
+        assert_eq!(tree.local(id), Some(next));
+    }
+
+    #[test]
+    fn local_hit_bands_and_step_units() {
+        use LocalField::*;
+        assert_eq!(LocalField::hit(-0.1, false), None);
+        assert_eq!(LocalField::hit(0.0, true), Some(Y));
+        assert_eq!(LocalField::hit(INS_ROW_H, true), Some(Radians));
+        assert_eq!(LocalField::hit(2.0 * INS_ROW_H, true), Some(ScaleY));
+        assert_eq!(LocalField::hit(3.0 * INS_ROW_H, false), None);
+        let mut t = Transform2D::IDENTITY;
+        ScaleX.apply(&mut t, NumericEdit::Step(25.0)).unwrap();
+        Radians.apply(&mut t, NumericEdit::Step(-50.0)).unwrap();
+        assert_eq!((t.scale.x, t.scale.y, t.rot), (1.25, 1.0, -0.5));
+    }
+
+    #[test]
+    fn batch_mixed_axes_exact_step_reset_and_history() {
+        use nes_scene::Vec2;
+        use AppearanceField::*;
+        let mut tree = nes_scene::SceneTree::new("root");
+        let a = tree.add_node(tree.root(), "a", NodeKind::Sprite2D);
+        let b = tree.add_node(tree.root(), "b", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let mut sel = Selection::new();
+        sel.select(tree.uid_of(b).unwrap());
+        sel.select(tree.uid_of(a).unwrap());
+        let ids = sel.uids();
+        let mut log = TransactionLog::new();
+        tree.set_prop(b, "pivot", Value::Vec2(Vec2::new(0.001, 0.0))).unwrap();
+        tree.set_prop(b, "frame", Value::I64(-3)).unwrap();
+        let rows = selection_rows(&tree, &[a,b]);
+        assert_eq!(rows, ["alpha: 1.00", "*pivot: (--,0.00)", "*frame: --"]);
+        assert!(NumberDraft::open(&tree, ids, PivotX).unwrap().text.is_empty());
+        assert_eq!(NumberDraft::open(&tree, ids, PivotY).unwrap().text, "0");
+        assert!(edit_appearance(&mut tree, &mut log, &sel, ids, PivotY, NumericEdit::Exact("2")).unwrap());
+        assert_eq!(tree.prop(a, "pivot"), Some(&Value::Vec2(Vec2::new(0.0, 2.0))));
+        assert_eq!(tree.prop(b, "pivot"), Some(&Value::Vec2(Vec2::new(0.001, 2.0))));
+        assert!(log.undo(&mut tree).unwrap());
+        assert!(!log.can_undo());
+        assert_eq!(selection_rows(&tree, &[a,b]), rows);
+        assert!(log.redo(&mut tree).unwrap());
+        assert!(edit_appearance(&mut tree, &mut log, &sel, ids, PivotX, NumericEdit::Reset).unwrap());
+        assert_eq!(selection_rows(&tree, &[a,b])[1], "pivot: (0.00,0.00)");
+        assert!(step_appearance(&mut tree, &mut log, &sel, ids, Frame, 1.0).unwrap());
+        assert_eq!(tree.prop(a, "frame"), Some(&Value::I64(1)));
+        assert_eq!(tree.prop(b, "frame"), Some(&Value::I64(-2)));
+    }
+
+    #[test]
+    fn batch_last_invalid_target_preserves_first_and_redo() {
+        let mut tree = nes_scene::SceneTree::new("root");
+        let a = tree.add_node(tree.root(), "a", NodeKind::Sprite2D);
+        let b = tree.add_node(tree.root(), "b", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let mut sel = Selection::new();
+        sel.select(tree.uid_of(b).unwrap());
+        sel.select(tree.uid_of(a).unwrap());
+        let ids = sel.uids().to_vec();
+        let mut log = TransactionLog::new();
+        let field = AppearanceField::Alpha;
+        assert!(step_appearance(&mut tree, &mut log, &sel, &ids, field, -10.0).unwrap());
+        assert!(log.undo(&mut tree).unwrap());
+        tree.set_prop_raw(b, "alpha", Value::Bool(false));
+        assert!(step_appearance(&mut tree, &mut log, &sel, &ids, field, -20.0).is_err());
+        assert_eq!(tree.prop(a, "alpha"), Some(&Value::F32(1.0)));
+        assert_eq!(tree.prop(b, "alpha"), Some(&Value::Bool(false)));
+        tree.set_prop(b, "alpha", Value::F32(1.0)).unwrap();
+        sel.select(tree.uid_of(b).unwrap());
+        assert!(!step_appearance(&mut tree, &mut log, &sel, &ids, field, -20.0).unwrap());
+        sel.select(tree.uid_of(tree.root()).unwrap());
+        assert!(!step_appearance(&mut tree, &mut log, &sel, sel.uids(), field, -20.0).unwrap());
+        assert!(!log.can_undo());
+        assert!(log.redo(&mut tree).unwrap());
+        for node in [a,b] { assert_eq!(tree.prop(node, "alpha"), Some(&Value::F32(0.9))); }
+    }
+
+    #[test]
+    fn reset_is_one_property_transaction_and_round_trips() {
+        use nes_scene::scene_io::{instantiate_doc, parse_ron, write_ron};
+        use AppearanceField::*;
+        for (field, row, key, original) in [
+            (Alpha, 0, "alpha", Value::F32(0.99999)),
+            (PivotY, 1, "pivot", Value::Vec2(nes_scene::Vec2::new(-2.0, 0.0001))),
+            (Frame, 2, "frame", Value::I64(i64::MIN)),
+        ] {
+            let mut tree = nes_scene::SceneTree::new("root");
+            let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+            tree.apply_pending();
+            let uid = tree.uid_of(node).unwrap();
+            let mut sel = Selection::new();
+            sel.select(uid.clone());
+            let mut log = TransactionLog::new();
+            let default = tree.schema_of(node).unwrap().default_value(key).unwrap().clone();
+            tree.set_prop(node, key, original.clone()).unwrap();
+            assert!(appearance_rows(&tree, node)[row].starts_with('*'));
+            assert!(edit_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, NumericEdit::Reset).unwrap());
+            assert_eq!(tree.prop(node, key), Some(&default));
+            assert!(!appearance_rows(&tree, node)[row].starts_with('*'));
+            assert!(log.undo(&mut tree).unwrap());
+            assert_eq!(tree.prop(node, key), Some(&original));
+            assert!(!log.can_undo());
+            assert!(log.redo(&mut tree).unwrap());
+            let ron = write_ron(&tree, &Default::default());
+            let loaded = instantiate_doc(&parse_ron(&ron).unwrap()).unwrap();
+            assert_eq!(loaded.prop(loaded.find_by_uid(&uid).unwrap(), key), Some(&default));
+        }
+    }
+
+    #[test]
+    fn default_reset_does_not_clear_redo() {
+        let mut tree = nes_scene::SceneTree::new("root");
+        let node = tree.add_node(tree.root(), "sprite", NodeKind::Sprite2D);
+        tree.apply_pending();
+        let uid = tree.uid_of(node).unwrap();
+        let mut sel = Selection::new();
+        sel.select(uid.clone());
+        let mut log = TransactionLog::new();
+        let field = AppearanceField::Frame;
+        assert!(step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, -1.0).unwrap());
+        assert!(log.undo(&mut tree).unwrap());
+        assert!(!edit_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), field, NumericEdit::Reset).unwrap());
+        assert!(!log.can_undo());
+        assert!(log.redo(&mut tree).unwrap());
+        assert_eq!(tree.prop(node, "frame"), Some(&Value::I64(-1)));
     }
 
     #[test]
@@ -7616,19 +8022,19 @@ mod s21_tests {
         sel.select(uid.clone());
         let mut log = TransactionLog::new();
         let initial = tree.prop(node, "alpha").cloned();
-        assert!(step_appearance(&mut tree, &mut log, &sel, &uid, AppearanceField::Alpha, -50.0).unwrap());
+        assert!(step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), AppearanceField::Alpha, -50.0).unwrap());
         assert!(log.undo(&mut tree).unwrap());
         assert_eq!(tree.prop(node, "alpha"), initial.as_ref());
         assert!(!log.can_undo());
         for wheel in [1.0, 0.0, f32::NAN, f32::INFINITY] {
-            assert!(!step_appearance(&mut tree, &mut log, &sel, &uid, AppearanceField::Alpha, wheel).unwrap());
+            assert!(!step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), AppearanceField::Alpha, wheel).unwrap());
         }
         assert!(log.redo(&mut tree).unwrap());
         let ron = write_ron(&tree, &Default::default());
         let loaded = instantiate_doc(&parse_ron(&ron).unwrap()).unwrap();
         let restored = loaded.find_by_uid(&uid).unwrap();
         assert_eq!(loaded.prop(restored, "alpha"), Some(&Value::F32(0.5)));
-        assert!(step_appearance(&mut tree, &mut log, &sel, &uid, AppearanceField::Alpha, -200.0).unwrap());
+        assert!(step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&uid), AppearanceField::Alpha, -200.0).unwrap());
         assert_eq!(tree.prop(node, "alpha"), Some(&Value::F32(0.0)));
     }
 
@@ -7643,10 +8049,10 @@ mod s21_tests {
         let mut log = TransactionLog::new();
         sel.select(root.clone());
         for target in [&root, &sprite] {
-            assert!(!step_appearance(&mut tree, &mut log, &sel, target, AppearanceField::Alpha, -1.0).unwrap());
+            assert!(!step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(target), AppearanceField::Alpha, -1.0).unwrap());
         }
         sel.select(sprite.clone());
-        assert!(!step_appearance(&mut tree, &mut log, &sel, &sprite, AppearanceField::Alpha, -1.0).unwrap());
+        assert!(!step_appearance(&mut tree, &mut log, &sel, std::slice::from_ref(&sprite), AppearanceField::Alpha, -1.0).unwrap());
         assert!(!log.can_undo());
     }
 }
